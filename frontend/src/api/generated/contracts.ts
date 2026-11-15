@@ -3,7 +3,7 @@
  * Do not edit manually.
  * NARRAVANT API
  * Intelligent screenplay analysis and narrative arc workbench API
- * OpenAPI spec version: 0.7.0
+ * OpenAPI spec version: 0.8.0
  */
 import * as zod from 'zod';
 
@@ -146,6 +146,18 @@ export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyEmotionArcVale
 
 
 export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyNarratorVoiceTraitsDefault = ``;
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesMax = 500;
+
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryInitializationDefault = `not_started`;
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionarySchemaVersionDefault = 1;
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionarySchemaVersionMax = 1;
+
+
 
 export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyVoiceAssignmentsItemVoiceTraitsDefault = ``;
 
@@ -219,6 +231,20 @@ export const SaveImportDraftApiV1DocumentsImportTaskIdSavePostBody = zod.object(
   "narrator": zod.object({
   "voice_traits": zod.string().default(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyNarratorVoiceTraitsDefault)
 }).optional().describe('Voice configuration for the narrator.'),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemSurfaceMax)
+})).max(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionarySchemaVersionMax).default(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionarySchemaVersionDefault)
+}).optional(),
   "title": zod.string().min(1),
   "voice_assignments": zod.array(zod.object({
   "speaker": zod.string().min(1),
@@ -288,6 +314,18 @@ export const getDocumentDetailApiV1DocumentsDocIdGetResponseEmotionArcValenceVec
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseEmotionArcValenceVectorMax = 10;
 
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseNarratorVoiceTraitsDefault = ``;
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesMax = 500;
+
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryInitializationDefault = `not_started`;
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionarySchemaVersionDefault = 1;
+export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionarySchemaVersionMax = 1;
+
+
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseVoiceAssignmentsItemVoiceTraitsDefault = ``;
 
 export const GetDocumentDetailApiV1DocumentsDocIdGetResponse = zod.object({
@@ -367,6 +405,20 @@ export const GetDocumentDetailApiV1DocumentsDocIdGetResponse = zod.object({
 }).optional().describe('Voice configuration for the narrator.'),
   "owner_email": zod.string(),
   "owner_user_id": zod.string(),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemSurfaceMax)
+})).max(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionarySchemaVersionMax).default(getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionarySchemaVersionDefault)
+}).optional(),
   "scenes": zod.array(zod.object({
   "dialogues": zod.array(zod.object({
   "character": zod.string(),
@@ -429,6 +481,18 @@ export const updateDocumentApiV1DocumentsDocIdPutBodyEmotionArcOneValenceVectorM
 export const updateDocumentApiV1DocumentsDocIdPutBodyEmotionArcOneValenceVectorMax = 10;
 
 export const updateDocumentApiV1DocumentsDocIdPutBodyNarratorOneVoiceTraitsDefault = ``;
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesMax = 500;
+
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryInitializationDefault = `not_started`;
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionarySchemaVersionDefault = 1;
+export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionarySchemaVersionMax = 1;
+
+
 export const updateDocumentApiV1DocumentsDocIdPutBodyVoiceAssignmentsOneItemVoiceTraitsDefault = ``;
 
 export const UpdateDocumentApiV1DocumentsDocIdPutBody = zod.object({
@@ -497,6 +561,20 @@ export const UpdateDocumentApiV1DocumentsDocIdPutBody = zod.object({
   "narrator": zod.union([zod.object({
   "voice_traits": zod.string().default(updateDocumentApiV1DocumentsDocIdPutBodyNarratorOneVoiceTraitsDefault)
 }).describe('Voice configuration for the narrator.'),zod.null()]).optional(),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemSurfaceMax)
+})).max(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionarySchemaVersionMax).default(updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionarySchemaVersionDefault)
+}).optional(),
   "title": zod.union([zod.string(),zod.null()]).optional(),
   "voice_assignments": zod.union([zod.array(zod.object({
   "speaker": zod.string().min(1),
@@ -536,6 +614,18 @@ export const updateDocumentApiV1DocumentsDocIdPutResponseEmotionArcValenceVector
 export const updateDocumentApiV1DocumentsDocIdPutResponseEmotionArcValenceVectorMax = 10;
 
 export const updateDocumentApiV1DocumentsDocIdPutResponseNarratorVoiceTraitsDefault = ``;
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesMax = 500;
+
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryInitializationDefault = `not_started`;
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionarySchemaVersionDefault = 1;
+export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionarySchemaVersionMax = 1;
+
+
 export const updateDocumentApiV1DocumentsDocIdPutResponseVoiceAssignmentsItemVoiceTraitsDefault = ``;
 
 export const UpdateDocumentApiV1DocumentsDocIdPutResponse = zod.object({
@@ -615,6 +705,20 @@ export const UpdateDocumentApiV1DocumentsDocIdPutResponse = zod.object({
 }).optional().describe('Voice configuration for the narrator.'),
   "owner_email": zod.string(),
   "owner_user_id": zod.string(),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemSurfaceMax)
+})).max(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionarySchemaVersionMax).default(updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionarySchemaVersionDefault)
+}).optional(),
   "scenes": zod.array(zod.object({
   "dialogues": zod.array(zod.object({
   "character": zod.string(),
@@ -745,6 +849,18 @@ export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseEm
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseEmotionArcValenceVectorMax = 10;
 
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseNarratorVoiceTraitsDefault = ``;
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesMax = 500;
+
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryInitializationDefault = `not_started`;
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionarySchemaVersionDefault = 1;
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionarySchemaVersionMax = 1;
+
+
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseVoiceAssignmentsItemVoiceTraitsDefault = ``;
 
 export const GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponse = zod.object({
@@ -824,6 +940,20 @@ export const GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponse =
 }).optional().describe('Voice configuration for the narrator.'),
   "owner_email": zod.string(),
   "owner_user_id": zod.string(),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemSurfaceMax)
+})).max(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionarySchemaVersionMax).default(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionarySchemaVersionDefault)
+}).optional(),
   "scenes": zod.array(zod.object({
   "dialogues": zod.array(zod.object({
   "character": zod.string(),
@@ -932,6 +1062,133 @@ export const GetPlaybackSettingsApiV1PlaybackSettingsGetResponse = zod.object({
   "scene_pause_duration_ms": zod.int(),
   "speaker_change_pause_duration_ms": zod.int(),
   "step_ms": zod.literal(100).default(getPlaybackSettingsApiV1PlaybackSettingsGetResponseStepMsDefault).meta({ title: 'Step Ms' })
+})
+
+
+/**
+ * @summary Generate Dictionary
+ */
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyContextOneDocumentIdMax = 128;
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyContextTwoImportTaskIdMax = 128;
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesMax = 500;
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryInitializationDefault = `not_started`;
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionarySchemaVersionDefault = 1;
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionarySchemaVersionMax = 1;
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodySourceFountainMax = 8000000;
+
+
+
+export const GenerateDictionaryApiV1PronunciationDictionariesGenerationsPostBody = zod.object({
+  "context": zod.union([zod.object({
+  "document_id": zod.string().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyContextOneDocumentIdMax),
+  "type": zod.literal("document").meta({ title: 'Type' })
+}),zod.object({
+  "import_task_id": zod.string().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyContextTwoImportTaskIdMax),
+  "type": zod.literal("import").meta({ title: 'Type' })
+})]),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesItemSurfaceMax)
+})).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionarySchemaVersionMax).default(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionarySchemaVersionDefault)
+}),
+  "source_fountain": zod.string().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodySourceFountainMax)
+})
+
+export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostResponseStatusDefault = `queued`;
+
+export const GenerateDictionaryApiV1PronunciationDictionariesGenerationsPostResponse = zod.object({
+  "status": zod.string().default(generateDictionaryApiV1PronunciationDictionariesGenerationsPostResponseStatusDefault),
+  "task_id": zod.string(),
+  "task_type": zod.string()
+})
+
+
+/**
+ * @summary Resolve Dictionary
+ */
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyContextOneDocumentIdMax = 128;
+
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyContextTwoImportTaskIdMax = 128;
+
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesItemReadingOneMax = 80;
+
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesItemScopeTypeDefault = `document`;
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesItemSurfaceMax = 80;
+
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesMax = 500;
+
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryInitializationDefault = `not_started`;
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionarySchemaVersionDefault = 1;
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionarySchemaVersionMax = 1;
+
+export const resolveDictionaryApiV1PronunciationDictionariesResolvePostBodySourceFountainMax = 8000000;
+
+
+
+export const ResolveDictionaryApiV1PronunciationDictionariesResolvePostBody = zod.object({
+  "context": zod.union([zod.object({
+  "document_id": zod.string().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyContextOneDocumentIdMax),
+  "type": zod.literal("document").meta({ title: 'Type' })
+}),zod.object({
+  "import_task_id": zod.string().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyContextTwoImportTaskIdMax),
+  "type": zod.literal("import").meta({ title: 'Type' })
+})]),
+  "pronunciation_dictionary": zod.object({
+  "entries": zod.array(zod.object({
+  "id": zod.uuid(),
+  "language_code": zod.enum(['ja-JP', 'en-US']),
+  "reading": zod.union([zod.string().max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesItemReadingOneMax),zod.null()]),
+  "reading_format": zod.enum(['kana', 'letter_spelling', 'english_respelling']),
+  "scope": zod.object({
+  "type": zod.literal("document").default(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesItemScopeTypeDefault).meta({ title: 'Type' })
+}).optional(),
+  "surface": zod.string().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesItemSurfaceMax)
+})).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryEntriesMax).optional(),
+  "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryInitializationDefault),
+  "schema_version": zod.int().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionarySchemaVersionMax).default(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionarySchemaVersionDefault)
+}),
+  "source_fountain": zod.string().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodySourceFountainMax)
+})
+
+export const ResolveDictionaryApiV1PronunciationDictionariesResolvePostResponse = zod.object({
+  "diagnostics": zod.array(zod.object({
+  "entry_id": zod.string(),
+  "reason": zod.string(),
+  "scene_number": zod.int(),
+  "utterance_index": zod.int()
+})),
+  "source_sha256": zod.string(),
+  "utterances": zod.array(zod.object({
+  "playback_utterance_index": zod.int(),
+  "scene_number": zod.int(),
+  "source_spans": zod.array(zod.object({
+  "source_end": zod.int(),
+  "source_start": zod.int(),
+  "text_end": zod.int(),
+  "text_start": zod.int()
+})),
+  "text": zod.string(),
+  "utterance_index": zod.int(),
+  "utterance_sha256": zod.string()
+}))
 })
 
 

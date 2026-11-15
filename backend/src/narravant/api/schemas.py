@@ -7,6 +7,9 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from narravant.domain.pronunciation import PronunciationDictionary
+from narravant.services.pronunciation_generation import PronunciationGenerationResult
+
 
 class DialogueSchema(BaseModel):
     """Dialogue line within a scene."""
@@ -196,6 +199,7 @@ class DocumentDetailResponse(BaseModel):
     emotion_arc: EmotionArcSchema
     narrator: NarratorSchema = Field(default_factory=NarratorSchema)
     voice_assignments: list[VoiceAssignmentSchema] = Field(default_factory=list)
+    pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
 
 
 class DocumentVersionItem(BaseModel):
@@ -224,6 +228,7 @@ class DocumentUpdateRequest(BaseModel):
     emotion_arc: EmotionArcSchema | None = None
     narrator: NarratorSchema | None = None
     voice_assignments: list[VoiceAssignmentSchema] | None = None
+    pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
 
     @model_validator(mode="after")
     def requires_title_or_fountain(self) -> DocumentUpdateRequest:
@@ -235,6 +240,7 @@ class DocumentUpdateRequest(BaseModel):
             and self.emotion_arc is None
             and self.narrator is None
             and self.voice_assignments is None
+            and "pronunciation_dictionary" not in self.model_fields_set
         ):
             raise ValueError(
                 "title、fountain_text、metadata、analysis、emotion_arc、narrator、voice_assignmentsのいずれかを指定してください"
@@ -290,6 +296,7 @@ class ImportDraftSaveRequest(BaseModel):
     emotion_arc: EmotionArcSchema
     narrator: NarratorSchema = Field(default_factory=NarratorSchema)
     voice_assignments: list[VoiceAssignmentSchema] = Field(default_factory=list)
+    pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
 
     @model_validator(mode="after")
     def reject_blank_title_or_fountain(self) -> ImportDraftSaveRequest:
@@ -385,6 +392,17 @@ class NativeExchangeEnvelope(NativeExchangeModel):
     document: NativeDocumentSchema
 
 
+class NativeDocumentSchemaV2(NativeDocumentSchema):
+    pronunciation_dictionary: PronunciationDictionary
+
+
+class NativeExchangeEnvelopeV2(NativeExchangeModel):
+    format: Literal["narravant-native"]
+    format_version: Literal[2]
+    exported_at: datetime
+    document: NativeDocumentSchemaV2
+
+
 class ImportDraftResponse(BaseModel):
     """Ephemeral completed-import payload. It is never written to task_events."""
 
@@ -399,6 +417,7 @@ class ImportDraftResponse(BaseModel):
     emotion_arc: EmotionArcSchema
     narrator: NarratorSchema = Field(default_factory=NarratorSchema)
     voice_assignments: list[VoiceAssignmentSchema] = Field(default_factory=list)
+    pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
 
 
 class ImportSaveResponse(BaseModel):
@@ -423,6 +442,7 @@ TaskProgressPhase = Literal[
     "writing",
     "verifying",
     "analyzing",
+    "pronunciation_dictionary",
 ]
 
 
@@ -444,6 +464,7 @@ class TaskCompletedEvent(BaseModel):
     version_id: int | None = None
     reanalysis: ReanalysisTaskResultEvent | None = None
     import_draft: ImportDraftResponse | None = None
+    pronunciation_dictionary: PronunciationGenerationResult | None = None
 
 
 class TaskErrorEvent(BaseModel):

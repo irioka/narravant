@@ -30,6 +30,7 @@ from narravant.api.schemas import (
     NarratorSchema,
     NativeDocumentSchema,
     NativeExchangeEnvelope,
+    NativeExchangeEnvelopeV2,
     SceneSchema,
     VoiceAssignmentSchema,
 )
@@ -376,6 +377,7 @@ class ImportService:
         txt_minimum_confidence: float,
         emotion_arc_max_points: int,
         performance_reviewer: PerformanceReviewService | None = None,
+        initialize_pronunciation_dictionary: bool = True,
     ) -> None:
         self.repository = repository
         self.storage = storage
@@ -384,6 +386,7 @@ class ImportService:
         self.analyzer = analyzer
         self.adapter = adapter
         self.performance_reviewer = performance_reviewer
+        self.initialize_pronunciation_dictionary = initialize_pronunciation_dictionary
         self.processing_timeout_seconds = processing_timeout_seconds
         self.max_size_bytes = max_size_bytes
         self.pdf_max_pages = pdf_max_pages
@@ -614,6 +617,63 @@ class ImportService:
                     imported,
                     max_points=self.emotion_arc_max_points,
                 )
+            self._ensure_not_cancelled(task_id)
+            if imported.extension != ".json" and self.initialize_pronunciation_dictionary:
+                from narravant.domain.pronunciation import PronunciationDictionary
+                from narravant.services.pronunciation_generation import (
+                    PronunciationCancelled,
+                    PronunciationGenerationService,
+                )
+
+                self.tasks.publish(
+                    task_id,
+                    "progress",
+                    {
+                        "phase": "pronunciation_dictionary",
+                        "percentage": 95,
+                        "message": "読み候補を作成しています。",
+                    },
+                )
+
+                def dictionary_cancelled() -> bool:
+                    current = self.tasks.repository.get(task_id)
+                    return current is None or TaskStatus(current["status"]) in {
+                        TaskStatus.CANCEL_REQUESTED,
+                        TaskStatus.CANCELLED,
+                    }
+
+                try:
+                    result = PronunciationGenerationService(self.analyzer).generate(
+                        str(structured["source_fountain"]),
+                        PronunciationDictionary(),
+                        processing_deadline=deadline,
+                        should_cancel=dictionary_cancelled,
+                        max_source_bytes=self.max_size_bytes,
+                        on_progress=lambda done, total: self.tasks.publish(
+                            task_id,
+                            "progress",
+                            {
+                                "phase": "pronunciation_dictionary",
+                                "percentage": 95,
+                                "message": f"読み候補を作成しています ({done}/{total})",
+                            },
+                        ),
+                    )
+                    initial_dictionary = result.dictionary
+                    if result.source_fountain is not None:
+                        updated_scenes = [
+                            scene.to_dict() for scene in FountainParser.parse(result.source_fountain).scenes
+                        ]
+                        structured["source_fountain"] = result.source_fountain
+                        structured["scenes"] = updated_scenes
+                except PronunciationCancelled:
+                    self._ensure_not_cancelled(task_id)
+                    raise
+                except Exception:
+                    self._ensure_not_cancelled(task_id)
+                    logger.warning("Import initial dictionary failed reason=unexpected_generation_error")
+                    initial_dictionary = PronunciationDictionary(initialization="failed")
+                structured["pronunciation_dictionary"] = initial_dictionary.model_dump(mode="json")
             self._ensure_not_cancelled(task_id)
             draft = ImportDraft(
                 task_id,
@@ -961,7 +1021,14 @@ def native_exchange_to_v1(
 ) -> dict[str, object]:
     try:
         raw = json.loads(text, object_pairs_hook=_reject_duplicate_pairs)
-        envelope = NativeExchangeEnvelope.model_validate(raw)
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get("format_version")) is not int
+            or raw["format_version"] not in (1, 2)
+        ):
+            raise ValueError("Unknown Native version")
+        envelope_type = NativeExchangeEnvelopeV2 if raw["format_version"] == 2 else NativeExchangeEnvelope
+        envelope = envelope_type.model_validate(raw)
     except (json.JSONDecodeError, ImportValidationError, ValueError) as exc:
         raise ImportValidationError("INVALID_NATIVE_DOCUMENT", "Native JSONの形式または検証条件が不正です。") from exc
     document = envelope.document
@@ -1000,6 +1067,7 @@ def native_exchange_to_v1(
         emotion_arc=emotion_arc,
         narrator=document.narrator.model_dump(),
         voice_assignments=[va.model_dump() for va in document.voice_assignments],
+        pronunciation_dictionary=getattr(document, "pronunciation_dictionary", None),
     )
     structured["metadata"] = document.metadata.model_dump()
     return structured
@@ -1218,6 +1286,8 @@ def _apply_import_draft_edits(
     structured["emotion_arc"] = emotion_arc
     structured["narrator"] = edits.narrator.model_dump()
     structured["voice_assignments"] = [assignment.model_dump() for assignment in edits.voice_assignments]
+    if "pronunciation_dictionary" in edits.model_fields_set:
+        structured["pronunciation_dictionary"] = edits.pronunciation_dictionary.model_dump(mode="json")
     validate_canonical_analysis(
         CanonicalAnalysis(
             metadata=metadata,
@@ -1257,6 +1327,7 @@ def draft_response(draft: ImportDraft) -> ImportDraftResponse:
         emotion_arc=EmotionArcSchema(**structured["emotion_arc"]),  # type: ignore[arg-type]
         narrator=narrator,
         voice_assignments=voice_assignments,
+        pronunciation_dictionary=structured.get("pronunciation_dictionary", {}),
     )
 
 

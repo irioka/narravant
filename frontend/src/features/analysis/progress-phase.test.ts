@@ -17,6 +17,7 @@ describe('progressPhaseLabel', () => {
       'writing',
       'verifying',
       'analyzing',
+      'pronunciation_dictionary',
     ])
     expect(schemaPhases.map(progressPhaseLabel)).toEqual([
       'Queued',
@@ -29,6 +30,7 @@ describe('progressPhaseLabel', () => {
       'Writing scenes…',
       'Verifying consistency…',
       'Analyzing structure and emotional arc…',
+      'Creating reading suggestions…',
     ])
   })
 

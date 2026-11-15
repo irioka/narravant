@@ -15,6 +15,7 @@ const PROGRESS_PHASE_LABELS_EN = {
   writing: 'Writing scenes…',
   verifying: 'Verifying consistency…',
   analyzing: 'Analyzing structure and emotional arc…',
+  pronunciation_dictionary: 'Creating reading suggestions…',
   completed: 'Completed',
   cancelled: 'Cancelled',
 } satisfies Record<DisplayProgressPhase, string>

@@ -19,6 +19,7 @@ from narravant.core.speech_notation import (
     parse_speech_notation,
     spoken_turns,
 )
+from narravant.domain.pronunciation import PronunciationDictionary, SourceTextSpan
 
 # Pattern to clean unwanted LLM signature artifacts if present
 _LLM_SIGNATURE_PATTERN = re.compile(
@@ -120,6 +121,7 @@ class UtteranceItem:
     listener: str | None = None
     speech_notation: SpeechNotation | None = field(default=None, repr=False, compare=False)
     source_line: int | None = field(default=None, repr=False, compare=False)
+    source_spans: tuple[SourceTextSpan, ...] = field(default=(), repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,11 +205,7 @@ class ParsedScript:
                 seen.append(name)
         for s in self.scenes:
             for d in s.dialogues:
-                if (
-                    d.character
-                    and d.character not in NARRATOR_SPEAKERS
-                    and d.character not in seen
-                ):
+                if d.character and d.character not in NARRATOR_SPEAKERS and d.character not in seen:
                     seen.append(d.character)
         return seen
 
@@ -232,6 +230,7 @@ class ParsedScript:
         emotion_arc: dict[str, Any] | None = None,
         narrator: dict[str, Any] | None = None,
         voice_assignments: list[dict[str, Any]] | None = None,
+        pronunciation_dictionary: PronunciationDictionary | None = None,
     ) -> dict[str, Any]:
         """Convert to v1 schema JSON structure."""
         return {
@@ -253,6 +252,7 @@ class ParsedScript:
             },
             "narrator": narrator if narrator is not None else {"voice_traits": ""},
             "voice_assignments": voice_assignments if voice_assignments is not None else [],
+            "pronunciation_dictionary": (pronunciation_dictionary or PronunciationDictionary()).model_dump(mode="json"),
         }
 
 
@@ -309,6 +309,60 @@ class FountainParser:
         """Parse raw Fountain screenplay text into a ParsedScript instance."""
         sanitized = sanitize_fountain_text(content)
         lines = sanitized.splitlines()
+        # Preserve original code point locations through the existing sanitizer.
+        removed = list(_LLM_SIGNATURE_PATTERN.finditer(content))
+        removed += list(re.finditer(re.escape("[FOUNTAIN_CONVERSION_COMPLETE]"), content))
+        if not removed:
+            leading = len(content) - len(content.lstrip())
+            positions = range(leading, leading + len(sanitized))
+        else:
+            excluded = {i for match in removed for i in range(match.start(), match.end())}
+            positions = [i for i in range(len(content)) if i not in excluded]
+            untrimmed = "".join(content[i] for i in positions)
+            leading = len(untrimmed) - len(untrimmed.lstrip())
+            positions = positions[leading : leading + len(sanitized)]
+        line_offsets = []
+        cursor = 0
+        for raw in sanitized.splitlines(keepends=True):
+            line_offsets.append(cursor)
+            cursor += len(raw)
+
+        def source_spans(texts, numbers):
+            spans = []
+            text_offset = 0
+            for text, number in zip(texts, numbers, strict=True):
+                raw = lines[number - 1]
+                local = len(raw) - len(raw.lstrip())
+                if raw[local : local + 1] == "!" and raw[local + 1 :].strip() == text:
+                    local += 1
+                    local += len(raw[local:]) - len(raw[local:].lstrip())
+                offset = line_offsets[number - 1] + local
+                if isinstance(positions, range):
+                    spans.append(
+                        SourceTextSpan(
+                            positions[offset],
+                            positions[offset + len(text) - 1] + 1,
+                            text_offset,
+                            text_offset + len(text),
+                        )
+                    )
+                    text_offset += len(text) + 1
+                    continue
+                # Removed signatures can leave a discontinuous source range.
+                run = 0
+                for j in range(1, len(text) + 1):
+                    if j == len(text) or positions[offset + j] != positions[offset + j - 1] + 1:
+                        spans.append(
+                            SourceTextSpan(
+                                positions[offset + run],
+                                positions[offset + j - 1] + 1,
+                                text_offset + run,
+                                text_offset + j,
+                            )
+                        )
+                        run = j
+                text_offset += len(text) + 1
+            return tuple(spans)
 
         # Detect script language for narrator cue name: same test used by
         # _wrap_bare_narration in vertex_analysis.py and narratorSpeakerName()
@@ -381,12 +435,13 @@ class FountainParser:
         current_listener: str | None = None
         current_listener_line: int | None = None
         current_action_lines: list[str] = []
+        current_action_line_numbers: list[int] = []
         current_action_start_line: int | None = None
         in_regular_note = False
         auto_scene_number = 1
 
         def flush_action() -> None:
-            nonlocal current_action_lines, current_action_start_line, current_scene
+            nonlocal current_action_lines, current_action_start_line, current_scene, current_action_line_numbers
             if current_action_lines and current_scene:
                 action_text = " ".join(current_action_lines).strip()
                 if action_text:
@@ -405,9 +460,11 @@ class FountainParser:
                             text=action_text,
                             speech_notation=notation,
                             source_line=current_action_start_line,
+                            source_spans=source_spans(current_action_lines, current_action_line_numbers),
                         )
                     )
             current_action_lines = []
+            current_action_line_numbers = []
             current_action_start_line = None
 
         def flush_dialogue() -> None:
@@ -468,6 +525,7 @@ class FountainParser:
                             listener=current_listener,
                             speech_notation=notation,
                             source_line=current_dialogue_start_line,
+                            source_spans=source_spans(current_dialogue_lines, current_dialogue_line_numbers),
                         )
                     )
             current_character = None
@@ -608,6 +666,7 @@ class FountainParser:
                         if current_action_start_line is None:
                             current_action_start_line = i + 1
                         current_action_lines.append(action_line)
+                        current_action_line_numbers.append(i + 1)
             else:
                 outline_lines.append(stripped)
             i += 1

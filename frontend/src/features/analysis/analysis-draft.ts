@@ -14,5 +14,5 @@ export function createImportedDraftState(payload: ImportDraftPayload, taskId: st
     created_at: now, updated_at: now, current_version_id: payload.version_id, expected_version: payload.expected_version ?? 1,
     is_saved: false, gcs_uri: null, generation: null, capabilities: { can_edit: true, can_share: false, can_delete: false },
   }
-  return { base: value, value, importTaskId: taskId }
+  return { base: structuredClone(value), value: structuredClone(value), importTaskId: taskId }
 }

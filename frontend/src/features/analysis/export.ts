@@ -30,9 +30,10 @@ export type NativeTurningPoint = NativeIdentifiedTurningPoint | NativeNotApplica
 
 export type NativeExchange = {
   format: 'narravant-native'
-  format_version: 1
+  format_version: 2
   exported_at: string
   document: {
+    pronunciation_dictionary: NonNullable<DocumentDetail['pronunciation_dictionary']>
     title: string
     source_fountain: string
     metadata: { title: string; logline: string; synopsis: string; theme_setting: string }
@@ -130,6 +131,7 @@ function hasDeterministicSceneMapping(mapping: DocumentDetail['emotion_arc']['sc
 /** Serialize only the documented interchange fields; IDs, locks, GCS and capabilities never enter this object. */
 export function serializeNativeJson(
   document: Pick<DocumentDetail, 'title' | 'source_fountain' | 'metadata' | 'analysis' | 'emotion_arc'> & {
+    pronunciation_dictionary?: DocumentDetail['pronunciation_dictionary']
     narrator?: DocumentDetail['narrator']
     voice_assignments?: DocumentDetail['voice_assignments']
   },
@@ -138,9 +140,10 @@ export function serializeNativeJson(
   if (document.analysis.status !== 'completed') throw new Error('Native JSON Export requires completed analysis.')
   return {
     format: 'narravant-native',
-    format_version: 1,
+    format_version: 2,
     exported_at: exportedAt,
     document: {
+      pronunciation_dictionary: structuredClone(document.pronunciation_dictionary ?? { schema_version: 1, initialization: 'not_started', entries: [] }),
       title: document.title,
       // タイトル変更は分析を無効にしない。交換用コピー内だけ三つのタイトルを揃える。
       source_fountain: document.source_fountain.replace(/^Title:[^\r\n]*/im, () => `Title: ${document.title}`),

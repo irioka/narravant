@@ -88,6 +88,9 @@ class TaskManager:
         self.publish(task_id, "completed", payload)
 
     def complete_import_draft(self, task_id: str, payload: dict[str, Any], ttl_seconds: int) -> bool:
+        return self.complete_ephemeral_result(task_id, payload, ttl_seconds)
+
+    def complete_ephemeral_result(self, task_id: str, payload: dict[str, Any], ttl_seconds: int) -> bool:
         """Register a completed payload only if completion wins the cancellation CAS."""
         with self._import_completion_lock:
             if not self.repository.transition(task_id, TaskStatus.RUNNING.value, TaskStatus.COMPLETED.value):
@@ -170,7 +173,7 @@ class TaskManager:
                 completed_import_without_payload = (
                     task is not None
                     and TaskStatus(task["status"]) is TaskStatus.COMPLETED
-                    and task["task_type"] == "document_import"
+                    and task["task_type"] in {"document_import", "pronunciation_dictionary"}
                     and not self.ephemeral_events.has(task_id)
                 )
             for event in events:
@@ -185,7 +188,11 @@ class TaskManager:
                             "error",
                             {
                                 "code": "PROCESS_RESTARTED",
-                                "message": "サーバー再起動またはdraft有効期限切れのため、Importを再実行してください。",
+                                "message": (
+                                    "サーバー再起動またはdraft有効期限切れのため、Importを再実行してください。"
+                                    if task["task_type"] == "document_import"
+                                    else "サーバー再起動または有効期限切れのため、読み候補の作成を再実行してください。"
+                                ),
                                 "retryable": True,
                             },
                         )

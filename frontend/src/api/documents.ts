@@ -74,6 +74,7 @@ export function saveImportDraft(
     emotion_arc: DocumentDetail['emotion_arc']
     narrator?: DocumentDetail['narrator']
     voice_assignments?: DocumentDetail['voice_assignments']
+    pronunciation_dictionary?: DocumentDetail['pronunciation_dictionary']
   },
   fetcher?: typeof fetch,
 ) {
@@ -108,6 +109,7 @@ export function updateDocument(
     emotion_arc?: DocumentDetail['emotion_arc']
     narrator?: DocumentDetail['narrator']
     voice_assignments?: DocumentDetail['voice_assignments']
+    pronunciation_dictionary?: DocumentDetail['pronunciation_dictionary']
   },
 ) {
   return apiRequest(`/api/v1/documents/${documentId}`, UpdateDocumentApiV1DocumentsDocIdPutResponse, {

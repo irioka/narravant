@@ -22,6 +22,7 @@ from narravant.api.emotion_arc import catalog_router as emotion_arc_catalog_rout
 from narravant.api.emotion_arc import router as emotion_arc_router
 from narravant.api.errors import ApiErrorEnvelope, register_error_handlers
 from narravant.api.playback import router as playback_router
+from narravant.api.pronunciation import router as pronunciation_router
 from narravant.api.schemas import (
     ReanalysisTaskResultEvent,
     TaskCancelledEvent,
@@ -132,6 +133,7 @@ app.include_router(documents_router)
 app.include_router(voices_router)
 app.include_router(draft_voices_router)
 app.include_router(playback_router)
+app.include_router(pronunciation_router)
 app.include_router(emotion_arc_catalog_router)
 app.include_router(emotion_arc_router)
 app.include_router(tasks_router)

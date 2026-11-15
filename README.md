@@ -1,8 +1,10 @@
 # NARRAVANT
 
+**Bring more stories to more people through voice.**
+
 [日本語](README.ja.md)
 
-Version: **0.7.0** — see [CHANGELOG.md](CHANGELOG.md).
+Version: **0.8.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 NARRAVANT is a lightweight, local-first application that uses AI to turn novels and screenplays into [Fountain](https://fountain.io/) audiobook scripts with **narration, character dialogue, and acting directions**, then reads them aloud with Gemini TTS.
 
@@ -36,8 +38,9 @@ https://github.com/user-attachments/assets/857be910-ec02-4969-8bbf-928e0b68de57
 - **Voice design** — Ground character voice traits in the original novel or screenplay, retaining age impressions, timbre and accent even when introductions are omitted from the generated script. Edit voice qualities and default delivery separately in English or Japanese, create a voice with Gemini, and assign it per speaker. Gemini retains stateful custom voices for one year after their last use; using a voice for TTS resets this period ([Google's guide](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation)).
 - **Reusable voices** — Open Manage Voices from the title bar to inspect your voice library. Preview candidates with the current Check text before assigning them. New voices receive trait-based names that take existing names into account, and character editors show the assigned Gemini Voice name.
 - **Playback intervals** — Adjust scene, speaker-change, and narrator-sentence pauses for the next Play. These settings last only while the document stays open.
+- **Pronunciation Dictionary** — Maintain pronunciations per document with Japanese kana, English letter spelling (`A P I`), or English respelling (`NAS-uh`). Non-Native import proposes initial entries; you can regenerate, add, edit, or delete them. Confirmed entries are always used for playback, while `{{word|pronunciation}}` takes priority for that occurrence. Changes affect only the TTS copy and do not guarantee every reading or intonation.
 - **Real-time playback** — Synthesize each utterance in script order with Gemini TTS and stream it over WebSocket. Generated audio is not stored; playback is regenerated each time.
-- **Local-first storage** — Scripts, voice traits, voice assignments, and analysis are saved in a local database. Export and re-import via Native JSON.
+- **Local-first storage** — Scripts, voice traits, voice assignments, analysis, and pronunciation dictionaries are saved locally. Native JSON v2 exports include the dictionary; both v1 and v2 can be imported.
 - **Bilingual UI** — Switch the interface between English and Japanese.
 
 ## Tech Stack

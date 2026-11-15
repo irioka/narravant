@@ -4,6 +4,24 @@ import { countSceneHeadings, createUtteranceRangeLookup, firstUtteranceLine, has
 
 const NARRATOR = 'ナレーター'
 
+it('keeps pronunciation metadata out of voice previews and listener reactions', () => {
+  const source = 'INT. ROOM - DAY #1#\n\n@Alice\n[[listener:Bob]]\nCheck {{API|A P I}}. |Yes.|'
+  expect(firstUtteranceLine(source, 'Alice', NARRATOR)).toBe('Check API.')
+  expect(firstUtteranceLine(source, 'Bob', NARRATOR)).toBe('Yes.')
+  expect(spokenCharacterNames(source)).toEqual(['Alice', 'Bob'])
+  const withoutReaction = source.replace('Check {{API|A P I}}. |Yes.|', '{{API|A P I}} and {{NASA|NAS-uh}}.')
+  expect(spokenCharacterNames(withoutReaction)).toEqual(['Alice'])
+  expect(firstUtteranceLine(withoutReaction, 'Bob', NARRATOR)).toBe('')
+})
+
+it('preserves the source offset and complete notation when resuming an annotated sentence', () => {
+  const source = 'INT. ROOM - DAY #1#\n\n@ナレーター\n最初の文。😀{{人気|ひとけ}}のない道。'
+  const start = source.indexOf('😀')
+  const position = playbackStartAtOffset(source, source.indexOf('ひとけ') + 1)!
+  expect(position).toEqual({ sceneNumber: 1, utteranceIndex: 1, sourceOffset: start })
+  expect(playbackSourceAtPosition(source, position)).toContain('😀{{人気|ひとけ}}のない道。')
+})
+
 it('本文単位の発話位置indexは場面・話者・再開位置を変えず、次の本文へ持ち越さない', () => {
   const source = 'INT. ROOM - DAY #1#\r\n\r\n@ナレーター\r\n前の文です。再開対象です。\r\n\r\n@子供\r\n<whispers>次の台詞です。\r\n\r\nEXT. ROAD - NIGHT #3#\r\n\r\n@子供\r\n最後の台詞です。'
   const lookup = createUtteranceRangeLookup(source)

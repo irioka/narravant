@@ -35,7 +35,7 @@ const tpLabel = (translate: (key: string) => string, tp: TurningPoint) => {
   return key ? translate(`turningPoints.${key}`) : tp.label
 }
 
-export type AnalysisDraftUpdate = Partial<Pick<DocumentDetail, 'analysis' | 'emotion_arc' | 'metadata' | 'title' | 'narrator' | 'voice_assignments'>>
+export type AnalysisDraftUpdate = Partial<Pick<DocumentDetail, 'analysis' | 'emotion_arc' | 'metadata' | 'title' | 'narrator' | 'voice_assignments' | 'pronunciation_dictionary' | 'source_fountain'>>
 
 type VoiceGenerationProgress = { current: number; speaker: string; total: number; retrying?: boolean }
 type VoiceBatchResult = { generated: string[]; failed: VoiceCreationFailure[] }

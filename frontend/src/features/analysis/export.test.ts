@@ -75,7 +75,7 @@ describe('Native JSON export', () => {
   it('serializes only the interchange allowlist and supports Import round-trip fields', () => {
     const exported = serializeNativeJson(document, '2026-09-12T12:34:56Z')
 
-    expect(exported).toEqual(expect.objectContaining({ format: 'narravant-native', format_version: 1, exported_at: '2026-09-12T12:34:56Z' }))
+    expect(exported).toEqual(expect.objectContaining({ format: 'narravant-native', format_version: 2, exported_at: '2026-09-12T12:34:56Z' }))
     expect(exported.document).toEqual(expect.objectContaining({ title: document.title, source_fountain: document.source_fountain }))
     expect(JSON.stringify(exported)).not.toMatch(/document_id|owner_user_id|expected_version|capabilities|valence_vector|Opportunity|Change of Plans/)
 

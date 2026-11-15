@@ -14,7 +14,13 @@ from narravant.core.fountain import (
     normalize_speaker_name,
 )
 from narravant.core.speech_notation import SpeechNotation, parse_speech_notation
-from narravant.services.speech_segments import SegmentVoice
+from narravant.domain.pronunciation import ReadingDiagnostic, ReadingHint, read_pronunciation_dictionary
+from narravant.services.pronunciation import (
+    prepare_pronunciation_segment,
+    reading_language,
+    resolve_readings,
+)
+from narravant.services.speech_segments import SegmentVoice, build_speech_segments
 from narravant.services.voice_prompt_guidance import compose_delivery, split_voice_traits
 
 
@@ -52,6 +58,8 @@ class PlannedUtterance:
     listener_voice: SegmentVoice | None = None
     is_scene_heading: bool = False  # 再生内部専用。保存・公開イベントには含めない。
     language_code: str | None = None  # 原稿全体からの推定。短い台詞にも引き継ぐ。
+    reading_hints: tuple[ReadingHint, ...] = ()
+    reading_diagnostics: tuple[ReadingDiagnostic, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +78,7 @@ def build_playback_plan(
     start_utterance_index: int = 0,
     *,
     narrator_style: str | None = None,
+    start_source_offset: int | None = None,
 ) -> PlaybackPlan:
     """Build a validated playback plan from document structured data.
 
@@ -92,6 +101,14 @@ def build_playback_plan(
     source_language = infer_source_language(source_fountain)
     language_code = {"en": "en-US", "ja": "ja-JP"}.get(source_language)
     parsed = FountainParser.parse(source_fountain)
+    from narravant.core.pronunciation_notation import visible_source
+
+    visible = visible_source(source_fountain, parsed)
+    if visible != source_fountain:
+        source_language = infer_source_language(visible)
+        language_code = {"en": "en-US", "ja": "ja-JP"}.get(source_language)
+    dictionary = read_pronunciation_dictionary(document_data.get("pronunciation_dictionary", {}))
+    dictionary_language = reading_language(parsed)
     raw_utterances = _playback_utterances(parsed)
     spoken_heading_scenes = {
         scene.scene_number for scene in parsed.scenes if FountainParser.spoken_scene_heading(scene.heading)
@@ -126,6 +143,20 @@ def build_playback_plan(
                 normalized_voice_map.setdefault(normalized_key, voice_id)
                 normalized_delivery_map.setdefault(normalized_key, delivery)
 
+    if start_source_offset is not None:
+        if type(start_source_offset) is not int or not 0 <= start_source_offset < len(source_fountain):
+            raise PlaybackPlanError("INVALID_PLAYBACK_REQUEST", "invalid source offset")
+        target = next(
+            (u for u in raw_utterances if (u.scene_number, u.utterance_index) == (start_scene, start_utterance_index)),
+            None,
+        )
+        if (
+            target is None
+            or not target.source_spans
+            or not target.source_spans[0].source_start <= start_source_offset < target.source_spans[-1].source_end
+        ):
+            raise PlaybackPlanError("INVALID_PLAYBACK_REQUEST", "offset outside selected utterance")
+
     # Validate all utterances and resolve voices
     all_planned: list[PlannedUtterance] = []
     for u in raw_utterances:
@@ -139,9 +170,7 @@ def build_playback_plan(
             )
 
         voice_id = voice_map.get(speaker) or normalized_voice_map.get(normalize_speaker_name(speaker))
-        default_delivery = delivery_map.get(
-            speaker, normalized_delivery_map.get(normalize_speaker_name(speaker), "")
-        )
+        default_delivery = delivery_map.get(speaker, normalized_delivery_map.get(normalize_speaker_name(speaker), ""))
         if not voice_id and u.target_type == "narrator":
             # 旧版の日本語キーと英語 cue は、同じナレーター役の声として照合する。
             assigned_narrator = next((name for name in NARRATOR_SPEAKERS if name in voice_map), None)
@@ -168,16 +197,51 @@ def build_playback_plan(
             if not listener_voice_id:
                 raise PlaybackPlanError(
                     code="UNASSIGNED_VOICE",
-                    message=(
-                        f"Listener '{listener_speaker}' is not assigned a voice "
-                        f"in scene {u.scene_number}"
-                    ),
+                    message=(f"Listener '{listener_speaker}' is not assigned a voice in scene {u.scene_number}"),
                     speaker=listener_speaker,
                     scene_number=u.scene_number,
                     utterance_index=u.utterance_index,
                 )
             listener_voice = SegmentVoice(listener_speaker, listener_voice_id)
 
+        original = replace(u, utterance_index=u.utterance_index - (1 if u.scene_number in spoken_heading_scenes else 0))
+        try:
+            resolution = resolve_readings(original, dictionary, language_code=dictionary_language)
+        except ValueError as exc:
+            raise PlaybackPlanError(
+                "pronunciation_preflight_failed",
+                "resolution_limit",
+                scene_number=u.scene_number,
+                utterance_index=u.utterance_index,
+            ) from exc
+        if start_source_offset is not None and (u.scene_number, u.utterance_index) == (
+            start_scene,
+            start_utterance_index,
+        ):
+            span = next(s for s in u.source_spans if s.source_end > start_source_offset)
+            cut = span.text_start + max(0, start_source_offset - span.source_start)
+            from narravant.services.pronunciation import ordinary_ranges
+
+            inline = next((t for t in notation.tokens if t.kind == "pronunciation" and t.start <= cut < t.end), None)
+            if inline is not None:
+                cut = inline.start
+            if inline is None and not any(a <= cut < b for a, b in ordinary_ranges(u)):
+                raise PlaybackPlanError("INVALID_PLAYBACK_REQUEST", "offset is not ordinary text")
+            u = replace(u, text=u.text[cut:], speech_notation=parse_speech_notation(u.text[cut:], u.listener))
+            notation = u.speech_notation
+            resolution = replace(
+                resolution,
+                hints=tuple(
+                    replace(h, start=h.start - cut, end=h.end - cut) for h in resolution.hints if h.start >= cut
+                ),
+            )
+        if any(d.reason == "overlap" for d in resolution.diagnostics):
+            raise PlaybackPlanError(
+                "pronunciation_preflight_failed",
+                "overlap",
+                scene_number=u.scene_number,
+                utterance_index=u.utterance_index,
+            )
         all_planned.append(
             PlannedUtterance(
                 scene_number=u.scene_number,
@@ -186,11 +250,11 @@ def build_playback_plan(
                 target_type=u.target_type,
                 text=u.text,
                 voice_id=voice_id,
-                performance_direction=compose_delivery(
-                    default_delivery, getattr(u, "performance_direction", "") or ""
-                ),
+                performance_direction=compose_delivery(default_delivery, getattr(u, "performance_direction", "") or ""),
                 language_code=language_code,
                 notation=notation,
+                reading_hints=resolution.hints,
+                reading_diagnostics=resolution.diagnostics,
                 listener_voice=listener_voice,
                 is_scene_heading=u.utterance_index == 0 and u.scene_number in spoken_heading_scenes,
             )
@@ -204,6 +268,20 @@ def build_playback_plan(
         or (item.scene_number == start_scene and item.utterance_index >= start_utterance_index)
     ]
 
+    for item in filtered:
+        if item.reading_hints:
+            for segment in build_speech_segments(item):
+                try:
+                    prepare_pronunciation_segment(segment, item.reading_hints)
+                except ValueError as exc:
+                    raise PlaybackPlanError(
+                        "pronunciation_preflight_failed",
+                        "replacement_budget"
+                        if str(exc) == "pronunciation_preflight_failed:replacement_budget"
+                        else "style_budget",
+                        scene_number=item.scene_number,
+                        utterance_index=item.utterance_index,
+                    ) from exc
     return PlaybackPlan(
         document_id=document_id,
         version_id=version_id,
@@ -241,8 +319,5 @@ def _playback_utterances(parsed: ParsedScript) -> list[UtteranceItem]:
                 )
             )
             heading_offset = 1
-        result.extend(
-            replace(item, utterance_index=item.utterance_index + heading_offset)
-            for item in scene.utterances
-        )
+        result.extend(replace(item, utterance_index=item.utterance_index + heading_offset) for item in scene.utterances)
     return result

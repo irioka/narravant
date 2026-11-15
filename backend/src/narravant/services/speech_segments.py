@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from narravant.core.speech_notation import PERFORMANCE_TAGS, SpeechToken, parse_speech_notation
+from narravant.domain.pronunciation import ReadingDiagnostic, SourceTextSpan
 
 if TYPE_CHECKING:
     from narravant.services.playback import PlannedUtterance
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 MAX_TTS_SEGMENT_CHARACTERS = 180
 _SENTENCE_ENDINGS = frozenset("。！？!?…")
 _CLAUSE_ENDINGS = frozenset("、，,;；:")
-_CLOSING_PUNCTUATION = frozenset('」』）)]}’”\"〉》')
+_CLOSING_PUNCTUATION = frozenset('」』）)]}’”"〉》')
 _NON_TERMINAL_ABBREVIATIONS = frozenset({"dr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "e.g.", "i.e."})
 _TAG_SPELLINGS = tuple(f"<{tag}>" for tag in PERFORMANCE_TAGS)
 
@@ -36,6 +37,8 @@ class SpeechSegment:
     listener: SegmentVoice | None
     style: str
     language_code: str | None = None
+    source_spans: tuple[SourceTextSpan, ...] = ()
+    reading_diagnostics: tuple[ReadingDiagnostic, ...] = ()
 
 
 class SpeechSegmentError(ValueError):
@@ -88,7 +91,7 @@ def _sentence_end(text: str, index: int) -> int | None:
 def ends_with_sentence_ending(text: str) -> bool:
     """制御タグと閉じ括弧を除き、文末で終わるsegmentを判定する。長文の途中分割は除外する。"""
     spoken = "".join(
-        token.value for token in parse_speech_notation(text).tokens if token.kind == "text"
+        token.value for token in parse_speech_notation(text).tokens if token.kind in {"text", "pronunciation"}
     ).rstrip()
     return any(
         _sentence_end(spoken, index) == len(spoken)
@@ -97,7 +100,7 @@ def ends_with_sentence_ending(text: str) -> bool:
     )
 
 
-def _split_long_text(text: str, offset: int, final_boundary: bool) -> list[_Atom]:
+def _split_long_text(text: str, offset: int, final_boundary: bool, protected=()) -> list[_Atom]:
     atoms: list[_Atom] = []
     remaining = text
     consumed = 0
@@ -127,6 +130,10 @@ def _split_long_text(text: str, offset: int, final_boundary: bool) -> list[_Atom
 
         if end <= 0:
             end = limit
+        for start, stop in protected:
+            if start < offset + consumed + end < stop:
+                end = start - offset - consumed if start > offset + consumed else stop - offset - consumed
+                break
         atoms.append(_Atom(remaining[:end], "text", offset + consumed, boundary_after=True))
         remaining = remaining[end:]
         consumed += end
@@ -135,7 +142,7 @@ def _split_long_text(text: str, offset: int, final_boundary: bool) -> list[_Atom
     return atoms
 
 
-def _text_atoms(text: str, offset: int) -> list[_Atom]:
+def _text_atoms(text: str, offset: int, protected=()) -> list[_Atom]:
     sentences: list[tuple[str, int, bool]] = []
     start = 0
     cursor = 0
@@ -152,7 +159,7 @@ def _text_atoms(text: str, offset: int) -> list[_Atom]:
 
     atoms: list[_Atom] = []
     for sentence, sentence_offset, has_sentence_end in sentences:
-        atoms.extend(_split_long_text(sentence, sentence_offset, final_boundary=has_sentence_end))
+        atoms.extend(_split_long_text(sentence, sentence_offset, final_boundary=has_sentence_end, protected=protected))
     return atoms
 
 
@@ -184,8 +191,14 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
     source = utterance.text
     atoms: list[_Atom] = []
     for token in notation.tokens:
-        if token.kind == "text":
-            atoms.extend(_text_atoms(token.value, token.start))
+        if token.kind in {"text", "pronunciation"}:
+            atoms.extend(
+                _text_atoms(
+                    token.value,
+                    token.start + (2 if token.kind == "pronunciation" else 0),
+                    protected=tuple((h.start, h.end) for h in utterance.reading_hints),
+                )
+            )
             continue
         raw = _raw_token_text(source, token)
         if token.kind == "reaction":
@@ -234,7 +247,9 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
 
     def flush() -> None:
         nonlocal current
-        rendered = "".join(atom.text for atom in current).strip()
+        raw_rendered = "".join(atom.text for atom in current)
+        trim = len(raw_rendered) - len(raw_rendered.lstrip())
+        rendered = raw_rendered.strip()
         if not rendered or not _has_body(current):
             current = []
             return
@@ -248,9 +263,24 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
                 scene_number=utterance.scene_number,
                 utterance_index=utterance.utterance_index,
             )
-        segments.append(SpeechSegment(
-            rendered, primary, listener_voice, utterance.performance_direction, utterance.language_code
-        ))
+        spans = []
+        cursor = 0
+        for atom in current:
+            if atom.kind == "text":
+                a, b = max(0, trim - cursor), min(len(atom.text), trim + len(rendered) - cursor)
+                if a < b:
+                    spans.append(SourceTextSpan(atom.offset + a, atom.offset + b, cursor + a - trim, cursor + b - trim))
+            cursor += len(atom.text)
+        segments.append(
+            SpeechSegment(
+                rendered,
+                primary,
+                listener_voice,
+                utterance.performance_direction,
+                utterance.language_code,
+                source_spans=tuple(spans),
+            )
+        )
         current = []
 
     for atom in atoms:

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-15
+
+### Added
+
+- Maintain a Pronunciation Dictionary per document with editable Japanese kana, English letter spelling, and English respelling. Save it with the work and use applied changes for playback before saving.
+- Generate initial pronunciation entries during non-Native import or regenerate them explicitly. Preserve existing entries, use a unique most frequent reading as the common pronunciation, and annotate less frequent readings in the script.
+- Override an individual occurrence with `{{word|pronunciation}}`; an empty pronunciation suppresses its document-wide entry.
+- Apply confirmed pronunciations only to the TTS request copy, preserving the original script, saved content, playback positions, and acting directions. Pronunciation and intonation improvements are not guaranteed.
+
+### Changed
+
+- Export works as Native JSON v2, including pronunciation dictionaries, instead of v1. Accept both v1 and v2 on import; v1 works start with an empty dictionary.
+
 ## [0.7.0] - 2026-11-06
 
 ### Added

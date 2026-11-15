@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { localizeUiError, type KnownErrorCode } from '@/i18n/errors'
 import { base64ToUint8Array, pcm16ToAudioBuffer } from './audio-decoder'
-import { playbackSourceAtPosition, type PlaybackStartPosition } from './fountain-scenes'
+import { type PlaybackStartPosition } from './fountain-scenes'
 
 const MAX_SCHEDULED_SOURCES = 32
 const MAX_BUFFERED_SECONDS = 32
@@ -25,7 +25,7 @@ export interface AudiobookPlayerProps {
   onPlayingChange: (playing: boolean) => void
   disabled?: boolean
   /** 保存せずに再生する本文・声割当。文途中からの再開にも使う。 */
-  draft?: Pick<DocumentDetail, 'source_fountain' | 'voice_assignments'>
+  draft?: Pick<DocumentDetail, 'source_fountain' | 'voice_assignments' | 'pronunciation_dictionary'>
   /** Optional guard run before playback starts; return false to block playback. */
   onBeforePlay?: () => boolean
   /** Current script cursor mapped to the first utterance to play. */
@@ -322,9 +322,8 @@ export function AudiobookPlayer({
       ? { sceneNumber, utteranceIndex }
       : { sceneNumber, utteranceIndex, sourceOffset }
     lastAudiblePositionRef.current = playbackPosition
-    const playbackDraft = draft && sourceOffset !== undefined
-      ? { ...draft, source_fountain: playbackSourceAtPosition(draft.source_fountain, playbackPosition) }
-      : draft
+    const playbackDraft = draft
+    const startSourceOffset = draft && sourceOffset !== undefined ? Array.from(draft.source_fountain.slice(0, sourceOffset)).length : undefined
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const path = playbackDraft ? '/api/v1/documents/playback' : `/api/v1/documents/${documentId}/playback`
     const wsUrl = `${protocol}//${window.location.host}${path}`
@@ -401,6 +400,7 @@ export function AudiobookPlayer({
         scene_number: sceneNumber,
         start_utterance_index: utteranceIndex,
         ...(playbackDraft ? { draft: playbackDraft } : {}),
+        ...(startSourceOffset !== undefined ? { start_source_offset: startSourceOffset } : {}),
       }))
     }
 
@@ -464,7 +464,7 @@ export function AudiobookPlayer({
           setStatus('error')
           const errorMessage = typeof msg.code === 'string' && msg.code.startsWith('VOICE_')
             ? localizeUiError(tErrors, { code: msg.code as KnownErrorCode }).message
-            : msg.message || t('analysis:player.genericError')
+            : msg.code === 'pronunciation_preflight_failed' ? t('analysis:dictionary.preflightFailed') : msg.message || t('analysis:player.genericError')
           setErrorMessage(errorMessage)
           if (msg.scene_number !== undefined && msg.utterance_index !== undefined) {
             setFailedPosition({

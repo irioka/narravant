@@ -18,6 +18,7 @@ from narravant.core.fountain import NARRATOR_SPEAKERS, normalize_speaker_name
 from narravant.core.gemini_safety import DEFAULT_SAFETY_THRESHOLD, gemini_safety_settings
 from narravant.core.settings import Settings
 from narravant.services.playback import PlannedUtterance
+from narravant.services.pronunciation import prepare_pronunciation_segment
 from narravant.services.speech_segments import (
     SegmentVoice,
     SpeechSegment,
@@ -90,16 +91,12 @@ def build_tts_request(
 ) -> dict[str, Any]:
     """Build the REST body for one supported Gemini sentence segment."""
     if segment.listener is not None:
-        raise TtsError(
-            "Gemini TTS では、割当済みカスタム声による二話者の重なり再生は未対応です。"
-        )
+        raise TtsError("Gemini TTS では、割当済みカスタム声による二話者の重なり再生は未対応です。")
 
     part: dict[str, Any] = {"text": segment.text}
     if segment.style:
         part["speechMetadata"] = {"style": segment.style}
-    voice_configuration: dict[str, Any] = {
-        "voiceConfig": {"voice": _normalize_tts_voice_id(segment.primary.voice_id)}
-    }
+    voice_configuration: dict[str, Any] = {"voiceConfig": {"voice": _normalize_tts_voice_id(segment.primary.voice_id)}}
 
     # The selected model is carried by the REST endpoint path, not this JSON body.
     _ = model
@@ -376,7 +373,9 @@ class TtsPlaybackCoordinator:
                         break
                     synthesis_started = monotonic()
                     first_audio = True
-                    stream = self.tts_client.synthesize_segment_stream(segment)
+                    stream = self.tts_client.synthesize_segment_stream(
+                        prepare_pronunciation_segment(segment, utterance.reading_hints)
+                    )
                     async with aclosing(stream):
                         async for chunk in stream:
                             if self._stopped:
@@ -385,7 +384,8 @@ class TtsPlaybackCoordinator:
                                 logger.debug(
                                     "Playback synthesis first_audio_wait_ms=%d scene_number=%d utterance_index=%d",
                                     round((monotonic() - synthesis_started) * 1000),
-                                    utterance.scene_number, utterance.utterance_index,
+                                    utterance.scene_number,
+                                    utterance.utterance_index,
                                 )
                                 first_audio = False
                             yield {

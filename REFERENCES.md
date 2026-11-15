@@ -90,6 +90,10 @@ Google. **Text-to-speech generation (TTS)** and **Generating content: SpeechMeta
 - Use: separate spoken text from sustained acting directions through `parts[].speechMetadata.style` and stream playback from the first PCM samples. Local pause and vocal delivery tags remain in the text. The application supports all 40 spellings in the official recommended vocal-tag list checked on 2026-10-26, including aliases. Requests are split by sentence and reuse the assigned voice ID. The application inserts configurable silence between narration sentences (1000 ms by default), before scene changes, and after spoken Scene Headings. Other speaker changes use their own configured pause, which is not added after headings; character sentence boundaries add no fixed silence.
 - Limits: acceptance of an API field does not demonstrate acting quality, timing, or clarity. Tags do not guarantee millisecond durations or eliminate API waiting time. Overlapping custom-voice playback is rejected before a request is sent. New adaptations use narrator explanations or natural sequential turns; this is not a playback fallback for existing pipe notation. SDK, model, and API support must be rechecked when updating the integration. The application does not retain generated audio.
 
+#### Local pronunciation annotations
+
+Pronunciation dictionaries and `{{word|pronunciation}}` annotations are local application features. Confirmed readings replace words only in the TTS request copy, with Japanese kana in corner quotes and English spelling in double quotes. This product choice was tested on limited samples; it is not a provider phoneme or SSML guarantee. The saved script and acting directions remain separate.
+
 ### REF-GEMINI-VOICE-DESIGN
 
 Google. **Voice design.**

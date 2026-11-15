@@ -112,6 +112,7 @@ export const documentDetailSchema = documentItemSchema.extend({
   emotion_arc: emotionArcSchema,
   source_fountain: z.string(),
   analysis: analysisSchema,
+  pronunciation_dictionary: GetDocumentDetailApiV1DocumentsDocIdGetResponse.shape.pronunciation_dictionary,
   capabilities: z.object({ can_edit: z.boolean(), can_share: z.boolean(), can_delete: z.boolean() }).optional(),
 })
 export const documentVersionSchema = z.object({

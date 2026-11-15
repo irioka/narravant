@@ -25,7 +25,7 @@ vi.mock('@/api/voices', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/voices')>(), createVoice: vi.fn(),
 }))
 vi.mock('./DocumentList', () => ({ DocumentList: () => null }))
-const { renderTabs } = vi.hoisted(() => ({ renderTabs: vi.fn(() => null) }))
+const { renderTabs } = vi.hoisted(() => ({ renderTabs: vi.fn((_props: import('./AnalysisTabsPanel').AnalysisTabsPanelProps) => null) }))
 vi.mock('./AnalysisTabsPanel', () => ({ AnalysisTabsPanel: renderTabs }))
 vi.mock('@/components/NarravantHeader', () => ({ NarravantHeader: ({ actions }: { actions: ReactNode }) => <TooltipProvider>{actions}</TooltipProvider> }))
 vi.mock('./TaskProgressDialog', () => ({ TaskProgressDialog: () => null }))
@@ -249,13 +249,19 @@ it.each([
   const generateAllItem = await screen.findByRole('menuitem', { name: '全話者の声を生成' })
   await waitFor(() => expect(generateAllItem).not.toHaveAttribute('aria-disabled', 'true'))
   await user.keyboard('{Escape}')
+  const pronunciationDictionary = { schema_version: 1 as const, initialization: 'completed' as const, entries: [{
+    id: '1250aa43-a1cb-47a3-a6e4-d2d83604f13c', surface: '場面', reading: 'ばめん',
+    language_code: 'ja-JP' as const, reading_format: 'kana' as const, scope: { type: 'document' as const },
+  }] }
+  act(() => renderTabs.mock.lastCall?.[0].onDraftChange?.({ pronunciation_dictionary: pronunciationDictionary }))
+  await waitFor(() => expect(renderTabs.mock.lastCall?.[0].document.pronunciation_dictionary).toEqual(pronunciationDictionary))
   fireEvent.click(screen.getByRole('button', { name: '再生開始' }))
   await waitFor(() => expect(DraftWebSocket.instances[0]?.sentMessages).toHaveLength(1))
   const ws = DraftWebSocket.instances[0]
   expect(ws.url).toMatch(/\/api\/v1\/documents\/playback$/)
   expect(JSON.parse(ws.sentMessages[0])).toEqual({
     action: 'start', scene_number: 2, start_utterance_index: 0,
-    draft: { source_fountain: draft.source_fountain, voice_assignments: [assignment, alice, bob] },
+    draft: { source_fountain: draft.source_fountain, voice_assignments: [assignment, alice, bob], pronunciation_dictionary: pronunciationDictionary },
   })
   expect(createVoice).toHaveBeenCalledTimes(3)
   expect(vi.mocked(createVoice).mock.calls.map((call) => call[1].speaker)).toEqual(['ナレーター', 'Alice', 'Bob'])
@@ -266,5 +272,39 @@ it.each([
   }
   expect(saveImportDraft).not.toHaveBeenCalled()
   expect(updateDocument).not.toHaveBeenCalled()
+  client.clear()
+})
+
+
+it('発音辞書と本文記法を一組の未保存ドラフトへ反映する', async () => {
+  const source = 'INT. ROOM - DAY #1#\n\n@ナレーター\n😀東海林さんと東海林さん。'
+  const draft = {
+    document_id: 'synthetic-dictionary-jump', version_id: 1, expected_version: null, title: '合成箇所選択',
+    source_fountain: source, scenes: [{ scene_number: 1, heading: 'INT. ROOM - DAY', text: '', dialogues: [] }],
+    metadata: {}, analysis: { status: 'completed' as const, characters: [], turning_points: [] },
+    narrator: { voice_traits: '' }, voice_assignments: [],
+    emotion_arc: { valence: [], tension: [], characters: {}, scene_mapping: [], valence_vector: [] },
+  }
+  vi.mocked(importDocument).mockResolvedValue({ task_id: 'synthetic-import', status: 'queued', task_type: 'import_document' })
+  vi.mocked(streamTaskProgress).mockImplementation(async (_id, callbacks) => { callbacks.onCompleted?.({ import_draft: draft }) })
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const { container } = render(
+    <QueryClientProvider client={client}>
+      <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider>
+        <MemoryRouter initialEntries={['/analysis/new']}>
+          <ImportSessionProvider><Routes><Route path="/analysis/new" element={<AnalysisPage />} /></Routes></ImportSessionProvider>
+        </MemoryRouter>
+      </VoiceLibraryProvider></LocaleProvider>
+    </QueryClientProvider>,
+  )
+  fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File([source], 'synthetic.fountain')] } })
+  fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
+  const editor = await screen.findByRole('textbox', { name: '脚本本文' }) as HTMLTextAreaElement
+  const annotated = source.replace('東海林', '{{東海林|しょうじ}}')
+  const dictionary = { schema_version: 1 as const, initialization: 'completed' as const, entries: [] }
+  act(() => renderTabs.mock.lastCall?.[0].onDraftChange?.({ source_fountain: annotated, pronunciation_dictionary: dictionary }))
+  await waitFor(() => expect(editor.value).toBe(annotated))
+  expect(renderTabs.mock.lastCall?.[0].document.pronunciation_dictionary).toEqual(dictionary)
+  expect(saveImportDraft).not.toHaveBeenCalled()
   client.clear()
 })

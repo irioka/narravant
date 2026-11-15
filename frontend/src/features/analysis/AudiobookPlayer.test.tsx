@@ -392,22 +392,15 @@ describe('AudiobookPlayer', () => {
     expect(screen.getByLabelText('ナレーターの語り口')).toHaveValue('')
   })
 
-  it('renders a scene number input and play button', () => {
-    const onPlayingChange = vi.fn()
-    renderPlayer({ disabled: false, documentId: 'doc-123', isPlaying: false, onPlayingChange, scenes })
+  it('starts with the default scene and jumps to the entered scene number', () => {
+    const onSceneJump = vi.fn()
+    renderPlayer({ disabled: false, documentId: 'doc-123', isPlaying: false, onPlayingChange: vi.fn(), onSceneJump, scenes })
 
     expect(screen.queryByText('朗読プレイヤー')).not.toBeInTheDocument()
     expect(screen.queryByText('待機中')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '再生開始' })).toBeInTheDocument()
-
-    expect(screen.getByRole('spinbutton', { name: '再生開始シーン番号' })).toHaveValue(1)
-  })
-
-  it('jumps to the entered scene number', () => {
-    const onSceneJump = vi.fn()
-    renderPlayer({ disabled: false, documentId: 'doc-123', isPlaying: false, onPlayingChange: vi.fn(), onSceneJump, scenes })
-
     const input = screen.getByRole('spinbutton', { name: '再生開始シーン番号' })
+    expect(input).toHaveValue(1)
     fireEvent.change(input, { target: { value: '2' } })
     fireEvent.keyDown(input, { key: 'Enter' })
 
@@ -580,15 +573,8 @@ describe('AudiobookPlayer', () => {
       action: 'start',
       scene_number: 1,
       start_utterance_index: 1,
-      draft: {
-        ...draft,
-        source_fountain: [
-          'INT. ROOM - DAY #1#',
-          '',
-          '@ナレーター',
-          '窓辺に小さな傘が置かれていた。',
-        ].join('\n'),
-      },
+      draft,
+      start_source_offset: Array.from(source.slice(0, sentenceStart)).length,
     })
     const ws = MockWebSocket.instances[0]
     ws.emitMessage({ event: 'utterance_start', speaker: 'ナレーター', scene_number: 1, utterance_index: 1 })

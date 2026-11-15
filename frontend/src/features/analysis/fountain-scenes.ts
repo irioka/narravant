@@ -73,7 +73,13 @@ function stripSpeechTags(text: string): string {
   return text.replace(SPEECH_TAGS, '')
 }
 
+function pronunciationWords(text: string): string {
+  // Project only the word for previews. Playback keeps raw offsets and resolves readings on the server.
+  return text.replace(/\{\{([^{}|\r\n]{1,80})\|[^{}|:\r\n]{0,80}\}\}/g, '$1')
+}
+
 function listenerSpeech(line: string, listener: string | undefined): { main: string; reactions: string[] } {
+  line = pronunciationWords(line)
   if (!listener) return { main: stripSpeechTags(line), reactions: [] }
   const reactions: string[] = []
   const main = line.replace(/\|([^|]+)\|/g, (_match, reaction: string) => {
@@ -97,6 +103,7 @@ export interface PlaybackStartPosition {
   utteranceIndex: number
   sourceOffset?: number
 }
+
 
 interface SourceLine {
   text: string
@@ -385,7 +392,7 @@ export function spokenCharacterNames(fountain: string): string[] {
     }
     if (currentCue && !isPerformanceDirection(line)) {
       cueHasSpeech = true
-      if (currentListener && /\|[^|]+\|/.test(line)) cueHasReaction = true
+      if (currentListener && listenerSpeech(line, currentListener).reactions.length > 0) cueHasReaction = true
     }
   }
   flush()

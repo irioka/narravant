@@ -58,6 +58,7 @@ from narravant.core.fountain import FountainParser
 from narravant.core.settings import Settings
 from narravant.core.valence_vector import ValenceVectorizer, default_valence_vectorizer
 from narravant.db.database import DocumentRepository, OptimisticLockError
+from narravant.domain.pronunciation import read_pronunciation_dictionary
 from narravant.services.ingestion import (
     DocumentAnalyzer,
     ImportDraftExpiredError,
@@ -446,6 +447,7 @@ async def get_document_detail(
             emotion_arc=arc_schema,
             narrator=narrator,
             voice_assignments=voice_assignments,
+            pronunciation_dictionary=read_pronunciation_dictionary(data.get("pronunciation_dictionary", {})),
         )
     except (KeyError, TypeError, ValidationError) as exc:
         raise ApiError(
@@ -505,6 +507,8 @@ async def update_document(
         structured_json["narrator"] = payload.narrator.model_dump()
     if payload.voice_assignments is not None:
         structured_json["voice_assignments"] = [assignment.model_dump() for assignment in payload.voice_assignments]
+    if "pronunciation_dictionary" in payload.model_fields_set:
+        structured_json["pronunciation_dictionary"] = payload.pronunciation_dictionary.model_dump(mode="json")
     if payload.title is not None:
         structured_json["metadata"]["title"] = payload.title.strip()
     title = str(structured_json["metadata"].get("title", "")).strip()

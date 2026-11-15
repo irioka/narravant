@@ -24,6 +24,7 @@ from narravant.api.schemas import VoiceAssignmentSchema
 from narravant.core.settings import Settings
 from narravant.db.database import DocumentRepository
 from narravant.db.voice_registry import VoiceRegistryRepository
+from narravant.domain.pronunciation import PronunciationDictionary
 from narravant.services.playback import (
     PlaybackPlanError,
     build_playback_plan,
@@ -66,6 +67,7 @@ class DraftPlaybackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_fountain: str = Field(min_length=1)
     voice_assignments: list[VoiceAssignmentSchema]
+    pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
 
 
 class PlaybackStartRequest(BaseModel):
@@ -75,6 +77,7 @@ class PlaybackStartRequest(BaseModel):
     action: Literal["start"]
     scene_number: int = Field(default=1, ge=1, strict=True)
     start_utterance_index: int = Field(default=0, ge=0, strict=True)
+    start_source_offset: int | None = Field(default=None, ge=0, strict=True)
     draft: DraftPlaybackRequest | None = None
     narrator_style: str | None = Field(default=None, max_length=500, strict=True)
     scene_pause_duration_ms: int | None = Field(default=None, ge=0, le=60000, strict=True)
@@ -187,6 +190,7 @@ async def document_playback_websocket(
         draft: DraftPlaybackRequest | None,
         narrator_style: str | None,
         pauses: dict[str, int],
+        start_source_offset: int | None,
     ) -> None:
         nonlocal coordinator
         try:
@@ -202,6 +206,7 @@ async def document_playback_websocket(
                 start_scene=start_scene,
                 start_utterance_index=start_utterance_index,
                 **({"narrator_style": narrator_style} if narrator_style else {}),
+                **({"start_source_offset": start_source_offset} if start_source_offset is not None else {}),
             )
             planned_voice_ids = list(
                 dict.fromkeys(
@@ -357,6 +362,8 @@ async def document_playback_websocket(
 
                 try:
                     request = PlaybackStartRequest.model_validate(msg)
+                    if request.start_source_offset is not None and request.draft is None:
+                        raise ValueError("source offset requires draft")
                     if (document_id is None) != (request.draft is not None):
                         raise ValueError("下書き再生には draft が必要です")
                 except (ValidationError, ValueError):
@@ -382,6 +389,7 @@ async def document_playback_websocket(
                         request.draft,
                         request.narrator_style,
                         resolve_playback_pauses(request, settings),
+                        request.start_source_offset,
                     )
                 )
 

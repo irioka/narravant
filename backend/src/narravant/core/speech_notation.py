@@ -5,10 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from narravant.core.pronunciation_notation import (
+    PronunciationNotationError,
+    is_pronunciation_start,
+    next_speech_pipe,
+    parse_pronunciation_at,
+)
+
 
 @dataclass(frozen=True)
 class SpeechToken:
-    kind: Literal["text", "vocal", "pause", "reaction"]
+    kind: Literal["text", "vocal", "pause", "reaction", "pronunciation"]
     value: str
     start: int
     end: int
@@ -128,7 +135,28 @@ def _parse_text_segment(
     tokens: list[SpeechToken] = []
     segment_start = 0
     cursor = 0
+    brackets = []
+    pairs = {"(": ")", "[": "]", "（": "）", "【": "】"}
     while cursor < len(text):
+        if is_pronunciation_start(text, cursor) and not brackets:
+            try:
+                annotation = parse_pronunciation_at(text, cursor)
+            except PronunciationNotationError:
+                raise SpeechNotationError("invalid_pronunciation_notation", offset=base_offset + cursor) from None
+            if segment_start < cursor:
+                tokens.append(
+                    SpeechToken("text", text[segment_start:cursor], base_offset + segment_start, base_offset + cursor)
+                )
+            tokens.append(
+                SpeechToken("pronunciation", annotation.surface, base_offset + cursor, base_offset + annotation.end)
+            )
+            cursor = annotation.end
+            segment_start = cursor
+            continue
+        if text[cursor] in pairs:
+            brackets.append(pairs[text[cursor]])
+        elif brackets and text[cursor] == brackets[-1]:
+            brackets.pop()
         if text[cursor] != "<":
             cursor += 1
             continue
@@ -203,7 +231,7 @@ def _parse_speech_notation(
     tokens: list[SpeechToken] = []
     cursor = 0
     while cursor < len(text):
-        pipe = text.find("|", cursor)
+        pipe = next_speech_pipe(text, cursor)
         if pipe < 0:
             tokens.extend(
                 _parse_text_segment(
@@ -220,7 +248,7 @@ def _parse_speech_notation(
                 strict_unknown_tags=strict_unknown_tags,
             )
         )
-        close = text.find("|", pipe + 1)
+        close = next_speech_pipe(text, pipe + 1)
         if close < 0:
             raise SpeechNotationError("unclosed_pipe", offset=pipe)
         reaction_text = text[pipe + 1 : close]
@@ -229,6 +257,8 @@ def _parse_speech_notation(
             base_offset=pipe + 1,
             strict_unknown_tags=strict_unknown_tags,
         )
+        if any(token.kind == "pronunciation" for token in reaction_tokens):
+            raise SpeechNotationError("pronunciation_in_reaction", offset=pipe)
         if not any(token.kind == "text" and token.value.strip() for token in reaction_tokens):
             raise SpeechNotationError("empty_reaction", offset=pipe)
         tokens.append(
@@ -241,7 +271,9 @@ def _parse_speech_notation(
         )
         cursor = close + 1
 
-    if not any(token.kind == "text" and token.value.strip() for token in tokens if token.kind != "reaction"):
+    if not any(
+        token.kind in {"text", "pronunciation"} and token.value.strip() for token in tokens if token.kind != "reaction"
+    ):
         raise SpeechNotationError("missing_primary_speech", offset=0)
     if not any(token.kind == "reaction" for token in tokens):
         raise SpeechNotationError("listener_note_without_reaction", offset=0)
@@ -268,7 +300,7 @@ def validate_generated_speech_notation(text: str, listener: str | None = None) -
 
 
 def _spoken_text(tokens: tuple[SpeechToken, ...] | list[SpeechToken]) -> str:
-    return "".join(token.value for token in tokens if token.kind == "text")
+    return "".join(token.value for token in tokens if token.kind in {"text", "pronunciation"})
 
 
 def spoken_turns(speaker: str, notation: SpeechNotation) -> tuple[tuple[str, str], ...]:
@@ -284,7 +316,7 @@ def spoken_turns(speaker: str, notation: SpeechNotation) -> tuple[tuple[str, str
 
     for token in notation.tokens:
         if token.kind != "reaction":
-            if token.kind == "text":
+            if token.kind in {"text", "pronunciation"}:
                 primary_parts.append(token.value)
             continue
         flush_primary()

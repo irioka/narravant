@@ -168,6 +168,7 @@ export function AnalysisPage() {
           emotion_arc: draft.value.emotion_arc,
           narrator: draft.value.narrator,
           voice_assignments: draft.value.voice_assignments,
+          pronunciation_dictionary: draft.value.pronunciation_dictionary,
         })
         return getDocument(published.document_id)
       }
@@ -181,11 +182,12 @@ export function AnalysisPage() {
         emotion_arc: draft.value.emotion_arc,
         narrator: draft.value.narrator,
         voice_assignments: draft.value.voice_assignments,
+        ...(JSON.stringify(draft.value.pronunciation_dictionary) !== JSON.stringify(draft.base.pronunciation_dictionary) ? { pronunciation_dictionary: draft.value.pronunciation_dictionary } : {}),
       })
     },
     onSuccess: async (saved) => {
       setSelectedVersionId(undefined)
-      setDraftState({ base: saved, value: saved })
+      setDraftState({ base: structuredClone(saved), value: structuredClone(saved) })
       queryClient.setQueryData(['document', saved.document_id], saved)
       await queryClient.invalidateQueries({ queryKey: ['document', documentId, 'versions'] })
       await queryClient.invalidateQueries({ queryKey: ['documents'] })
@@ -319,14 +321,14 @@ export function AnalysisPage() {
     if (!loadedDocument) return
     queueMicrotask(() => setDraftState((current) => {
       if (current?.base.document_id === loadedDocument.document_id && current.base.version_id === loadedDocument.version_id) return current
-      return { base: loadedDocument, value: loadedDocument, pendingCurrentVersionId: selectedVersionId }
+      return { base: structuredClone(loadedDocument), value: structuredClone(loadedDocument), pendingCurrentVersionId: selectedVersionId }
     }))
   }, [loadedDocument, selectedVersionId])
   const activeDraftState = isDraftForRoute(draftState, documentId) ? draftState : undefined
   const document = activeDraftState?.value ?? loadedDocument
   const isDirty = useMemo(() => {
-    const editableDraft = activeDraftState && { title: activeDraftState.value.title, source_fountain: activeDraftState.value.source_fountain, metadata: activeDraftState.value.metadata, analysis: activeDraftState.value.analysis, emotion_arc: activeDraftState.value.emotion_arc, narrator: activeDraftState.value.narrator, voice_assignments: activeDraftState.value.voice_assignments }
-    const editableBase = activeDraftState && { title: activeDraftState.base.title, source_fountain: activeDraftState.base.source_fountain, metadata: activeDraftState.base.metadata, analysis: activeDraftState.base.analysis, emotion_arc: activeDraftState.base.emotion_arc, narrator: activeDraftState.base.narrator, voice_assignments: activeDraftState.base.voice_assignments }
+    const editableDraft = activeDraftState && { title: activeDraftState.value.title, source_fountain: activeDraftState.value.source_fountain, metadata: activeDraftState.value.metadata, analysis: activeDraftState.value.analysis, emotion_arc: activeDraftState.value.emotion_arc, narrator: activeDraftState.value.narrator, voice_assignments: activeDraftState.value.voice_assignments, pronunciation_dictionary: activeDraftState.value.pronunciation_dictionary }
+    const editableBase = activeDraftState && { title: activeDraftState.base.title, source_fountain: activeDraftState.base.source_fountain, metadata: activeDraftState.base.metadata, analysis: activeDraftState.base.analysis, emotion_arc: activeDraftState.base.emotion_arc, narrator: activeDraftState.base.narrator, voice_assignments: activeDraftState.base.voice_assignments, pronunciation_dictionary: activeDraftState.base.pronunciation_dictionary }
     return Boolean(activeDraftState && (!activeDraftState.value.is_saved || JSON.stringify(editableDraft) !== JSON.stringify(editableBase) || activeDraftState.pendingCurrentVersionId !== undefined))
   }, [activeDraftState])
   const updateDraft = (update: AnalysisDraftUpdate & Partial<Pick<DocumentDetail, 'emotion_arc' | 'source_fountain'>>) => {
@@ -481,8 +483,8 @@ export function AnalysisPage() {
 
   return withImportDialog(<AnalysisLayout documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })}
     actions={<><ImportAction /><IconAction label={t('importExport:export.title')} onClick={() => { stopPlayback(); setExportOpen(true) }}><FileOutput /></IconAction><IconAction disabled={!document.capabilities.can_delete} destructive label={t('common:actions.delete')} onClick={() => { stopPlayback(); setDeleteOpen(true) }}><Trash2 /></IconAction></>}
-    tabs={<AnalysisTabsPanel activeSceneNumber={activeSceneNumber} document={document} onDraftChange={!isPlaybackActive ? updateDraft : undefined} onOpenSimilarities={() => setSimilarityOpen(true)} onReanalyze={canReanalyze ? () => setReanalyzeOpen(true) : undefined} onSceneSelect={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} onSelectVersion={selectHistoryVersion} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} versions={versionsQuery.data?.items ?? []} />}
-    editor={<EditorPane activeScene={selectedScene} editable={Boolean(document.capabilities.can_edit && !isPlaybackActive)} isSaving={saveMutation.isPending} onChange={(source_fountain) => updateDraft({ source_fountain })} onCursorPositionChange={(position) => setPlaybackStart(position ? { ...position, documentId: document.document_id } : undefined)} onSave={requestSave} isPlaybackActive={isPlaybackActive} player={(onPositionChange) => <AudiobookPlayer documentId={document.document_id} draft={activeDraftState?.importTaskId || isDirty ? { source_fountain: document.source_fountain, voice_assignments: document.voice_assignments ?? [] } : undefined} isPlaying={isPlaybackActive} onBeforePlay={() => { const missing = missingVoiceSpeakers(document); if (missing.length > 0) { setMissingVoices(missing); return false } return true }} onPlaybackPositionChange={onPositionChange} onPlayingChange={setIsPlaybackActive} onSceneJump={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} playbackStart={playbackStart?.documentId === document.document_id ? playbackStart : undefined} scenes={document.scenes} stopSignal={playbackStopVersion} />} saveEnabled={Boolean(document.capabilities.can_edit && isDirty && !isPlaybackActive && !hasActiveTask)} sceneJumpVersion={sceneJumpVersion} value={document.source_fountain} />}
+    tabs={<AnalysisTabsPanel importTaskId={activeDraftState?.importTaskId} activeSceneNumber={activeSceneNumber} document={document} onDraftChange={!isPlaybackActive ? updateDraft : undefined} onOpenSimilarities={() => setSimilarityOpen(true)} onReanalyze={canReanalyze ? () => setReanalyzeOpen(true) : undefined} onSceneSelect={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} onSelectVersion={selectHistoryVersion} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} versions={versionsQuery.data?.items ?? []} />}
+    editor={<EditorPane activeScene={selectedScene} editable={Boolean(document.capabilities.can_edit && !isPlaybackActive)} isSaving={saveMutation.isPending} onChange={(source_fountain) => updateDraft({ source_fountain })} onCursorPositionChange={(position) => setPlaybackStart(position ? { ...position, documentId: document.document_id } : undefined)} onSave={requestSave} isPlaybackActive={isPlaybackActive} player={(onPositionChange) => <AudiobookPlayer documentId={document.document_id} draft={activeDraftState?.importTaskId || isDirty || playbackStart?.sourceOffset !== undefined ? { source_fountain: document.source_fountain, voice_assignments: document.voice_assignments ?? [], pronunciation_dictionary: document.pronunciation_dictionary } : undefined} isPlaying={isPlaybackActive} onBeforePlay={() => { const missing = missingVoiceSpeakers(document); if (missing.length > 0) { setMissingVoices(missing); return false } return true }} onPlaybackPositionChange={onPositionChange} onPlayingChange={setIsPlaybackActive} onSceneJump={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} playbackStart={playbackStart?.documentId === document.document_id ? playbackStart : undefined} scenes={document.scenes} stopSignal={playbackStopVersion} />} saveEnabled={Boolean(document.capabilities.can_edit && isDirty && !isPlaybackActive && !hasActiveTask)} sceneJumpVersion={sceneJumpVersion} value={document.source_fountain} />}
     content={<AnalysisContent onInteractionStateChange={setInteraction} document={document} isDraft={Boolean(activeDraftState?.importTaskId)} onDraftChange={!isPlaybackActive ? updateDraft : undefined} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} />}
   >
     <ValenceSimilarityDialog items={similaritiesQuery.data?.items.map((item) => ({ label: item.name, value: item.percentage.toFixed(2) })) ?? []} onOpenChange={setSimilarityOpen} open={similarityOpen} />
