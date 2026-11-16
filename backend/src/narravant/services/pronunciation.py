@@ -76,6 +76,10 @@ def reading_language(parsed):
     return "en-US" if re.search(r"[A-Za-z]", text) else ""
 
 
+def _kanji(char):
+    return bool(char) and ("\u3400" <= char <= "\u9fff" or char in "々〆")
+
+
 def _boundary(text, start, end, surface):
     before, after = text[start - 1 : start] if start else "", text[end : end + 1]
     if any(c.isascii() and c.isalnum() for c in surface):
@@ -88,8 +92,20 @@ def _boundary(text, start, end, surface):
         surface[-1] in numeric and after in numeric and after
     ):
         return False
-    # Registered Japanese words can be suffixes inside a continuous kanji phrase.
-    return True
+    return not ((_kanji(surface[0]) and _kanji(before)) or (_kanji(surface[-1]) and _kanji(after)))
+
+
+def has_ordinary_surface(utterance, surface: str) -> bool:
+    """Return whether surface appears in ordinary text with valid word boundaries."""
+    if not surface:
+        return False
+    for start, end in ordinary_ranges(utterance):
+        pos = utterance.text.find(surface, start, end)
+        while pos != -1:
+            if _boundary(utterance.text, pos, pos + len(surface), surface):
+                return True
+            pos = utterance.text.find(surface, pos + 1, end)
+    return False
 
 
 def resolve_readings(

@@ -149,13 +149,13 @@ def is_transient_vertex_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, TRANSIENT_NETWORK_EXCEPTIONS):
         return True
-    try:
-        import httpx
-
-        if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+    for module_name in ("httpx", "httpx2"):
+        try:
+            http_module = __import__(module_name)
+        except ImportError:
+            continue
+        if isinstance(exc, (http_module.TransportError, http_module.TimeoutException)):
             return True
-    except ImportError:
-        pass
     return False
 
 
@@ -773,6 +773,7 @@ class VertexDocumentAnalyzer:
     """Calls Vertex Gemini and rejects invalid or partial analysis payloads."""
 
     def __init__(self, settings: Settings) -> None:
+        self._settings = settings
         self.performance_review_max_output_tokens = settings.gemini_performance_review_max_output_tokens
         self.source_voice_traits_max_attempts = settings.gemini_source_voice_traits_max_attempts
         self.source_voice_traits_max_output_tokens = settings.gemini_source_voice_traits_max_output_tokens
@@ -807,12 +808,75 @@ class VertexDocumentAnalyzer:
         self.scene_writing_max_output_tokens = settings.gemini_scene_writing_max_output_tokens
         self.verification_max_output_tokens = settings.gemini_verification_max_output_tokens
         self.verification_max_attempts = settings.gemini_verification_max_attempts
+        self._configured_default_model = settings.gemini_model
+        self._configured_default_thinking_level = settings.gemini_thinking_level
+        self._configured_minimum_output_tokens = settings.gemini_minimum_output_tokens
+        self._configured_connection_timeout_seconds = settings.gemini_connection_timeout_seconds
+        self._configured_chunk_timeout_seconds = settings.gemini_chunk_timeout_seconds
+        self._configured_http_timeout_milliseconds = settings.gemini_http_timeout_milliseconds
 
-    def _create_client(self) -> Any:
+    def _resolve_operation_settings(self, operation: str | None = None) -> tuple[str, str, int, int, int, int]:
+        """Resolve effective model, thinking level, min output tokens, and timeouts for an operation."""
+        current_model = getattr(self, "model", "")
+        current_thinking = getattr(self, "thinking_level", "LOW")
+        default_min_tokens = getattr(self, "minimum_output_tokens", 1)
+        current_conn = getattr(self, "connection_timeout_seconds", 300)
+        current_chunk = getattr(self, "chunk_timeout_seconds", 60)
+        default_http_ms = getattr(self, "http_timeout_milliseconds", 1800000)
+        settings = getattr(self, "_settings", None)
+        if settings is None or not operation or not hasattr(settings, "resolve_gemini_operation"):
+            return (
+                current_model,
+                current_thinking,
+                default_min_tokens,
+                current_conn,
+                current_chunk,
+                default_http_ms,
+            )
+
+        resolved = settings.resolve_gemini_operation(operation)
+        configured_model = getattr(self, "_configured_default_model", current_model)
+        configured_thinking = getattr(self, "_configured_default_thinking_level", current_thinking)
+        configured_min_tokens = getattr(self, "_configured_minimum_output_tokens", default_min_tokens)
+        configured_conn = getattr(self, "_configured_connection_timeout_seconds", current_conn)
+        configured_chunk = getattr(self, "_configured_chunk_timeout_seconds", current_chunk)
+        configured_http = getattr(self, "_configured_http_timeout_milliseconds", default_http_ms)
+
+        model = resolved.model if current_model == configured_model else current_model
+        thinking_level = resolved.thinking_level if current_thinking == configured_thinking else current_thinking
+        if model != resolved.model and hasattr(settings, "resolve_model_limits"):
+            model_min_tokens, model_conn, model_chunk, model_http = settings.resolve_model_limits(model)
+        else:
+            model_min_tokens = resolved.minimum_output_tokens
+            model_conn = resolved.connection_timeout_seconds
+            model_chunk = resolved.chunk_timeout_seconds
+            model_http = resolved.http_timeout_milliseconds
+
+        minimum_output_tokens = model_min_tokens if default_min_tokens == configured_min_tokens else default_min_tokens
+        connection_timeout_seconds = model_conn if current_conn == configured_conn else current_conn
+        chunk_timeout_seconds = model_chunk if current_chunk == configured_chunk else current_chunk
+        http_timeout_milliseconds = model_http if default_http_ms == configured_http else default_http_ms
+        return (
+            model,
+            thinking_level,
+            minimum_output_tokens,
+            connection_timeout_seconds,
+            chunk_timeout_seconds,
+            http_timeout_milliseconds,
+        )
+
+    def _create_client(self, *, http_timeout_milliseconds: int | None = None) -> Any:
         """Create one async transport per event loop so connections never cross loop boundaries."""
         from google import genai
 
-        return genai.Client(api_key=self.api_key, http_options={"timeout": self.http_timeout_milliseconds})
+        timeout_ms = self.http_timeout_milliseconds if http_timeout_milliseconds is None else http_timeout_milliseconds
+        return genai.Client(
+            api_key=self.api_key,
+            http_options={
+                "api_version": "v1beta",
+                "timeout": timeout_ms,
+            },
+        )
 
     def convert_text_to_fountain(
         self,
@@ -1145,10 +1209,23 @@ class VertexDocumentAnalyzer:
         allow_non_stop: bool,
         max_output_tokens: int | None = None,
     ) -> CollectedStream:
-        request_config = self._request_config(config, max_output_tokens=max_output_tokens)
+        (
+            model,
+            thinking_level,
+            _minimum_output_tokens,
+            connection_timeout_seconds,
+            chunk_timeout_seconds,
+            http_timeout_milliseconds,
+        ) = self._resolve_operation_settings(operation)
+        request_config = self._request_config(config, max_output_tokens=max_output_tokens, operation=operation)
         received_before_retry = 0
         anti_recitation_added = False
-        client = self._create_client()
+        if "_create_client" in self.__dict__ or http_timeout_milliseconds == getattr(
+            self, "http_timeout_milliseconds", http_timeout_milliseconds
+        ):
+            client = self._create_client()
+        else:
+            client = self._create_client(http_timeout_milliseconds=http_timeout_milliseconds)
         try:
             for generation_attempt in range(1, self.generation_max_attempts + 1):
                 logger.debug(
@@ -1159,30 +1236,34 @@ class VertexDocumentAnalyzer:
                     attempt,
                     generation_attempt,
                     self.generation_max_attempts,
-                    self.model,
+                    model,
                     request_config["max_output_tokens"],
-                    self.thinking_level,
-                    self.connection_timeout_seconds,
-                    self.chunk_timeout_seconds,
+                    thinking_level,
+                    connection_timeout_seconds,
+                    chunk_timeout_seconds,
                 )
                 chunks: list[str] = []
                 received_characters = 0
                 terminal_response: Any | None = None
                 try:
-                    connection_deadline = monotonic() + self.connection_timeout_seconds
+                    connection_deadline = monotonic() + connection_timeout_seconds
                     stream = await self._await_stream_value(
                         client.aio.models.generate_content_stream(
-                            model=self.model, contents=contents, config=request_config
+                            model=model, contents=contents, config=request_config
                         ),
                         phase="connection",
                         phase_deadline=connection_deadline,
                         processing_deadline=processing_deadline,
+                        phase_timeout_seconds=connection_timeout_seconds,
                     )
                     first_chunk = True
                     while True:
                         timeout_phase = "connection" if first_chunk else "chunk"
+                        phase_timeout_seconds = (
+                            connection_timeout_seconds if first_chunk else chunk_timeout_seconds
+                        )
                         phase_deadline = (
-                            connection_deadline if first_chunk else monotonic() + self.chunk_timeout_seconds
+                            connection_deadline if first_chunk else monotonic() + chunk_timeout_seconds
                         )
                         try:
                             chunk = await self._await_stream_value(
@@ -1190,6 +1271,7 @@ class VertexDocumentAnalyzer:
                                 phase=timeout_phase,
                                 phase_deadline=phase_deadline,
                                 processing_deadline=processing_deadline,
+                                phase_timeout_seconds=phase_timeout_seconds,
                             )
                         except StopAsyncIteration:
                             break
@@ -1343,6 +1425,7 @@ class VertexDocumentAnalyzer:
         phase: str,
         phase_deadline: float,
         processing_deadline: float,
+        phase_timeout_seconds: int | None = None,
     ) -> Any:
         phase_remaining = phase_deadline - monotonic()
         processing_remaining = processing_deadline - monotonic()
@@ -1352,7 +1435,11 @@ class VertexDocumentAnalyzer:
             effective_timeout = processing_remaining
         else:
             timeout_phase = phase
-            timeout_seconds = self.connection_timeout_seconds if phase == "connection" else self.chunk_timeout_seconds
+            timeout_seconds = (
+                phase_timeout_seconds
+                if phase_timeout_seconds is not None
+                else (self.connection_timeout_seconds if phase == "connection" else self.chunk_timeout_seconds)
+            )
             effective_timeout = phase_remaining
         if effective_timeout <= 0:
             close = getattr(awaitable, "close", None)
@@ -1364,14 +1451,19 @@ class VertexDocumentAnalyzer:
         except TimeoutError as exc:
             raise VertexStreamTimeoutError(timeout_phase, timeout_seconds) from exc
 
-    def _request_config(self, config: dict[str, Any] | None, max_output_tokens: int | None = None) -> dict[str, Any]:
+    def _request_config(
+        self,
+        config: dict[str, Any] | None,
+        max_output_tokens: int | None = None,
+        *,
+        operation: str | None = None,
+    ) -> dict[str, Any]:
+        _, thinking_level, minimum_output_tokens, _, _, _ = self._resolve_operation_settings(operation)
         request_config = dict(config or {})
         request_config["safety_settings"] = gemini_safety_settings(self.safety_threshold)
         request_config["automatic_function_calling"] = {"disable": True}
-        request_config["max_output_tokens"] = max(
-            self.minimum_output_tokens, max_output_tokens or self.max_output_tokens
-        )
-        request_config["thinking_config"] = {"thinking_level": self.thinking_level}
+        request_config["max_output_tokens"] = max(minimum_output_tokens, max_output_tokens or self.max_output_tokens)
+        request_config["thinking_config"] = {"thinking_level": thinking_level}
         return request_config
 
     @staticmethod
@@ -1849,8 +1941,6 @@ class VertexDocumentAnalyzer:
     def extract_pronunciation_candidates(self, fragments, *, deadline=None, ensure_not_cancelled=None):
         from narravant.services.pronunciation_generation import CandidateProposalWindow, anchor_candidate_proposals
 
-        if self.minimum_output_tokens > 4096:
-            raise ValueError("pronunciation_model_output_budget")
         if ensure_not_cancelled:
             ensure_not_cancelled()
         prompt = (
@@ -1879,7 +1969,7 @@ class VertexDocumentAnalyzer:
             config={"response_mime_type": "application/json"},
             operation="pronunciation_dictionary",
             processing_deadline=deadline,
-            max_output_tokens=4096,
+            max_output_tokens=32768,
         )
         if not stream.finish_reasons or any(reason != "STOP" for reason in stream.finish_reasons):
             raise ValueError("pronunciation_incomplete_window")

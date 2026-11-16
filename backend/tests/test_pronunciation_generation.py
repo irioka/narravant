@@ -119,17 +119,34 @@ def test_vertex_incomplete_json_is_never_accepted(finish):
     analyzer._collect_stream_text = collect
     with pytest.raises(ValueError, match="incomplete_window"):
         analyzer.extract_pronunciation_candidates([{"fragment_id": "0", "text": "Synthetic", "language_code": "en-US"}])
-    assert len(requests) == 1 and requests[0]["max_output_tokens"] == 4096
+    assert len(requests) == 1 and requests[0]["max_output_tokens"] == 32768
 
 
-def test_vertex_model_minimum_above_budget_fails_without_collecting():
-    from narravant.services.vertex_analysis import VertexDocumentAnalyzer
+def test_vertex_model_minimum_above_32768_expands_pronunciation_output_budget():
+    from narravant.services.vertex_analysis import CollectedStream, VertexDocumentAnalyzer
 
     analyzer = VertexDocumentAnalyzer.__new__(VertexDocumentAnalyzer)
-    analyzer.minimum_output_tokens = 32768
-    analyzer._collect_stream_text = lambda **kwargs: pytest.fail("over-budget provider call")
-    with pytest.raises(ValueError, match="output_budget"):
-        analyzer.extract_pronunciation_candidates([])
+    analyzer.minimum_output_tokens = 40960
+    analyzer.max_output_tokens = 65536
+    analyzer.thinking_level = "MEDIUM"
+    analyzer.safety_threshold = "BLOCK_NONE"
+    request_configs = []
+
+    def collect(**kwargs):
+        assert kwargs["max_output_tokens"] == 32768
+        request_configs.append(
+            analyzer._request_config(
+                kwargs["config"],
+                max_output_tokens=kwargs["max_output_tokens"],
+                operation=kwargs["operation"],
+            )
+        )
+        return CollectedStream('{"candidates":[]}', 17, ("STOP",))
+
+    analyzer._collect_stream_text = collect
+    assert analyzer.extract_pronunciation_candidates([]) == {"candidates": []}
+    assert len(request_configs) == 1
+    assert request_configs[0]["max_output_tokens"] == 40960
 
 
 def test_pronunciation_uses_json_mode_and_validates_schema_locally():
@@ -322,7 +339,7 @@ def test_quote_proposals_resolve_repeated_words_and_emoji_without_model_offsets(
     analyzer._collect_stream_text = collect
     result = analyzer.extract_pronunciation_candidates([{"fragment_id": "0", "text": text, "language_code": "ja-JP"}])
     assert [(c["start"], c["end"]) for c in result["candidates"]] == [(1, 3), (6, 8)]
-    assert len(calls) == 1 and calls[0]["max_output_tokens"] == 4096
+    assert len(calls) == 1 and calls[0]["max_output_tokens"] == 32768
     schema = json.loads(calls[0]["contents"].rsplit("\nOUTPUT JSON SCHEMA:\n", 1)[1])
     assert "start" not in schema["$defs"]["CandidateProposal"]["properties"]
 
@@ -496,7 +513,7 @@ class RepeatedWordAnalyzer:
             [("document", "にんき")],
         ),
         ("人気の店、人気のない道。", [("document", None)]),
-        ("不人気の店、不人気の店、不人気の店。", [("document", "にんき")]),
+        ("不人気の店、不人気の店、不人気の店。", []),
     ],
 )
 def test_ai_common_pronunciation_uses_the_unique_most_frequent_reading(text, expected):

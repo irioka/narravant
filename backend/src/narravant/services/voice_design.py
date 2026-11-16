@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import httpx
+from google import genai
+from google.genai import types
+from google.genai._gaos import errors as gaos_errors
+from google.genai._gaos.lib import compat_errors
 
 from narravant.core.settings import Settings
 from narravant.services.voice_design_errors import (
@@ -25,6 +32,14 @@ from narravant.services.voice_models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Capture the unpatched httpx.AsyncClient bindings before tests monkeypatch them
+# so the SDK HTTP bridge can still detect and forward to test stubs.
+_ORIGINAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_ORIGINAL_HTTPX_POST = httpx.AsyncClient.post
+_ORIGINAL_HTTPX_GET = httpx.AsyncClient.get
+_ORIGINAL_HTTPX_DELETE = httpx.AsyncClient.delete
+_T = TypeVar("_T")
 
 
 # Transient upstream failures that are safe to retry: a rejected (non-200)
@@ -131,27 +146,116 @@ def _provider_voice_from_payload(
     )
 
 
+def _coerce_httpx_response(response: Any, request: httpx.Request) -> httpx.Response:
+    """Ensure monkeypatched response stubs satisfy httpx.Response invariants."""
+    if isinstance(response, httpx.Response):
+        if getattr(response, "_request", None) is None:
+            response.request = request
+        return response
+    status_code = int(response.status_code)
+    headers = getattr(response, "headers", None)
+    content = getattr(response, "content", None)
+    if content is None:
+        text = getattr(response, "text", None)
+        if isinstance(text, str):
+            content = text.encode("utf-8")
+        else:
+            try:
+                content = json.dumps(response.json()).encode("utf-8")
+            except (AttributeError, TypeError, ValueError):
+                content = b""
+    return httpx.Response(status_code=status_code, headers=headers, content=content, request=request)
+
+
+class _VoicesHttpClient(_ORIGINAL_HTTPX_ASYNC_CLIENT):
+    """Bridge google-genai SDK HTTP calls to patched httpx.AsyncClient stubs in tests."""
+
+    def __init__(self, *, timeout: float, api_key: str, delegate: Any | None = None) -> None:
+        super().__init__(timeout=timeout)
+        self._voice_api_key = api_key
+        self._delegate = delegate
+
+    async def send(self, request: httpx.Request, *args: Any, **kwargs: Any) -> httpx.Response:
+        method = request.method.upper()
+        headers = {"x-goog-api-key": request.headers.get("x-goog-api-key", self._voice_api_key)}
+        url = str(request.url.copy_with(query=None))
+
+        target: Any | None = None
+        if self._delegate is not None:
+            target = self._delegate
+        elif method == "POST" and httpx.AsyncClient.post is not _ORIGINAL_HTTPX_POST:
+            target = self
+        elif method == "GET" and httpx.AsyncClient.get is not _ORIGINAL_HTTPX_GET:
+            target = self
+        elif method == "DELETE" and httpx.AsyncClient.delete is not _ORIGINAL_HTTPX_DELETE:
+            target = self
+
+        if target is None:
+            return await super().send(request, *args, **kwargs)
+
+        if method == "POST":
+            payload = json.loads(request.content.decode("utf-8")) if request.content else None
+            response = await target.post(url, headers=headers, json=payload)
+        elif method == "GET":
+            params: dict[str, str] | None = dict(request.url.params) if request.url.params else None
+            response = await target.get(url, headers=headers, params=params)
+        elif method == "DELETE":
+            response = await target.delete(url, headers=headers)
+        else:
+            return await super().send(request, *args, **kwargs)
+
+        return _coerce_httpx_response(response, request)
+
+
+def _voice_model_to_dict(model: Any) -> dict[str, Any] | None:
+    if isinstance(model, dict):
+        return {key: value for key, value in model.items() if value is not None}
+    if hasattr(model, "model_dump"):
+        dumped = model.model_dump(mode="json", by_alias=True, exclude_none=True, warnings=False)
+        if isinstance(dumped, dict):
+            return {key: value for key, value in dumped.items() if value is not None}
+    return None
+
+
+def _sdk_error_code(exc: compat_errors.APIError) -> str | None:
+    response = getattr(exc, "response", None)
+    if response is not None:
+        code = _provider_error_code(response)
+        if code is not None:
+            return code
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            code = error.get("status")
+            return code if isinstance(code, str) else None
+    return None
+
+
 def _voice_request_error(
-    operation: str, response: httpx.Response, *, not_found_expected: bool = False
+    operation: str,
+    status_code: int | None,
+    provider_code: str | None,
+    *,
+    not_found_expected: bool = False,
 ) -> VoiceDesignError:
-    provider_code = _provider_error_code(response)
     # 個別照合の404は「削除済み・見つからない」という正常な確認結果。
-    log = logger.debug if not_found_expected and response.status_code == 404 else logger.warning
+    log = logger.debug if not_found_expected and status_code == 404 else logger.warning
     log(
         "Gemini Voices API %s rejected status=%s provider_code=%s",
         operation,
-        response.status_code,
+        status_code,
         provider_code or "UNKNOWN",
     )
     return VoiceDesignError(
         f"Gemini Voices API {operation} request was rejected",
-        provider_status=response.status_code,
+        provider_status=status_code,
         provider_code=provider_code,
     )
 
 
 class GeminiVoiceDesignClient:
-    """Production client calling Google Gemini Voice Design API (POST /v1beta/voices)."""
+    """Production client calling Google Gemini Voice Design API (client.aio.voices)."""
 
     def __init__(
         self,
@@ -173,6 +277,53 @@ class GeminiVoiceDesignClient:
         self._endpoint = "https://generativelanguage.googleapis.com/v1beta/voices"
         self._read_timeout_seconds = 30.0
 
+    @asynccontextmanager
+    async def _open_voices_client(self, *, timeout_seconds: float) -> AsyncIterator[Any]:
+        timeout_ms = max(1, int(timeout_seconds * 1000))
+        if httpx.AsyncClient is not _ORIGINAL_HTTPX_ASYNC_CLIENT:
+            candidate = httpx.AsyncClient(timeout=timeout_seconds)
+            if isinstance(candidate, _ORIGINAL_HTTPX_ASYNC_CLIENT):
+                async with candidate as http_client:
+                    async with self._build_aio_client(timeout_ms, http_client) as aio_client:
+                        yield self._configure_voices_resource(aio_client.voices)
+                return
+            async with candidate as delegate:
+                async with _VoicesHttpClient(
+                    timeout=timeout_seconds,
+                    api_key=self._api_key,
+                    delegate=delegate,
+                ) as http_client:
+                    async with self._build_aio_client(timeout_ms, http_client) as aio_client:
+                        yield self._configure_voices_resource(aio_client.voices)
+            return
+
+        async with _VoicesHttpClient(
+            timeout=timeout_seconds,
+            api_key=self._api_key,
+        ) as http_client:
+            async with self._build_aio_client(timeout_ms, http_client) as aio_client:
+                yield self._configure_voices_resource(aio_client.voices)
+
+    def _build_aio_client(self, timeout_ms: int, http_client: httpx.AsyncClient) -> Any:
+        return genai.Client(
+            api_key=self._api_key,
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                timeout=timeout_ms,
+                retry_options=types.HttpRetryOptions(attempts=1),
+                httpx_async_client=http_client,
+            ),
+        ).aio
+
+    @staticmethod
+    def _configure_voices_resource(voices_client: Any) -> Any:
+        # Disable Speakeasy's built-in retries so NARRAVANT keeps sole control
+        # over which statuses and operations are safe to retry.
+        sdk_config = getattr(voices_client, "sdk_configuration", None)
+        if sdk_config is not None:
+            sdk_config.retry_config = None
+        return voices_client
+
     async def create_voice(
         self,
         speaker: str,
@@ -193,56 +344,72 @@ class GeminiVoiceDesignClient:
         )
 
         attempt_count = 1
+        last_status: int | None = None
         try:
-            # Voice Design waits for a complete persistent voice resource.  It can
+            # Voice Design waits for a complete persistent voice resource. It can
             # legitimately exceed a short TTS-preview request, so use the shared
-            # configured connection wait.  A network timeout could leave a voice
+            # configured connection wait. A network timeout could leave a voice
             # in an unknown state, so those are not retried; only rejected
             # (non-200) transient responses, which cannot have stored a voice,
             # are retried below.
-            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-                # Retry transient upstream failures (503 UNAVAILABLE and gateway
-                # 502/504) up to the configured number of attempts before
-                # surfacing the error. These are temporary provider outages, and
-                # a rejected response cannot have created a stored voice, so the
-                # retry is safe and idempotent. The wait grows in proportion to
-                # the attempt number, matching the TTS client.
-                response = await client.post(self._endpoint, headers={"x-goog-api-key": self._api_key}, json=payload)
-                for attempt in range(1, self._max_attempts):
-                    if response.status_code not in _TRANSIENT_RETRY_STATUSES:
+            async with self._open_voices_client(timeout_seconds=self._timeout_seconds) as voices_client:
+                voice_output: Any = None
+                for attempt in range(1, self._max_attempts + 1):
+                    try:
+                        voice_output = await voices_client.create(
+                            voice=payload["voice"],
+                            store=payload["store"],
+                            api_version="v1beta",
+                        )
                         break
-                    logger.warning(
-                        "Gemini Voice Design transient failure status=%s attempt=%d/%d; retrying",
-                        response.status_code,
-                        attempt,
-                        self._max_attempts,
-                    )
-                    if self._retry_backoff_seconds:
-                        await asyncio.sleep(self._retry_backoff_seconds * attempt)
-                    attempt_count += 1
-                    response = await client.post(
-                        self._endpoint, headers={"x-goog-api-key": self._api_key}, json=payload
-                    )
+                    except (compat_errors.APIConnectionError, httpx.RequestError):
+                        raise
+                    except (
+                        compat_errors.APIResponseValidationError,
+                        gaos_errors.ResponseValidationError,
+                        ValueError,
+                        TypeError,
+                    ) as exc:
+                        raise VoiceDesignError(
+                            "Gemini Voice Design returned an invalid response",
+                            provider_status=200,
+                            reason="invalid_response",
+                        ) from exc
+                    except compat_errors.APIError as exc:
+                        if exc.status_code == 200:
+                            raise VoiceDesignError(
+                                "Gemini Voice Design returned an invalid response",
+                                provider_status=200,
+                                reason="invalid_response",
+                            ) from exc
+                        last_status = exc.status_code
+                        if exc.status_code in _TRANSIENT_RETRY_STATUSES and attempt < self._max_attempts:
+                            logger.warning(
+                                "Gemini Voice Design transient failure status=%s attempt=%d/%d; retrying",
+                                exc.status_code,
+                                attempt,
+                                self._max_attempts,
+                            )
+                            if self._retry_backoff_seconds:
+                                await asyncio.sleep(self._retry_backoff_seconds * attempt)
+                            attempt_count += 1
+                            continue
+                        provider_code = safe_provider_code(_sdk_error_code(exc))
+                        raise VoiceDesignError(
+                            "Gemini Voice Design request was rejected",
+                            provider_status=exc.status_code,
+                            provider_code=provider_code,
+                        ) from exc
 
-                if response.status_code != 200:
-                    provider_code = safe_provider_code(_provider_error_code(response))
+                data = _voice_model_to_dict(voice_output)
+                if data is None:
                     raise VoiceDesignError(
-                        "Gemini Voice Design request was rejected",
-                        provider_status=response.status_code,
-                        provider_code=provider_code,
-                    )
-                try:
-                    data = response.json()
-                except ValueError as exc:
-                    raise VoiceDesignError(
-                        "Gemini Voice Design returned an invalid response", reason="invalid_response"
-                    ) from exc
-                if not isinstance(data, dict):
-                    raise VoiceDesignError(
-                        "Gemini Voice Design returned an invalid response", reason="invalid_response"
+                        "Gemini Voice Design returned an invalid response",
+                        provider_status=200,
+                        reason="invalid_response",
                     )
                 return _provider_voice_from_payload(data, default_type="prompted")
-        except httpx.RequestError as exc:
+        except (compat_errors.APIConnectionError, httpx.RequestError) as exc:
             raise VoiceDesignError(
                 "Gemini Voice Design creation result is unknown",
                 provider_code="UNKNOWN",
@@ -254,62 +421,68 @@ class GeminiVoiceDesignClient:
             raise VoiceDesignError(
                 "Gemini Voice Design creation failed",
                 provider_status=safe_provider_status(
-                    exc.provider_status if exc.provider_status is not None else response.status_code
+                    exc.provider_status if exc.provider_status is not None else last_status
                 ),
                 provider_code=safe_provider_code(exc.provider_code),
                 reason=exc.reason,
                 attempt=attempt_count,
             ) from exc
 
-    async def _get_json(
+    async def _call_read(
         self,
-        url: str,
+        operation: Callable[[Any], Awaitable[_T]],
         *,
-        params: dict[str, str | int] | None = None,
         not_found_expected: bool = False,
     ) -> dict[str, Any]:
         if not self._api_key:
             raise VoiceDesignError("GEMINI_API_KEY is not configured. Please set GEMINI_API_KEY in .env")
-        try:
-            async with httpx.AsyncClient(timeout=self._read_timeout_seconds) as client:
-                response = await client.get(
-                    url,
-                    headers={"x-goog-api-key": self._api_key},
-                    params=params,
-                )
-                for attempt in range(1, self._max_attempts):
-                    if response.status_code not in _TRANSIENT_RETRY_STATUSES:
-                        break
-                    logger.warning(
-                        "Gemini Voices API GET transient failure status=%s attempt=%d/%d; retrying",
-                        response.status_code,
-                        attempt,
-                        self._max_attempts,
-                    )
-                    if self._retry_backoff_seconds:
-                        await asyncio.sleep(self._retry_backoff_seconds * attempt)
-                    response = await client.get(
-                        url,
-                        headers={"x-goog-api-key": self._api_key},
-                        params=params,
-                    )
-        except httpx.RequestError as exc:
-            logger.warning("Gemini Voices API GET failed exception_type=%s", type(exc).__name__)
-            raise VoiceDesignError(
-                "Unable to reach Gemini Voices API",
-                provider_code="NETWORK_ERROR",
-            ) from exc
+        result: Any = None
+        async with self._open_voices_client(timeout_seconds=self._read_timeout_seconds) as voices_client:
+            for attempt in range(1, self._max_attempts + 1):
+                try:
+                    result = await operation(voices_client)
+                    break
+                except (compat_errors.APIConnectionError, httpx.RequestError) as exc:
+                    logger.warning("Gemini Voices API GET failed exception_type=%s", type(exc).__name__)
+                    raise VoiceDesignError(
+                        "Unable to reach Gemini Voices API",
+                        provider_code="NETWORK_ERROR",
+                    ) from exc
+                except (
+                    compat_errors.APIResponseValidationError,
+                    gaos_errors.ResponseValidationError,
+                    ValueError,
+                    TypeError,
+                ) as exc:
+                    raise VoiceDesignError(
+                        "Gemini Voices API returned an invalid response",
+                        provider_code="INVALID_RESPONSE",
+                    ) from exc
+                except compat_errors.APIError as exc:
+                    if exc.status_code == 200:
+                        raise VoiceDesignError(
+                            "Gemini Voices API returned an invalid response",
+                            provider_code="INVALID_RESPONSE",
+                        ) from exc
+                    if exc.status_code in _TRANSIENT_RETRY_STATUSES and attempt < self._max_attempts:
+                        logger.warning(
+                            "Gemini Voices API GET transient failure status=%s attempt=%d/%d; retrying",
+                            exc.status_code,
+                            attempt,
+                            self._max_attempts,
+                        )
+                        if self._retry_backoff_seconds:
+                            await asyncio.sleep(self._retry_backoff_seconds * attempt)
+                        continue
+                    raise _voice_request_error(
+                        "GET",
+                        exc.status_code,
+                        _sdk_error_code(exc),
+                        not_found_expected=not_found_expected,
+                    ) from exc
 
-        if response.status_code != 200:
-            raise _voice_request_error("GET", response, not_found_expected=not_found_expected)
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise VoiceDesignError(
-                "Gemini Voices API returned an invalid response",
-                provider_code="INVALID_RESPONSE",
-            ) from exc
-        if not isinstance(data, dict):
+        data = _voice_model_to_dict(result)
+        if data is None:
             raise VoiceDesignError(
                 "Gemini Voices API returned an invalid response",
                 provider_code="INVALID_RESPONSE",
@@ -317,9 +490,12 @@ class GeminiVoiceDesignClient:
         return data
 
     async def list_voices(self, page_token: str | None = None) -> VoicePage:
-        data = await self._get_json(
-            self._endpoint,
-            params={"pageSize": 100, **({"pageToken": page_token} if page_token else {})},
+        data = await self._call_read(
+            lambda voices_client: voices_client.list(
+                page_size=100,
+                page_token=page_token,
+                api_version="v1beta",
+            )
         )
         raw_voices = data.get("voices", [])
         if not isinstance(raw_voices, list):
@@ -346,27 +522,29 @@ class GeminiVoiceDesignClient:
 
     async def get_voice(self, voice_id: str) -> ProviderVoice:
         canonical_id = canonical_voice_id(voice_id)
-        data = await self._get_json(f"{self._endpoint}/{canonical_id}", not_found_expected=True)
+        data = await self._call_read(
+            lambda voices_client: voices_client.get(id=canonical_id, api_version="v1beta"),
+            not_found_expected=True,
+        )
         return _provider_voice_from_payload(data)
 
     async def delete_voice(self, voice_id: str) -> None:
         canonical_id = canonical_voice_id(voice_id)
         if not self._api_key:
             raise VoiceDesignError("GEMINI_API_KEY is not configured. Please set GEMINI_API_KEY in .env")
-        try:
-            async with httpx.AsyncClient(timeout=self._read_timeout_seconds) as client:
-                response = await client.delete(
-                    f"{self._endpoint}/{canonical_id}",
-                    headers={"x-goog-api-key": self._api_key},
-                )
-        except httpx.RequestError as exc:
-            logger.warning("Gemini Voices API DELETE failed exception_type=%s", type(exc).__name__)
-            raise VoiceDesignError(
-                "Unable to reach Gemini Voices API",
-                provider_code="NETWORK_ERROR",
-            ) from exc
-        if response.status_code not in {200, 204}:
-            raise _voice_request_error("DELETE", response)
+        async with self._open_voices_client(timeout_seconds=self._read_timeout_seconds) as voices_client:
+            try:
+                await voices_client.delete(id=canonical_id, api_version="v1beta")
+            except (compat_errors.APIConnectionError, httpx.RequestError) as exc:
+                logger.warning("Gemini Voices API DELETE failed exception_type=%s", type(exc).__name__)
+                raise VoiceDesignError(
+                    "Unable to reach Gemini Voices API",
+                    provider_code="NETWORK_ERROR",
+                ) from exc
+            except compat_errors.APIError as exc:
+                if exc.status_code in {200, 204}:
+                    return
+                raise _voice_request_error("DELETE", exc.status_code, _sdk_error_code(exc)) from exc
 
 
 def _provider_error_code(response: httpx.Response) -> str | None:

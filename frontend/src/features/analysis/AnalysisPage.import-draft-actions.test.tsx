@@ -28,7 +28,15 @@ vi.mock('@/api/documents', async (importOriginal) => ({
   importDocument: vi.fn(), reanalyzeImportDraftEmotionArc: vi.fn(), saveImportDraft: vi.fn(), updateDocument: vi.fn(),
 }))
 vi.mock('@/api/tasks', () => ({ streamTaskProgress: vi.fn(), cancelTask: vi.fn() }))
-vi.mock('./DocumentList', () => ({ DocumentList: () => null }))
+vi.mock('./DocumentList', async () => {
+  const { useState } = await import('react')
+  return {
+    DocumentList: () => {
+      const [sort, setSort] = useState<'none' | 'title:asc'>('none')
+      return <div data-testid="document-list-sort" data-sort={sort}><button onClick={() => setSort('title:asc')} type="button">Mock sort</button></div>
+    },
+  }
+})
 vi.mock('./AnalysisTabsPanel', () => ({
   AnalysisTabsPanel: ({ onReanalyze }: { onReanalyze?: () => void }) => onReanalyze
     ? <button onClick={onReanalyze}>Open Emotional Arc reanalysis</button>
@@ -231,6 +239,33 @@ describe('Import後、Save前の操作', () => {
       emotion_arc: updatedArc,
     }))
     expect(updateDocument).not.toHaveBeenCalled()
+    client.clear()
+  })
+
+  it('保存済み文書の削除で文書一覧キャッシュを無効化し、一覧画面へ戻る', async () => {
+    vi.mocked(deleteDocument).mockResolvedValue(undefined)
+    const { client } = renderPage('/analysis/existing-document')
+
+    await screen.findByRole('textbox', { name: '脚本本文' })
+    fireEvent.click(screen.getByRole('button', { name: 'Mock sort' }))
+    expect(screen.getByTestId('document-list-sort')).toHaveAttribute('data-sort', 'title:asc')
+    client.setQueryData(['documents', '', undefined, undefined], {
+      pages: [{ items: [], total: 1, limit: 20, offset: 0, sorts: [] }],
+      pageParams: [0],
+    })
+    const invalidateSpy = vi.spyOn(client, 'invalidateQueries')
+
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    await screen.findByText('文書を削除しますか？')
+    fireEvent.click(screen.getAllByRole('button', { name: '削除' }).at(-1)!)
+
+    await waitFor(() => expect(deleteDocument).toHaveBeenCalledWith('existing-document'))
+    await waitFor(() => expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['documents'] }))
+    expect(client.getQueryState(['documents', '', undefined, undefined])?.isInvalidated).toBe(true)
+    expect(client.getQueryData(['document', 'existing-document'])).toBeUndefined()
+    expect(getDocument).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: '脚本本文' })).not.toBeInTheDocument())
+    expect(screen.getByTestId('document-list-sort')).toHaveAttribute('data-sort', 'title:asc')
     client.clear()
   })
 })

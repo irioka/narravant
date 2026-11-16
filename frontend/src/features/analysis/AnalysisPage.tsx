@@ -99,6 +99,8 @@ export function AnalysisPage() {
   const [similarityOpen, setSimilarityOpen] = useState(false)
   const [reanalyzeOpen, setReanalyzeOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deletedDocumentId, setDeletedDocumentId] = useState<string>()
+  const activeDocumentId = documentId && documentId !== deletedDocumentId ? documentId : undefined
   const [selectedVersionId, setSelectedVersionId] = useState<number>()
   const [draftState, setDraftState] = useState<DraftState>()
   const [historyTarget, setHistoryTarget] = useState<number | null>()
@@ -120,14 +122,14 @@ export function AnalysisPage() {
     setPlaybackStopVersion((version) => version + 1)
     setIsPlaybackActive(false)
   }, [])
-  const documentQuery = useQuery({ queryKey: ['document', documentId], queryFn: () => getDocument(documentId!), enabled: Boolean(documentId) })
-  const versionsQuery = useQuery({ queryKey: ['document', documentId, 'versions'], queryFn: () => getVersions(documentId!), enabled: Boolean(documentId) })
-  const similaritiesQuery = useQuery({ queryKey: ['document', documentId, 'valence-similarities'], queryFn: () => getValenceSimilarities(documentId!), enabled: Boolean(documentId && similarityOpen) })
-  const versionQuery = useQuery({ queryKey: ['document', documentId, 'version', selectedVersionId], queryFn: () => getVersion(documentId!, selectedVersionId!), enabled: Boolean(documentId && selectedVersionId) })
+  const documentQuery = useQuery({ queryKey: ['document', activeDocumentId], queryFn: () => getDocument(activeDocumentId!), enabled: Boolean(activeDocumentId) })
+  const versionsQuery = useQuery({ queryKey: ['document', activeDocumentId, 'versions'], queryFn: () => getVersions(activeDocumentId!), enabled: Boolean(activeDocumentId) })
+  const similaritiesQuery = useQuery({ queryKey: ['document', activeDocumentId, 'valence-similarities'], queryFn: () => getValenceSimilarities(activeDocumentId!), enabled: Boolean(activeDocumentId && similarityOpen) })
+  const versionQuery = useQuery({ queryKey: ['document', activeDocumentId, 'version', selectedVersionId], queryFn: () => getVersion(activeDocumentId!, selectedVersionId!), enabled: Boolean(activeDocumentId && selectedVersionId) })
 
   useEffect(() => {
     queryClient.removeQueries({ queryKey: ['document', undefined] })
-  }, [queryClient])
+  }, [queryClient, activeDocumentId])
 
   const revokedHandledRef = useRef<string | undefined>(undefined)
 
@@ -140,6 +142,7 @@ export function AnalysisPage() {
     revokedHandledRef.current = docId
 
     taskAbortRef.current?.abort()
+    setDeletedDocumentId(docId)
 
     await removeDocumentAccessCache(queryClient, docId)
     await queryClient.invalidateQueries({ queryKey: ['documents'] })
@@ -216,7 +219,28 @@ export function AnalysisPage() {
     setImportTitleOpen(false)
     saveMutation.mutate(title)
   }
-  const deleteMutation = useMutation({ mutationFn: () => { stopPlayback(); return deleteDocument(documentId!) }, onSuccess: () => { toast.success('Document deleted.'); navigate('/analysis/new') }, onError: (error) => toast.error(apiErrorMessage(errorT, error, localizeUiError(errorT, { code: 'DELETE_FAILED' }).message)) })
+  const deleteMutation = useMutation({
+    mutationFn: async () => {
+      const targetDocumentId = documentId!
+      stopPlayback()
+      await deleteDocument(targetDocumentId)
+      return targetDocumentId
+    },
+    onSuccess: async (deletedId) => {
+      revokedHandledRef.current = deletedId
+      taskAbortRef.current?.abort()
+      setDeletedDocumentId(deletedId)
+      setDeleteOpen(false)
+      setDraftState(undefined)
+      setSelectedVersionId(undefined)
+      setActiveSceneNumber(undefined)
+      navigate('/analysis/new', { replace: true })
+      await removeDocumentAccessCache(queryClient, deletedId)
+      await queryClient.invalidateQueries({ queryKey: ['documents'] })
+      toast.success('Document deleted.')
+    },
+    onError: (error) => toast.error(apiErrorMessage(errorT, error, localizeUiError(errorT, { code: 'DELETE_FAILED' }).message)),
+  })
   const reanalyzeMutation = useMutation({
     mutationFn: async () => {
       const snapshot = reanalysisSnapshotRef.current
@@ -324,7 +348,7 @@ export function AnalysisPage() {
       return { base: structuredClone(loadedDocument), value: structuredClone(loadedDocument), pendingCurrentVersionId: selectedVersionId }
     }))
   }, [loadedDocument, selectedVersionId])
-  const activeDraftState = isDraftForRoute(draftState, documentId) ? draftState : undefined
+  const activeDraftState = isDraftForRoute(draftState, activeDocumentId) ? draftState : undefined
   const document = activeDraftState?.value ?? loadedDocument
   const isDirty = useMemo(() => {
     const editableDraft = activeDraftState && { title: activeDraftState.value.title, source_fountain: activeDraftState.value.source_fountain, metadata: activeDraftState.value.metadata, analysis: activeDraftState.value.analysis, emotion_arc: activeDraftState.value.emotion_arc, narrator: activeDraftState.value.narrator, voice_assignments: activeDraftState.value.voice_assignments, pronunciation_dictionary: activeDraftState.value.pronunciation_dictionary }
@@ -468,9 +492,9 @@ export function AnalysisPage() {
   }, [taskProgress?.terminal])
 
   const withImportDialog = (workspace: React.ReactNode) => <>{workspace}{importDialog}</>
-  if (!documentId && !document) return withImportDialog(<><EmptyAnalysis /><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></>)
+  if (!activeDocumentId && !document) return withImportDialog(<AnalysisLayout {...emptyAnalysisLayoutProps(t('importExport:import.begin'))}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
   if (!document && (documentQuery.isPending || (selectedVersionId !== undefined && versionQuery.isPending))) return withImportDialog(<AnalysisLayout actions={<ImportAction />} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="grid h-full place-items-center text-sm text-muted-foreground">Loading document…</div>}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
-  if ((!activeDraftState && (documentQuery.isError || (selectedVersionId !== undefined && versionQuery.isError))) || !document) return withImportDialog(<><AnalysisLayout actions={<ImportAction />} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="text-center"><p className="text-sm text-muted-foreground">Unable to load document.</p><Button asChild className="mt-4" variant="outline"><Link to="/analysis/new">{t('common:actions.retry')}</Link></Button></div>} /><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></>)
+  if ((!activeDraftState && (documentQuery.isError || (selectedVersionId !== undefined && versionQuery.isError))) || !document) return withImportDialog(<AnalysisLayout actions={<ImportAction />} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="text-center"><p className="text-sm text-muted-foreground">Unable to load document.</p><Button asChild className="mt-4" variant="outline"><Link to="/analysis/new">{t('common:actions.retry')}</Link></Button></div>}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
 
   const canReanalyze = !selectedVersionId
     && document.analysis.status === 'completed'
@@ -513,12 +537,19 @@ function ImportTitleDialog({ isPending, onConfirm, onOpenChange, onTitleChange, 
   return <Dialog onOpenChange={onOpenChange} open={open}><DialogContent><DialogHeader><DialogTitle>{t('analysis:dialogs.importSaveTitle')}</DialogTitle><DialogDescription>{t('analysis:dialogs.importSaveDescription')}</DialogDescription></DialogHeader><Input aria-label={t('analysis:dialogs.importSaveTitle')} autoFocus onChange={(event) => onTitleChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && title.trim()) onConfirm() }} value={title} /><DialogFooter><Button disabled={isPending} onClick={() => onOpenChange(false)} variant="outline">{t('common:actions.cancel')}</Button><Button disabled={isPending || !title.trim()} onClick={onConfirm}>{isPending ? t('analysis:editor.saving') : t('common:actions.save')}</Button></DialogFooter></DialogContent></Dialog>
 }
 
+function emptyAnalysisLayoutProps(beginPrompt: string) {
+  return {
+    actions: <ImportAction />,
+    onBeforeNavigate: () => undefined,
+    tabs: <section className="grid h-full place-items-center bg-card p-6 text-sm text-muted-foreground">{beginPrompt}</section>,
+    editor: <section className="grid h-full place-items-center bg-background p-7 text-center text-sm text-muted-foreground"><div><FileInput className="mx-auto mb-3 size-6 text-primary" /><p>{IMPORT_FILE_DESCRIPTION}</p></div></section>,
+    content: <div className="grid h-full place-items-center p-6 text-sm text-muted-foreground"><Sparkles />{beginPrompt}</div>,
+  }
+}
+
 export function EmptyAnalysis() {
   const { t } = useTranslation(['analysis', 'importExport'])
-  return <AnalysisLayout actions={<ImportAction />} onBeforeNavigate={() => undefined}
-    tabs={<section className="grid h-full place-items-center bg-card p-6 text-sm text-muted-foreground">{t('importExport:import.begin')}</section>}
-    editor={<section className="grid h-full place-items-center bg-background p-7 text-center text-sm text-muted-foreground"><div><FileInput className="mx-auto mb-3 size-6 text-primary" /><p>{IMPORT_FILE_DESCRIPTION}</p></div></section>}
-    content={<div className="grid h-full place-items-center p-6 text-sm text-muted-foreground"><Sparkles />{t('importExport:import.begin')}</div>} />
+  return <AnalysisLayout {...emptyAnalysisLayoutProps(t('importExport:import.begin'))} />
 }
 
 function downloadExport(filename: string, content: string, type: string): void {

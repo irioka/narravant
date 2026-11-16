@@ -36,12 +36,17 @@ def test_source_map_handles_notes_multiline_emoji_and_forced_action():
     assert u.text == "😀人気の店 人気のない道。"
 
 
-@pytest.mark.parametrize("text,expected", [("API CAPITAL APIv2 (API) [API]", [0]), ("一日と十一日", [0])])
+@pytest.mark.parametrize(
+    "text,expected",
+    [("API CAPITAL APIv2 (API) [API]", [0]), ("一日と十一日", [0]), ("骸と亡骸と骸骨", [0])],
+)
 def test_common_reading_boundaries(text, expected):
     u = FountainParser.parse("Title: T\n\n.INT\n\n" + text).all_utterances()[0]
     v = dictionary()
     if text.startswith("API"):
         v["entries"][0].update(surface="API", language_code="en-US", reading="A P I", reading_format="letter_spelling")
+    elif text.startswith("骸"):
+        v["entries"][0].update(surface="骸", reading="むくろ")
     else:
         v["entries"][0].update(surface="一日", reading="ついたち")
     d = PronunciationDictionary.model_validate(v)

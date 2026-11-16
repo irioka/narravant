@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from copy import deepcopy
 from hashlib import sha256
 from typing import Annotated, Any
@@ -75,6 +76,7 @@ from narravant.storage.gcs import (
 )
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
+logger = logging.getLogger(__name__)
 MEBIBYTE_BYTES = 1024 * 1024
 _RETIRED_IMPORT_SEGMENT = "upload"
 
@@ -771,3 +773,4 @@ async def delete_document(
     success = repo.soft_delete_document(doc_id)
     if not success:
         raise document_not_found()
+    logger.info("Document deleted document_id=%s", doc_id)

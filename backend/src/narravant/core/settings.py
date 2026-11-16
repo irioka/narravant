@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -27,6 +27,17 @@ class SettingsError(RuntimeError):
 
 
 LOG_LEVEL_NAMES = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+ALLOWED_THINKING_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
+ThinkingLevel = Literal["LOW", "MEDIUM", "HIGH", "XHIGH"]
+_OVERRIDE_LIMIT_KEYS = frozenset(
+    {
+        "minimum_output_tokens",
+        "connection_timeout_seconds",
+        "chunk_timeout_seconds",
+        "http_timeout_milliseconds",
+    }
+)
+_OPERATION_SETTING_KEYS = frozenset({"model", "thinking_level"})
 
 
 def _required_environment(name: str) -> str:
@@ -34,6 +45,137 @@ def _required_environment(name: str) -> str:
     if value is None or not value.strip():
         raise SettingsError(f"Required environment variable {name} is not configured")
     return value.strip()
+
+
+def _required_non_empty_string(data: dict[str, Any], *path: str) -> str:
+    value = _required_yaml_value(data, *path)
+    if not isinstance(value, str) or not value.strip():
+        dotted_path = ".".join(path)
+        raise SettingsError(f"{dotted_path} must be a non-empty string")
+    return value.strip()
+
+
+def _parse_positive_int(raw_value: Any, error_label: str) -> int:
+    if isinstance(raw_value, bool):
+        raise SettingsError(f"{error_label} must be an integer")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise SettingsError(f"{error_label} must be an integer") from exc
+    if value < 1:
+        raise SettingsError(f"{error_label} must be at least 1")
+    return value
+
+
+def _parse_model_overrides(gemini: dict[str, Any]) -> dict[str, GeminiModelOverride]:
+    overrides = _required_yaml_value({"gemini": gemini}, "gemini", "model_overrides")
+    if not isinstance(overrides, dict):
+        raise SettingsError("gemini.model_overrides must be a mapping")
+    parsed: dict[str, GeminiModelOverride] = {}
+    for model_name, raw_override in overrides.items():
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise SettingsError("gemini.model_overrides keys must be non-empty strings")
+        if not isinstance(raw_override, dict):
+            raise SettingsError(f"gemini.model_overrides.{model_name} must be a mapping")
+        if set(raw_override) - _OVERRIDE_LIMIT_KEYS:
+            raise SettingsError(f"gemini.model_overrides.{model_name} contains unsupported settings")
+        parsed[model_name.strip()] = GeminiModelOverride(
+            minimum_output_tokens=(
+                _parse_positive_int(
+                    raw_override["minimum_output_tokens"],
+                    f"gemini.model_overrides.{model_name}.minimum_output_tokens",
+                )
+                if "minimum_output_tokens" in raw_override
+                else None
+            ),
+            connection_timeout_seconds=(
+                _parse_positive_int(
+                    raw_override["connection_timeout_seconds"],
+                    f"gemini.model_overrides.{model_name}.connection_timeout_seconds",
+                )
+                if "connection_timeout_seconds" in raw_override
+                else None
+            ),
+            chunk_timeout_seconds=(
+                _parse_positive_int(
+                    raw_override["chunk_timeout_seconds"],
+                    f"gemini.model_overrides.{model_name}.chunk_timeout_seconds",
+                )
+                if "chunk_timeout_seconds" in raw_override
+                else None
+            ),
+            http_timeout_milliseconds=(
+                _parse_positive_int(
+                    raw_override["http_timeout_milliseconds"],
+                    f"gemini.model_overrides.{model_name}.http_timeout_milliseconds",
+                )
+                if "http_timeout_milliseconds" in raw_override
+                else None
+            ),
+        )
+    return parsed
+
+
+def _parse_operation_settings(gemini: dict[str, Any]) -> dict[str, GeminiOperationSetting]:
+    if "operation_settings" not in gemini:
+        return {}
+    raw_ops = gemini["operation_settings"]
+    if not isinstance(raw_ops, dict):
+        raise SettingsError("gemini.operation_settings must be a mapping")
+    parsed: dict[str, GeminiOperationSetting] = {}
+    for op_name, raw_entry in raw_ops.items():
+        if not isinstance(op_name, str) or not op_name.strip():
+            raise SettingsError("gemini.operation_settings keys must be non-empty strings")
+        if not isinstance(raw_entry, dict):
+            raise SettingsError(f"gemini.operation_settings.{op_name} must be a mapping")
+        if set(raw_entry) - _OPERATION_SETTING_KEYS:
+            raise SettingsError(f"gemini.operation_settings.{op_name} contains unsupported settings")
+        model: str | None = None
+        if "model" in raw_entry and raw_entry["model"] is not None:
+            raw_model = raw_entry["model"]
+            if not isinstance(raw_model, str) or not raw_model.strip():
+                raise SettingsError(f"gemini.operation_settings.{op_name}.model must be a non-empty string")
+            model = raw_model.strip()
+        thinking_level: str | None = None
+        if "thinking_level" in raw_entry and raw_entry["thinking_level"] is not None:
+            raw_level = raw_entry["thinking_level"]
+            if not isinstance(raw_level, str) or raw_level.strip().upper() not in ALLOWED_THINKING_LEVELS:
+                raise SettingsError(
+                    f"gemini.operation_settings.{op_name}.thinking_level must be LOW, MEDIUM, HIGH, or XHIGH"
+                )
+            thinking_level = raw_level.strip().upper()
+        parsed[op_name.strip()] = GeminiOperationSetting(model=model, thinking_level=thinking_level)
+    return parsed
+
+
+@dataclass(frozen=True)
+class GeminiModelOverride:
+    """Optional limit and timeout overrides keyed by Gemini model name."""
+
+    minimum_output_tokens: int | None = None
+    connection_timeout_seconds: int | None = None
+    chunk_timeout_seconds: int | None = None
+    http_timeout_milliseconds: int | None = None
+
+
+@dataclass(frozen=True)
+class GeminiOperationSetting:
+    """Optional model and thinking-level overrides keyed by operation name."""
+
+    model: str | None = None
+    thinking_level: str | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedGeminiOperation:
+    """Resolved model, thinking level, output floor, and timeouts for an operation."""
+
+    model: str
+    thinking_level: str
+    minimum_output_tokens: int
+    connection_timeout_seconds: int
+    chunk_timeout_seconds: int
+    http_timeout_milliseconds: int
 
 
 def _required_yaml_value(data: dict[str, Any], *path: str) -> Any:
@@ -108,6 +250,12 @@ class Settings:
     valence_vectorization: ValenceVectorizationProfile
     valence_patterns: tuple[ValencePattern, ...]
     valence_similarity_threshold: float
+    gemini_model_overrides: dict[str, GeminiModelOverride] = field(default_factory=dict)
+    gemini_operation_settings: dict[str, GeminiOperationSetting] = field(default_factory=dict)
+    gemini_base_minimum_output_tokens: int | None = None
+    gemini_base_connection_timeout_seconds: int | None = None
+    gemini_base_chunk_timeout_seconds: int | None = None
+    gemini_base_http_timeout_milliseconds: int | None = None
 
     @property
     def valence_max_arc_distance(self) -> float:
@@ -116,6 +264,73 @@ class Settings:
     @property
     def valence_vector_profile_fingerprint(self) -> str:
         return self.valence_vectorization.fingerprint()
+
+    def resolve_model_limits(self, model: str) -> tuple[int, int, int, int]:
+        """Resolve output-token floor and transport timeouts for the given Gemini model."""
+        base_min = (
+            self.gemini_base_minimum_output_tokens
+            if self.gemini_base_minimum_output_tokens is not None
+            else self.gemini_minimum_output_tokens
+        )
+        base_conn = (
+            self.gemini_base_connection_timeout_seconds
+            if self.gemini_base_connection_timeout_seconds is not None
+            else self.gemini_connection_timeout_seconds
+        )
+        base_chunk = (
+            self.gemini_base_chunk_timeout_seconds
+            if self.gemini_base_chunk_timeout_seconds is not None
+            else self.gemini_chunk_timeout_seconds
+        )
+        base_http = (
+            self.gemini_base_http_timeout_milliseconds
+            if self.gemini_base_http_timeout_milliseconds is not None
+            else self.gemini_http_timeout_milliseconds
+        )
+        override = self.gemini_model_overrides.get(model)
+        if override is None:
+            return (base_min, base_conn, base_chunk, base_http)
+        return (
+            override.minimum_output_tokens if override.minimum_output_tokens is not None else base_min,
+            override.connection_timeout_seconds if override.connection_timeout_seconds is not None else base_conn,
+            override.chunk_timeout_seconds if override.chunk_timeout_seconds is not None else base_chunk,
+            override.http_timeout_milliseconds if override.http_timeout_milliseconds is not None else base_http,
+        )
+
+    def resolve_gemini_operation(
+        self,
+        operation: str | None = None,
+        *,
+        default_model: str | None = None,
+        default_thinking_level: str | None = None,
+    ) -> ResolvedGeminiOperation:
+        """Resolve effective model, thinking level, output floor, and timeouts for an operation."""
+        op_setting = self.gemini_operation_settings.get(operation or "")
+        model = (
+            default_model
+            if default_model is not None and default_model != self.gemini_model
+            else (op_setting.model if op_setting and op_setting.model else (default_model or self.gemini_model))
+        )
+        thinking_level = (
+            default_thinking_level
+            if default_thinking_level is not None and default_thinking_level != self.gemini_thinking_level
+            else (
+                op_setting.thinking_level
+                if op_setting and op_setting.thinking_level
+                else (default_thinking_level or self.gemini_thinking_level)
+            )
+        )
+        minimum_output_tokens, connection_timeout_seconds, chunk_timeout_seconds, http_timeout_milliseconds = (
+            self.resolve_model_limits(model)
+        )
+        return ResolvedGeminiOperation(
+            model=model,
+            thinking_level=thinking_level,
+            minimum_output_tokens=minimum_output_tokens,
+            connection_timeout_seconds=connection_timeout_seconds,
+            chunk_timeout_seconds=chunk_timeout_seconds,
+            http_timeout_milliseconds=http_timeout_milliseconds,
+        )
 
     @classmethod
     def load(cls, backend_root: Path) -> Settings:
@@ -149,25 +364,24 @@ class Settings:
             storage_path = backend_root.parent / storage_path
 
         gemini_api_key = _required_environment("GEMINI_API_KEY")
-        gemini_model = (os.getenv("GEMINI_MODEL") or "").strip() or "gemini-3.8-flash"
-        gemini_tts_model = (os.getenv("GEMINI_TTS_MODEL") or "").strip() or "gemini-3.8-flash-tts"
+        gemini_section = _required_yaml_value(raw_config, "gemini")
+        if not isinstance(gemini_section, dict):
+            raise SettingsError("gemini must be a mapping")
+        gemini_model = _required_non_empty_string(raw_config, "gemini", "model")
+        gemini_tts_model = _required_non_empty_string(raw_config, "gemini", "tts_model")
+
+        base_model_limits = {
+            key: _parse_positive_int(gemini_section[key], f"gemini.{key}")
+            for key in _OVERRIDE_LIMIT_KEYS
+            if key in gemini_section and gemini_section[key] is not None
+        }
+        model_overrides = _parse_model_overrides(gemini_section)
+        operation_settings = _parse_operation_settings(gemini_section)
 
         # モデル名に対応する上書きを解決し、以後は共通の設定検証を通す。
-        overrides = _required_yaml_value(raw_config, "gemini", "model_overrides")
-        if not isinstance(overrides, dict):
-            raise SettingsError("gemini.model_overrides must be a mapping")
-        selected_override = overrides.get(gemini_model, {})
-        if not isinstance(selected_override, dict):
-            raise SettingsError(f"gemini.model_overrides.{gemini_model} must be a mapping")
-        allowed_override_keys = {
-            "minimum_output_tokens",
-            "connection_timeout_seconds",
-            "chunk_timeout_seconds",
-            "http_timeout_milliseconds",
-        }
-        if set(selected_override) - allowed_override_keys:
-            raise SettingsError(f"gemini.model_overrides.{gemini_model} contains unsupported settings")
-        raw_config["gemini"].update(selected_override)
+        raw_overrides = gemini_section["model_overrides"]
+        selected_override = raw_overrides.get(gemini_model, {})
+        gemini_section.update(selected_override)
 
         try:
             valence_vectorization = load_valence_vectorization_profile(
@@ -267,9 +481,12 @@ class Settings:
             safety_threshold = validate_safety_threshold(_required_yaml_value(raw_config, "gemini", "safety_threshold"))
         except ValueError as exc:
             raise SettingsError(str(exc)) from exc
-        thinking_level = str(_required_yaml_value(raw_config, "gemini", "thinking_level")).upper()
-        if thinking_level not in {"LOW", "MEDIUM", "HIGH"}:
-            raise SettingsError("gemini.thinking_level must be LOW, MEDIUM, or HIGH")
+        raw_thinking = _required_yaml_value(raw_config, "gemini", "thinking_level")
+        if not isinstance(raw_thinking, str):
+            raise SettingsError("gemini.thinking_level must be LOW, MEDIUM, HIGH, or XHIGH")
+        thinking_level = raw_thinking.strip().upper()
+        if thinking_level not in ALLOWED_THINKING_LEVELS:
+            raise SettingsError("gemini.thinking_level must be LOW, MEDIUM, HIGH, or XHIGH")
 
         return cls(
             log_level=log_level,
@@ -339,6 +556,20 @@ class Settings:
             valence_vectorization=valence_vectorization,
             valence_patterns=valence_patterns,
             valence_similarity_threshold=valence_similarity_threshold,
+            gemini_model_overrides=model_overrides,
+            gemini_operation_settings=operation_settings,
+            gemini_base_minimum_output_tokens=base_model_limits.get(
+                "minimum_output_tokens", positive_gemini_integers["minimum_output_tokens"]
+            ),
+            gemini_base_connection_timeout_seconds=base_model_limits.get(
+                "connection_timeout_seconds", positive_gemini_integers["connection_timeout_seconds"]
+            ),
+            gemini_base_chunk_timeout_seconds=base_model_limits.get(
+                "chunk_timeout_seconds", positive_gemini_integers["chunk_timeout_seconds"]
+            ),
+            gemini_base_http_timeout_milliseconds=base_model_limits.get(
+                "http_timeout_milliseconds", positive_gemini_integers["http_timeout_milliseconds"]
+            ),
         )
 
     @staticmethod

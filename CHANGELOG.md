@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-11-16
+
+### Added
+
+- Support `gemini-4-hydrogen` and `gemini-4-carbon`, as well as `XHIGH` thinking effort, with per-operation `model` and `thinking_level` overrides under `gemini.operation_settings` in `backend/config.yaml`.
+
+### Changed
+
+- Move `gemini.model` and `gemini.tts_model` selection from `.env` (`GEMINI_MODEL` and `GEMINI_TTS_MODEL`) to `backend/config.yaml`, keeping `GEMINI_API_KEY` in `.env`.
+- Use the Google Gen AI SDK `client.voices` methods (`v1alpha` `voices` endpoint) for Voice Design creation, listing, and deletion.
+- Update backend and frontend packages (including `google-genai`, FastAPI, Pydantic, React, Vite, Vitest, TypeScript, and transitive dependencies) to their latest compatible versions.
+
+### Fixed
+
+- Refresh the document list immediately after deleting a document while preserving its current sort order, and log document deletions.
+- Increase the output token budget for pronunciation dictionary generation to prevent `MAX_TOKENS` truncation on longer works.
+- Enforce kanji word boundaries when resolving and consolidating pronunciation entries so standalone kanji words are promoted to the dictionary without matching inside unrelated kanji compounds.
+
 ## [0.8.0] - 2026-11-15
 
 ### Added

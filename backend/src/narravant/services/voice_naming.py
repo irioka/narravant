@@ -89,16 +89,28 @@ class GeminiVoiceNameClient:
         self, *, voice_traits: str, language_code: str, existing_display_names: list[str] | None = None
     ) -> str:
         settings = self.settings
+        if hasattr(settings, "resolve_gemini_operation"):
+            resolved = settings.resolve_gemini_operation("voice_naming")
+            model = resolved.model
+            thinking_level = resolved.thinking_level
+            minimum_output_tokens = resolved.minimum_output_tokens
+            http_timeout_ms = resolved.http_timeout_milliseconds
+        else:
+            model = settings.gemini_model
+            thinking_level = settings.gemini_thinking_level
+            minimum_output_tokens = int(getattr(settings, "gemini_minimum_output_tokens", 1) or 1)
+            http_timeout_ms = settings.gemini_http_timeout_milliseconds
         async with asyncio.timeout(30):
             async with genai.Client(
                 api_key=settings.gemini_api_key,
                 http_options=types.HttpOptions(
-                    timeout=min(30000, settings.gemini_http_timeout_milliseconds),
+                    api_version="v1beta",
+                    timeout=min(30000, http_timeout_ms),
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
             ).aio as client:
                 response = await client.models.generate_content(
-                    model=settings.gemini_model,
+                    model=model,
                     contents=json.dumps(
                         {
                             "voice_traits": voice_traits,
@@ -120,9 +132,9 @@ class GeminiVoiceNameClient:
                         ),
                         response_mime_type="application/json",
                         response_json_schema=_NameResult.model_json_schema(),
-                        max_output_tokens=2048,
+                        max_output_tokens=max(2048, minimum_output_tokens),
                         safety_settings=gemini_safety_settings(settings.gemini_safety_threshold),
-                        thinking_config=types.ThinkingConfig(thinking_level=settings.gemini_thinking_level),
+                        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                     ),
                 )

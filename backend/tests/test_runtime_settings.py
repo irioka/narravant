@@ -135,7 +135,7 @@ def test_settings_rejects_invalid_shared_safety_threshold(monkeypatch, tmp_path,
 
 
 def test_settings_loads_gemini_models_defaults_and_overrides(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from narravant.core.settings import Settings
 
@@ -145,9 +145,18 @@ def test_settings_loads_gemini_models_defaults_and_overrides(
     assert settings.gemini_model == "gemini-3.8-flash"
     assert settings.gemini_tts_model == "gemini-3.8-flash-tts"
 
-    monkeypatch.setenv("GEMINI_MODEL", "custom-model")
-    monkeypatch.setenv("GEMINI_TTS_MODEL", "custom-tts-model")
-    custom_settings = Settings.load(BACKEND_ROOT)
+    # Environment variables must no longer override models defined in config.yaml.
+    monkeypatch.setenv("GEMINI_MODEL", "ignored-env-model")
+    monkeypatch.setenv("GEMINI_TTS_MODEL", "ignored-env-tts-model")
+    ignored_env_settings = Settings.load(BACKEND_ROOT)
+    assert ignored_env_settings.gemini_model == "gemini-3.8-flash"
+    assert ignored_env_settings.gemini_tts_model == "gemini-3.8-flash-tts"
+
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["model"] = "custom-model"
+    config["gemini"]["tts_model"] = "custom-tts-model"
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    custom_settings = Settings.load(tmp_path)
     assert custom_settings.gemini_model == "custom-model"
     assert custom_settings.gemini_tts_model == "custom-tts-model"
 
@@ -200,10 +209,12 @@ def test_settings_ignores_removed_inter_utterance_pause_key(
     [
         ("gemini-3.8-flash", 1, 300, 60, 1800000),
         ("gemini-4-argon", 32768, 1200, 1200, 1200000),
+        ("gemini-4-hydrogen", 32768, 1200, 1200, 1200000),
+        ("gemini-4-carbon", 32768, 1200, 1200, 1200000),
     ],
 )
 def test_model_settings_reach_generation_and_http_client(
-    monkeypatch, model, minimum_tokens, connection, chunk, http_ms
+    monkeypatch, tmp_path, model, minimum_tokens, connection, chunk, http_ms
 ) -> None:
     from google import genai
 
@@ -211,10 +222,12 @@ def test_model_settings_reach_generation_and_http_client(
     from narravant.services.vertex_analysis import VertexDocumentAnalyzer
 
     _set_required_environment(monkeypatch)
-    monkeypatch.setenv("GEMINI_MODEL", model)
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["model"] = model
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     captured = {}
     monkeypatch.setattr(genai, "Client", lambda **kwargs: captured.update(kwargs))
-    settings = Settings.load(BACKEND_ROOT)
+    settings = Settings.load(tmp_path)
     analyzer = VertexDocumentAnalyzer(settings)
     analyzer._create_client()
     assert analyzer.connection_timeout_seconds == connection
@@ -229,8 +242,8 @@ def test_model_override_values_are_read_from_yaml(monkeypatch, tmp_path) -> None
     from narravant.services.vertex_analysis import VertexDocumentAnalyzer
 
     _set_required_environment(monkeypatch)
-    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-argon")
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["model"] = "gemini-4-argon"
     config["gemini"]["model_overrides"]["gemini-4-argon"] = {
         "minimum_output_tokens": 40960,
         "connection_timeout_seconds": 1301,
@@ -250,8 +263,8 @@ def test_settings_rejects_invalid_model_override(monkeypatch, tmp_path, value) -
     from narravant.core.settings import Settings, SettingsError
 
     _set_required_environment(monkeypatch)
-    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-argon")
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["model"] = "gemini-4-argon"
     config["gemini"]["model_overrides"] = {"gemini-4-argon": {"minimum_output_tokens": value}}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(SettingsError, match="minimum_output_tokens"):
@@ -304,6 +317,8 @@ def test_settings_requires_playback_configuration(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize(
     "key",
     [
+        "model",
+        "tts_model",
         "source_voice_traits_max_attempts",
         "source_voice_traits_max_output_tokens",
         "analysis_max_attempts",
@@ -376,6 +391,22 @@ def test_settings_rejects_invalid_gemini_thinking_level(monkeypatch: pytest.Monk
         Settings.load(tmp_path)
 
 
+@pytest.mark.parametrize("level", ["LOW", "MEDIUM", "HIGH", "XHIGH"])
+def test_settings_accepts_allowed_gemini_thinking_levels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, level: str
+) -> None:
+    from narravant.core.settings import ALLOWED_THINKING_LEVELS, Settings
+
+    assert level in ALLOWED_THINKING_LEVELS
+    _set_required_environment(monkeypatch)
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["thinking_level"] = level
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    settings = Settings.load(tmp_path)
+    assert settings.gemini_thinking_level == level
+
+
 @pytest.mark.parametrize("value", [0, "thirty-six"])
 def test_settings_rejects_invalid_emotion_arc_max_points(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: int | str
@@ -420,7 +451,9 @@ def test_runtime_logging_keeps_external_http_transport_logs_at_warning() -> None
         "narravant",
         "urllib3",
         "httpcore",
+        "httpcore2",
         "httpx",
+        "httpx2",
         "charset_normalizer",
         "asyncio",
         "uvicorn.access",
@@ -649,3 +682,138 @@ def test_get_narrative_adaptation_service_constructs_with_runtime_settings(
     assert service.config.planning_max_output_tokens == settings.gemini_planning_max_output_tokens
     assert service.config.scene_writing_max_output_tokens == settings.gemini_scene_writing_max_output_tokens
     assert service.config.verification_max_output_tokens == settings.gemini_verification_max_output_tokens
+
+
+def test_settings_resolves_default_per_operation_models_and_thinking_levels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from narravant.core.settings import Settings
+
+    _set_required_environment(monkeypatch)
+    settings = Settings.load(BACKEND_ROOT)
+
+    expected = {
+        "classify_text_source": ("gemini-3.8-flash", "LOW"),
+        "read_text_window": ("gemini-3.8-flash", "MEDIUM"),
+        "build_causal_edges": ("gemini-3.8-flash", "MEDIUM"),
+        "plan_scenes": ("gemini-3.8-flash", "HIGH"),
+        "write_scene": ("gemini-3.8-flash", "MEDIUM"),
+        "revise_scene": ("gemini-3.8-flash", "MEDIUM"),
+        "repair_combined_speaker_cues": ("gemini-3.8-flash", "LOW"),
+        "verify_scene": ("gemini-3.8-flash", "MEDIUM"),
+        "screenplay_analysis": ("gemini-3.8-flash", "HIGH"),
+        "performance_context": ("gemini-3.8-flash", "LOW"),
+        "performance_review": ("gemini-3.8-flash", "MEDIUM"),
+        "pronunciation_dictionary": ("gemini-3.8-flash", "MEDIUM"),
+        "voice_naming": ("gemini-3.8-flash", "LOW"),
+    }
+    for operation, (expected_model, expected_level) in expected.items():
+        resolved = settings.resolve_gemini_operation(operation)
+        assert (resolved.model, resolved.thinking_level) == (expected_model, expected_level)
+
+
+@pytest.mark.asyncio
+async def test_analyzer_uses_per_operation_model_thinking_and_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from time import monotonic
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from narravant.core.settings import Settings
+    from narravant.services.vertex_analysis import CollectedStream, VertexDocumentAnalyzer
+
+    _set_required_environment(monkeypatch)
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["model"] = "gemini-3.8-flash"
+    config["gemini"]["operation_settings"]["plan_scenes"] = {
+        "model": "gemini-4-hydrogen",
+        "thinking_level": "XHIGH",
+    }
+    config["gemini"]["operation_settings"]["pronunciation_dictionary"] = {
+        "model": "gemini-3.8-flash",
+        "thinking_level": "HIGH",
+    }
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    settings = Settings.load(tmp_path)
+    analyzer = VertexDocumentAnalyzer(settings)
+
+    captured_calls: list[dict[str, object]] = []
+
+    class DummyClient:
+        def __init__(self) -> None:
+            self.aio = self
+            self.aclose = AsyncMock()
+
+            class Models:
+                async def generate_content_stream(self, **kwargs):
+                    captured_calls.append(kwargs)
+
+                    async def stream():
+                        yield SimpleNamespace(text='{"ok": true}')
+
+                    return stream()
+
+            self.models = Models()
+
+    analyzer._create_client = lambda: DummyClient()
+    analyzer._finish_reasons = lambda _: ("STOP",)
+    analyzer._token_counts = lambda _: (10, 5, 0, 15)
+
+    await analyzer._collect_stream_text_async(
+        contents="plan prompt",
+        on_progress=lambda _: None,
+        config={"response_mime_type": "application/json"},
+        operation="plan_scenes",
+        attempt=1,
+        processing_deadline=monotonic() + 60,
+        allow_non_stop=False,
+        max_output_tokens=2048,
+    )
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["model"] == "gemini-4-hydrogen"
+    cfg = captured_calls[0]["config"]
+    assert cfg["thinking_config"] == {"thinking_level": "XHIGH"}
+    assert cfg["max_output_tokens"] == 32768
+
+    # Changing top-level gemini.model to gemini-4-hydrogen switches all operations (including
+    # pronunciation_dictionary and voice_naming) to gemini-4-hydrogen and its 32,768 output floor.
+    hydrogen_config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    hydrogen_config["gemini"]["model"] = "gemini-4-hydrogen"
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(hydrogen_config), encoding="utf-8")
+    hydrogen_settings = Settings.load(tmp_path)
+    operations = list(hydrogen_config["gemini"]["operation_settings"])
+    assert "pronunciation_dictionary" in operations
+    assert "voice_naming" in operations
+    for operation in operations:
+        resolved = hydrogen_settings.resolve_gemini_operation(operation)
+        assert resolved.model == "gemini-4-hydrogen"
+        assert resolved.minimum_output_tokens == 32768
+
+    hydrogen_analyzer = VertexDocumentAnalyzer(hydrogen_settings)
+    pronunciation_req = hydrogen_analyzer._request_config(
+        {"response_mime_type": "application/json"},
+        max_output_tokens=32768,
+        operation="pronunciation_dictionary",
+    )
+    assert pronunciation_req["max_output_tokens"] == 32768
+    assert pronunciation_req["thinking_config"] == {"thinking_level": "MEDIUM"}
+    hydrogen_analyzer._collect_stream_text = lambda **kwargs: CollectedStream('{"candidates":[]}', 17, ("STOP",))
+    assert hydrogen_analyzer.extract_pronunciation_candidates(
+        [{"fragment_id": "0", "text": "Text.", "language_code": "en-US"}]
+    ) == {"candidates": []}
+
+
+def test_settings_rejects_invalid_operation_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from narravant.core.settings import Settings, SettingsError
+
+    _set_required_environment(monkeypatch)
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["gemini"]["operation_settings"]["write_scene"]["thinking_level"] = "MINIMAL"
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with pytest.raises(SettingsError, match=r"gemini\.operation_settings\.write_scene\.thinking_level"):
+        Settings.load(tmp_path)

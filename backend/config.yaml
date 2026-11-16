@@ -6,6 +6,8 @@
 # Continuation attempts count the initial conversion and its follow-up requests, rather than failure retries.
 # Restart the backend after changing this file.
 gemini:
+  model: gemini-3.8-flash # Default text generation/analysis model (e.g. gemini-3.8-flash, gemini-4-argon, gemini-4-hydrogen, gemini-4-carbon)
+  tts_model: gemini-3.8-flash-tts # Speech synthesis / Voice Design model
   # Shared across the four configurable safety categories for script generation, analysis, and TTS.
   # "OFF" / BLOCK_NONE / BLOCK_ONLY_HIGH / BLOCK_MEDIUM_AND_ABOVE / BLOCK_LOW_AND_ABOVE
   # Voice Design (POST /voices) has no corresponding safety setting.
@@ -28,7 +30,7 @@ gemini:
   minimum_output_tokens: 1 # Common settings apply to Gemini 3.8 Flash and models without an override
   max_output_tokens: 65536
   max_main_characters: 6
-  thinking_level: LOW # Gemini 3.8 Flash and Gemini 4 Argon support LOW/MEDIUM/HIGH
+  thinking_level: MEDIUM # Default thinking level: LOW, MEDIUM, HIGH, or XHIGH
   import_continuation_max_attempts: 9 # Initial screenplay conversion plus continuation requests for long sources
   import_max_fountain_characters: 1000000
   text_reader_source_unit_max_characters: 24000
@@ -44,9 +46,61 @@ gemini:
   scene_writing_max_output_tokens: 16384
   verification_max_output_tokens: 4096
   verification_max_attempts: 3 # Invalid scene-verification JSON or evidence references; separate from scene rewriting
-  model_overrides: # Selected by GEMINI_MODEL; omitted values inherit the common settings above
+  operation_settings: # Per-operation overrides; omitted fields inherit gemini.model / gemini.thinking_level
+    classify_text_source:
+      # model: gemini-3.8-flash # Optional per-operation model override
+      thinking_level: LOW
+    classify_pdf_window:
+      thinking_level: LOW
+    normalize_screenplay_text:
+      thinking_level: LOW
+    normalize_screenplay_pdf:
+      thinking_level: LOW
+    text_to_fountain:
+      thinking_level: LOW
+    pdf_to_fountain:
+      thinking_level: LOW
+    read_text_window:
+      thinking_level: MEDIUM
+    read_pdf_window:
+      thinking_level: MEDIUM
+    source_voice_traits:
+      thinking_level: MEDIUM
+    build_causal_edges:
+      thinking_level: MEDIUM
+    plan_scenes:
+      thinking_level: HIGH
+    write_scene:
+      thinking_level: MEDIUM
+    revise_scene:
+      thinking_level: MEDIUM
+    repair_combined_speaker_cues:
+      thinking_level: LOW
+    verify_scene:
+      thinking_level: MEDIUM
+    screenplay_analysis:
+      thinking_level: HIGH
+    performance_context:
+      thinking_level: LOW
+    performance_review:
+      thinking_level: MEDIUM
+    pronunciation_dictionary:
+      thinking_level: MEDIUM
+    voice_naming:
+      thinking_level: LOW
+  model_overrides: # Selected by the effective model (gemini.model or gemini.operation_settings.<operation>.model); omitted values inherit the common settings above
     gemini-4-argon:
       minimum_output_tokens: 32768 # Includes thinking; applies to every generation stage
+      connection_timeout_seconds: 1200
+      chunk_timeout_seconds: 1200
+      http_timeout_milliseconds: 1200000
+    gemini-4-hydrogen:
+      minimum_output_tokens: 32768
+      connection_timeout_seconds: 1200
+      chunk_timeout_seconds: 1200
+      http_timeout_milliseconds: 1200000
+    gemini-4-carbon:
+      minimum_output_tokens: 32768
       connection_timeout_seconds: 1200
       chunk_timeout_seconds: 1200
       http_timeout_milliseconds: 1200000

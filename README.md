@@ -1,10 +1,10 @@
 # NARRAVANT
 
-**Bring more stories to more people through voice.**
+**Bring more stories to more people.**
 
 [日本語](README.ja.md)
 
-Version: **0.8.0** — see [CHANGELOG.md](CHANGELOG.md).
+Version: **0.8.1** — see [CHANGELOG.md](CHANGELOG.md).
 
 NARRAVANT is a lightweight, local-first application that uses AI to turn novels and screenplays into [Fountain](https://fountain.io/) audiobook scripts with **narration, character dialogue, and acting directions**, then reads them aloud with Gemini TTS.
 
@@ -64,18 +64,10 @@ Copy `.env.example` to `.env` and configure the required environment variables:
 cp .env.example .env
 ```
 - `GEMINI_API_KEY`: **Required**. Your Google Gemini Developer API key.
-- `GEMINI_MODEL`: Analysis and adaptation model. Supports `gemini-3.8-flash` (default) and `gemini-4-argon`.
-- `GEMINI_TTS_MODEL`: Speech synthesis model (default: `gemini-3.8-flash-tts`).
 - `SQLITE_DB_PATH`: Path to the local SQLite database file (default: `./runtime/narravant.sqlite3`). Relative paths are resolved from the repository root (the directory containing `.env`).
 - `LOCAL_STORAGE_PATH`: Directory for local script storage (default: `./runtime/storage`). Relative paths are resolved from the repository root (the directory containing `.env`).
 
-For the supplied local setup, keep the other defaults and replace the `GEMINI_API_KEY` placeholder. Text generation and analysis settings are in `backend/config.yaml`; `gemini.thinking_level` selects LOW, MEDIUM, or HIGH thinking effort. Restart the backend after changing these settings. This setting does not control TTS playback.
-
-`gemini.safety_threshold` in `backend/config.yaml` shares one threshold across the four configurable safety categories for script generation, analysis, and TTS. It is currently `BLOCK_NONE`. Restart the backend after changing it; quote `"OFF"` if choosing that value. Voice Design has no corresponding setting, and built-in protections still apply.
-
-To use Gemini 4 Argon, set `GEMINI_MODEL=gemini-4-argon` in `.env`. Set it back to `gemini-3.8-flash` to use Flash. Both models use the same Gemini Developer API key; keep `GEMINI_TTS_MODEL=gemini-3.8-flash-tts` for speech synthesis.
-
-Model-specific settings are defined in [backend/config.yaml](backend/config.yaml) under `gemini.model_overrides` and selected by `GEMINI_MODEL`. Flash uses the common stage-specific output limits and stream timeouts. The supplied Argon override sets a minimum output budget of 32,768 tokens, including thinking, and 1,200-second connection/chunk waits with a 1,200,000-millisecond HTTP timeout. The shared `processing_timeout_seconds` still limits the entire operation. Adjust these values in YAML, then restart the backend. Run `cd backend && uv sync --locked` to install the required SDK after updating.
+For the supplied local setup, keep the other defaults and replace the `GEMINI_API_KEY` placeholder. Model selection and other generation/analysis settings are in [backend/config.yaml](backend/config.yaml) (restart the backend after changing it).
 
 > [!WARNING]
 > **API Billing Notice**

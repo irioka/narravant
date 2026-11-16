@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ from fastapi import HTTPException
 from narravant.api.dependencies import CurrentUser
 from narravant.api.documents import (
     DocumentUpdateRequest,
+    delete_document,
     get_document_detail,
     get_document_version,
     list_document_versions,
@@ -417,3 +419,22 @@ async def test_missing_saved_document_resources_use_document_not_found() -> None
     with pytest.raises(ApiError) as missing_version:
         await get_document_version("doc-1", 999, repository, storage, owner)
     assert missing_version.value.code == ApiErrorCode.DOCUMENT_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_delete_document_soft_deletes_and_logs_deletion(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repository, storage, owner = _context()
+
+    with caplog.at_level(logging.INFO, logger="narravant.api.documents"):
+        await delete_document("doc-1", repository, owner)
+
+    assert any(
+        record.levelname == "INFO" and record.message == "Document deleted document_id=doc-1"
+        for record in caplog.records
+    )
+
+    with pytest.raises(ApiError) as missing_document:
+        await get_document_detail("doc-1", repository, storage, owner)
+    assert missing_document.value.code == ApiErrorCode.DOCUMENT_NOT_FOUND

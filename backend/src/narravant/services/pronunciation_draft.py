@@ -8,7 +8,12 @@ from narravant.core.fountain import FountainParser
 from narravant.core.pronunciation_notation import parse_pronunciation_at, render_pronunciation, source_range
 from narravant.core.speech_notation import parse_speech_notation
 from narravant.domain.pronunciation import PronunciationDictionary, PronunciationEntry
-from narravant.services.pronunciation import ordinary_ranges, reading_language, resolve_readings
+from narravant.services.pronunciation import (
+    has_ordinary_surface,
+    ordinary_ranges,
+    reading_language,
+    resolve_readings,
+)
 
 
 def build_pronunciation_draft(source, parsed, original, candidates, check):
@@ -88,10 +93,10 @@ def build_pronunciation_draft(source, parsed, original, candidates, check):
 
 
 def _consolidate_uniform_readings(source, parsed, entries, check):
-    groups, ordinary = {}, []
-    for u in parsed.all_utterances():
+    utterances = parsed.all_utterances()
+    groups = {}
+    for u in utterances:
         check()
-        ordinary.extend(u.text[a:b] for a, b in ordinary_ranges(u))
         for token in (u.speech_notation or parse_speech_notation(u.text, u.listener)).tokens:
             if token.kind != "pronunciation":
                 continue
@@ -108,7 +113,7 @@ def _consolidate_uniform_readings(source, parsed, entries, check):
         if len(values) != 1 or next(iter(values))[2] is None:
             continue
         value = next(iter(values))
-        if any(surface in text for text in ordinary):
+        if any(has_ordinary_surface(u, surface) for u in utterances):
             continue
         existing = [(i, e) for i, e in enumerate(updated) if e.surface == surface]
         if len(existing) > 1:

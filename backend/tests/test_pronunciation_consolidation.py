@@ -62,7 +62,7 @@ def test_uniform_ai_readings_inside_kanji_compounds_become_common_without_annota
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_all_existing_annotations_promote_to_dictionary_and_remove_only_redundant_markup(existing):
-    original = source("甲{{掾|じょう}}が来た。{{掾|じょう}}は帰った。乙{{掾|じょう}}を待つ。")
+    original = source("この{{掾|じょう}}が来た。{{掾|じょう}}は帰った。あの{{掾|じょう}}と甲掾を待つ。")
     dictionary = PronunciationDictionary.model_validate({"entries": [item()] if existing else []})
     before = dictionary.model_dump()
     analyzer = Analyzer()
@@ -70,7 +70,7 @@ def test_all_existing_annotations_promote_to_dictionary_and_remove_only_redundan
     assert [(e.surface, e.reading) for e in result.dictionary.entries] == [("掾", "じょう")]
     if existing:
         assert result.dictionary.entries[0].id == dictionary.entries[0].id
-    assert result.source_fountain == source("甲掾が来た。掾は帰った。乙掾を待つ。")
+    assert result.source_fountain == source("この掾が来た。掾は帰った。あの掾と甲掾を待つ。")
     assert dictionary.model_dump() == before
     assert all("じょう" not in f["text"] for window in analyzer.inputs for f in window)
     hints = [
@@ -116,9 +116,9 @@ def test_same_confirmed_default_is_preserved_while_redundant_annotations_are_rem
 
 
 def test_notes_explanatory_parentheses_and_source_positions_are_not_rewritten():
-    original = source("!😀甲{{掾|じょう}}が来た。\n[[掾の注記]]\n{{掾|じょう}}（掾の説明）。")
+    original = source("!😀この{{掾|じょう}}が来た。\n[[掾の注記]]\n{{掾|じょう}}（掾の説明）。")
     result = PronunciationGenerationService(Analyzer()).generate(original, PronunciationDictionary())
-    assert result.source_fountain == source("!😀甲掾が来た。\n[[掾の注記]]\n掾（掾の説明）。")
+    assert result.source_fountain == source("!😀この掾が来た。\n[[掾の注記]]\n掾（掾の説明）。")
     assert result.dictionary.entries[0].reading == "じょう"
 
 
@@ -127,6 +127,7 @@ def test_notes_explanatory_parentheses_and_source_positions_are_not_rewritten():
     [
         ("{{API|A P I}}{{API|A P I}}.", item("API", None, language_code="en-US", reading_format="letter_spelling")),
         ("{{一|いち}}{{一|いち}}。", item("一")),
+        ("甲{{掾|じょう}}と乙{{掾|じょう}}。", item("掾")),
     ],
 )
 def test_consolidation_does_not_break_ascii_or_numeric_boundaries(body, entry):
@@ -240,7 +241,7 @@ def test_failed_ai_generation_keeps_all_input_data_even_with_unanimous_annotatio
 
 def test_uniform_annotation_consolidation_is_idempotent():
     service = PronunciationGenerationService(Analyzer())
-    first = service.generate(source("甲{{掾|じょう}}が来た。"), PronunciationDictionary())
+    first = service.generate(source("この{{掾|じょう}}が来た。"), PronunciationDictionary())
     second = service.generate(first.source_fountain, first.dictionary)
     assert second.dictionary.entries == first.dictionary.entries
     assert second.source_fountain == first.source_fountain
@@ -286,3 +287,42 @@ def test_cancellation_during_local_consolidation_does_not_mutate_dictionary():
     with pytest.raises(PronunciationCancelled):
         PronunciationGenerationService(analyzer).generate(original, dictionary, should_cancel=cancelled)
     assert not analyzer.inputs and dictionary.model_dump() == before
+
+
+def test_standalone_kanji_word_ignores_unannotated_kanji_compound_like_nakigara():
+    class MukuroAnalyzer(Analyzer):
+        def extract_pronunciation_candidates(self, fragments, **kwargs):
+            self.inputs.append(fragments)
+            return {
+                "candidates": [
+                    {
+                        "fragment_id": f["fragment_id"],
+                        "start": m.start(),
+                        "end": m.end(),
+                        "surface": "骸",
+                        "reading": "むくろ",
+                        "reading_format": "kana",
+                    }
+                    for f in fragments
+                    for m in re.finditer(r"(?<![\u3400-\u9fff])骸(?![\u3400-\u9fff])", f["text"])
+                ]
+            }
+
+    original = source("女の骸があった。冷たい骸だった。その亡骸を埋めた。")
+    fresh = PronunciationGenerationService(MukuroAnalyzer()).generate(original, PronunciationDictionary())
+    assert [(e.surface, e.reading) for e in fresh.dictionary.entries] == [("骸", "むくろ")]
+    assert fresh.source_fountain == original
+    assert "{{骸|むくろ}}" not in fresh.source_fountain
+    u = FountainParser.parse(fresh.source_fountain).all_utterances()[0]
+    hints = resolve_readings(u, fresh.dictionary, language_code="ja-JP").hints
+    assert [(h.surface, h.reading, h.start, h.end) for h in hints] == [
+        ("骸", "むくろ", 2, 3),
+        ("骸", "むくろ", 11, 12),
+    ]
+
+    annotated = source("女の{{骸|むくろ}}があった。冷たい{{骸|むくろ}}だった。その亡骸を埋めた。")
+    existing = PronunciationDictionary.model_validate({"entries": [item("骸", None)]})
+    consolidated = PronunciationGenerationService(Analyzer()).generate(annotated, existing)
+    assert [(e.surface, e.reading) for e in consolidated.dictionary.entries] == [("骸", "むくろ")]
+    assert consolidated.dictionary.entries[0].id == existing.entries[0].id
+    assert consolidated.source_fountain == original

@@ -42,7 +42,7 @@ async def test_list_voices_uses_page_token_and_returns_only_allowlisted_custom_m
     assert len(captured) == 1
     assert captured[0]["url"] == "https://generativelanguage.googleapis.com/v1beta/voices"
     assert captured[0]["headers"] == {"x-goog-api-key": "synthetic-key"}
-    assert captured[0]["params"] == {"pageSize": 100, "pageToken": "previous-token"}
+    assert captured[0]["params"] == {"page_size": "100", "page_token": "previous-token"}
     assert [voice.voice_id for voice in page.voices] == ["voice_prompted_1", "voice_replicated_1"]
     assert page.voices[0].expire_time.isoformat() == "2027-10-15T00:00:00+00:00"
     assert page.voices[0].language_code == "ja-JP"
@@ -206,3 +206,81 @@ async def test_non_json_provider_response_is_typed_without_echoing_response_body
 
     assert raised.value.provider_code == "INVALID_RESPONSE"
     assert "synthetic private provider body" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_gemini_voice_design_client_delegates_to_sdk_aio_voices(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from google import genai
+    from google.genai._gaos.types import voices as gaos_voices
+
+    calls: list[tuple[str, dict[str, object]]] = []
+    client_inits: list[dict[str, object]] = []
+    sdk_config = SimpleNamespace(retry_config="default")
+
+    class FakeVoicesResource:
+        sdk_configuration = sdk_config
+
+        async def create(self, **kwargs):
+            calls.append(("create", kwargs))
+            return gaos_voices.VoiceOutput.model_validate(
+                {"id": "voice_sdk_1", "type": "prompted", "language_code": "ja-JP"}
+            )
+
+        async def list(self, **kwargs):
+            calls.append(("list", kwargs))
+            return gaos_voices.ListVoicesResponse.model_validate(
+                {
+                    "voices": [{"id": "voice_sdk_1", "type": "prompted"}],
+                    "next_page_token": "tok-2",
+                }
+            )
+
+        async def get(self, **kwargs):
+            calls.append(("get", kwargs))
+            return gaos_voices.VoiceOutput.model_validate(
+                {"id": "voice_sdk_1", "type": "prompted", "language_code": "ja-JP"}
+            )
+
+        async def delete(self, **kwargs):
+            calls.append(("delete", kwargs))
+            return None
+
+    class FakeAioClient:
+        voices = FakeVoicesResource()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeGenAIClient:
+        def __init__(self, **kwargs):
+            client_inits.append(kwargs)
+            self.aio = FakeAioClient()
+
+    monkeypatch.setattr(genai, "Client", FakeGenAIClient)
+    client = GeminiVoiceDesignClient(api_key="synthetic-key", tts_model="gemini-3.8-flash-tts")
+
+    created = await client.create_voice("Narrator", "calm tone", language_code="ja-JP", display_name="Narrator")
+    assert created.voice_id == "voice_sdk_1"
+    assert sdk_config.retry_config is None
+
+    page = await client.list_voices("tok-1")
+    assert [voice.voice_id for voice in page.voices] == ["voice_sdk_1"]
+    assert page.next_page_token == "tok-2"
+
+    fetched = await client.get_voice("voices/voice_sdk_1")
+    assert fetched.voice_id == "voice_sdk_1"
+
+    await client.delete_voice("voices/voice_sdk_1")
+
+    assert all(init["http_options"].api_version == "v1beta" for init in client_inits)
+    assert calls[0][0] == "create"
+    assert calls[0][1]["api_version"] == "v1beta"
+    assert calls[0][1]["store"] is True
+    assert calls[1] == ("list", {"page_size": 100, "page_token": "tok-1", "api_version": "v1beta"})
+    assert calls[2] == ("get", {"id": "voice_sdk_1", "api_version": "v1beta"})
+    assert calls[3] == ("delete", {"id": "voice_sdk_1", "api_version": "v1beta"})

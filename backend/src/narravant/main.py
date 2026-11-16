@@ -46,7 +46,9 @@ QUIET_LOGGERS = (
     "asyncio",
     "charset_normalizer",
     "httpcore",
+    "httpcore2",
     "httpx",
+    "httpx2",
     "urllib3",
     "uvicorn.access",
 )

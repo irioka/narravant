@@ -1,10 +1,10 @@
 # NARRAVANT
 
-もっと多くの物語を、声でもっと多くの人へ。
+もっと多くの物語を、もっと多くの人へ。
 
 [English](README.md)
 
-バージョン: **0.8.0** — 変更内容は[CHANGELOG.md](CHANGELOG.md)を参照してください。
+バージョン: **0.8.1** — 変更内容は[CHANGELOG.md](CHANGELOG.md)を参照してください。
 
 NARRAVANT は、小説や脚本から、AIで**ナレーション・登場人物の台詞・演技指導を含むオーディオブック用スクリプト**を [Fountain](https://fountain.io/) 形式で生成し、Gemini TTSで朗読する、軽量なローカルアプリケーションです。
 
@@ -64,18 +64,10 @@ https://github.com/user-attachments/assets/7b5f117f-1a1b-4eb0-84fe-9057de714e9d
 cp .env.example .env
 ```
 - `GEMINI_API_KEY`: **必須**。Gemini Developer API の API キーを指定します。
-- `GEMINI_MODEL`: 原稿分析・脚色用モデル。`gemini-3.8-flash`（既定）と `gemini-4-argon` に対応。
-- `GEMINI_TTS_MODEL`: 音声合成モデル（既定: `gemini-3.8-flash-tts`）。
 - `SQLITE_DB_PATH`: SQLite データベースファイルのパス（既定: `./runtime/narravant.sqlite3`）。相対パスは `.env` があるリポジトリルートから解決されます。
 - `LOCAL_STORAGE_PATH`: スクリプト保存ディレクトリ（既定: `./runtime/storage`）。相対パスは `.env` があるリポジトリルートから解決されます。
 
-付属のローカル構成では、他の既定値を保ったまま `GEMINI_API_KEY` のプレースホルダーを自分のキーへ置き換えて起動できます。生成・分析の設定は `backend/config.yaml` にあり、`gemini.thinking_level` で LOW・MEDIUM・HIGH の思考量を選択します。設定変更後はbackendを再起動してください。この値はTTSの再生設定ではありません。
-
-`backend/config.yaml`の`gemini.safety_threshold`で、脚本生成・分析・TTSの調整可能な4カテゴリの安全設定を共通で変更できます。現在値は`BLOCK_NONE`です。変更後はbackendを再起動し、OFFを選ぶ場合は`"OFF"`と引用してください。Voice Designには対応する設定項目がなく、組込みの保護は引き続き適用されます。
-
-Gemini 4 Argon を使う場合は `.env` に `GEMINI_MODEL=gemini-4-argon` を設定します。Flash を使う場合は `gemini-3.8-flash` に戻します。どちらも同じ Gemini Developer API キーを使い、音声合成には引き続き `GEMINI_TTS_MODEL=gemini-3.8-flash-tts` を指定します。
-
-モデル別の設定は [backend/config.yaml](backend/config.yaml) の `gemini.model_overrides` に定義し、`GEMINI_MODEL` に応じて適用します。Flash は共通の工程別出力上限・stream待機設定を使います。付属の Argon 設定は、思考を含む出力予算の最低値を32,768トークン、接続・chunk待機を1,200秒、HTTP timeout を1,200,000ミリ秒としています。共通の `processing_timeout_seconds` による処理全体の期限も適用されます。値を調整するときは YAML を編集し、backendを再起動してください。更新後の SDK は `cd backend && uv sync --locked` で導入できます。
+付属のローカル構成では、他の既定値を保ったまま `GEMINI_API_KEY` のプレースホルダーを自分のキーへ置き換えて起動できます。モデル選択や生成・分析の設定は [backend/config.yaml](backend/config.yaml) にあります（変更後は backend を再起動してください）。
 
 > [!WARNING]
 > **API 利用料金について**
