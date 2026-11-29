@@ -1,4 +1,5 @@
 import type { TaskProgress, TaskStreamCallbacks } from '@/api/tasks'
+import type { ComposerPatch, GenerationOperation, ShorteningSnapshot } from './generation-input'
 
 type CompletedEvent = Parameters<NonNullable<TaskStreamCallbacks['onCompleted']>>[0]
 type TaskErrorEvent = Parameters<NonNullable<TaskStreamCallbacks['onError']>>[0]
@@ -7,6 +8,8 @@ export type ImportPhase = 'idle' | 'starting' | 'running' | 'cancelling' | 'comp
 export type ImportFailure = { kind: 'task'; event: TaskErrorEvent } | { kind: 'transport' | 'start'; code: string }
 export interface ImportSession {
   operationId: string | null
+  operation?: GenerationOperation
+  limitMinutes?: number
   taskId?: string
   phase: ImportPhase
   progress?: TaskProgress
@@ -23,6 +26,12 @@ export interface ImportSession {
 export interface PendingImport { operationId: string; taskId: string; draft: ImportDraftPayload }
 export interface ImportSessionActions {
   start(file: File): Promise<void>
+  openImport(): void
+  openShortening(snapshot: ShorteningSnapshot): void
+  updateComposer(id: string, patch: ComposerPatch): void
+  closeComposer(id: string): void
+  retryComposerOptions(id: string): Promise<void>
+  submitComposer(id: string): Promise<void>
   show(): void
   hide(): void
   askCancel(): void
@@ -34,7 +43,7 @@ export interface ImportSessionActions {
   acknowledgeTerminal(): void
 }
 export type ImportSessionAction =
-  | { type: 'start'; operationId: string; startedAt: number }
+  | { type: 'start'; operationId: string; startedAt: number; operation?: GenerationOperation; limitMinutes?: number }
   | { type: 'accepted'; operationId: string; taskId: string }
   | { type: 'progress'; operationId: string; progress: TaskProgress }
   | { type: 'completed'; operationId: string; event: CompletedEvent; finishedAt: number }
@@ -49,7 +58,7 @@ export function createImportSession(): ImportSession {
 }
 export function isImportTerminal(state: ImportSession): boolean { return ['completed', 'failed', 'cancelled'].includes(state.phase) }
 export function reduceImportSession(state: ImportSession, action: ImportSessionAction): ImportSession {
-  if (action.type === 'start') return state.phase === 'idle' ? { ...createImportSession(), operationId: action.operationId, phase: 'starting', startedAt: action.startedAt, dialogOpen: true } : state
+  if (action.type === 'start') return state.phase === 'idle' ? { ...createImportSession(), operationId: action.operationId, operation: action.operation ?? 'import', limitMinutes: action.limitMinutes, phase: 'starting', startedAt: action.startedAt, dialogOpen: true } : state
   if ('operationId' in action && action.operationId !== state.operationId) return state
   switch (action.type) {
     case 'show': return { ...state, dialogOpen: true }

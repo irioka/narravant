@@ -1,3 +1,4 @@
+from threading import Barrier
 from time import monotonic
 from types import SimpleNamespace
 
@@ -89,6 +90,58 @@ def test_context_covers_all_scenes_without_persistence_or_rewrite():
     assert [v[0] for v in client.scenes] == [1, 2]
     assert all(set(v[1].scene_intents) == {1, 2} for v in client.scenes)
     assert all(len(text) <= 70 for text, _ in client.windows)
+
+
+def test_parallel_scene_reviews_overlap_and_apply_in_order():
+    source = (
+        "INT. FIRST - DAY #1#\n\n@MINA\nFirst line.\n\n"
+        "INT. SECOND - DAY #2#\n\n@MINA\nSecond line.\n"
+    )
+    barrier = Barrier(2, timeout=3)
+    progress = []
+
+    class Client(FakePerformanceClient):
+        def review_scene_performance(self, number, utterances, context, **kwargs):
+            barrier.wait()
+            return PerformanceReviewResult(edits=[
+                TurnPerformance(
+                    scene_number=number, utterance_index=0, split_offsets=[],
+                    styles=[f"delivery {number}"], insertions=[],
+                ),
+            ])
+
+    result = PerformanceReviewService(Client(), PerformanceReviewConfig(parallel_scenes=2)).review_performance(
+        source, SimpleNamespace(metadata={}), source_cards=(), deadline=monotonic() + 10,
+        ensure_not_cancelled=lambda: None, on_progress=progress.append, preserve_existing_directions=False,
+    )
+    assert progress == [1, 2]
+    assert [(turn.text, turn.performance_direction) for turn in FountainParser.parse(result).all_utterances()] == [
+        ("First line.", "delivery 1"), ("Second line.", "delivery 2"),
+    ]
+
+
+def test_scene_retry_receives_fixed_reason_and_can_recover(caplog):
+    source = "INT. ROOM - DAY #1#\n\n@MINA\nHello.<short pause> Wait.\n"
+    reasons = []
+
+    class Client(FakePerformanceClient):
+        def review_scene_performance(self, number, utterances, context, **kwargs):
+            reasons.append(kwargs.get("retry_reason"))
+            return PerformanceReviewResult(edits=[
+                TurnPerformance(
+                    scene_number=1, utterance_index=0, split_offsets=[], styles=["calm"],
+                    insertions=[] if kwargs.get("retry_reason") else [InlineCue(offset=6, tag="long pause")],
+                ),
+            ])
+
+    result = PerformanceReviewService(Client(), PerformanceReviewConfig()).review_performance(
+        source, SimpleNamespace(metadata={}), source_cards=(), deadline=monotonic() + 10,
+        ensure_not_cancelled=lambda: None, on_progress=lambda _: None, preserve_existing_directions=False,
+    )
+    assert reasons == [None, "performance_adjacent_pause"]
+    turn, = FountainParser.parse(result).all_utterances()
+    assert turn.text == "Hello.<short pause> Wait." and turn.performance_direction == "calm"
+    assert not [record for record in caplog.records if record.levelname == "WARNING"]
 
 
 def test_invalid_context_is_retried_with_fixed_reason_only(caplog):
@@ -211,6 +264,217 @@ def test_generation_methods_use_frozen_edits_and_shared_deadline(monkeypatch):
     assert "120" in calls[1]["contents"]
     schema = calls[1]["config"]["response_json_schema"]
     assert schema["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    ("language_code", "first", "second", "known", "purpose", "restraint"),
+    [
+        ("ja-JP", "どの道を行くの？", "橋は塞がっていたよ。", "橋が通れない", "相手を引き止める",
+         "気づいたことを悟らせない"),
+        ("en-US", "Which way are you going?", "The bridge was blocked.", "The bridge is blocked",
+         "Keep the other person waiting", "Keep the suspicion out of the delivery"),
+    ],
+)
+def test_reviewed_source_intent_is_scoped_to_the_matching_turn(
+    monkeypatch, language_code, first, second, known, purpose, restraint
+):
+    import json
+
+    from narravant.services.narrative_adaptation import (
+        AdaptationResult,
+        SceneContext,
+        SourceAnchor,
+        SourceContext,
+        StoryEvent,
+    )
+    from narravant.services.performance_review import ReviewedPerformanceEvidence, SourcePerformanceIntent
+    from narravant.services.speech_segments import build_speech_segments
+    from narravant.services.tts import build_tts_request
+    from narravant.services.vertex_analysis import CanonicalAnalysis, CollectedStream, VertexDocumentAnalyzer
+
+    fountain = f"INT. ROOM #1#\n\n@MINA\n{first}\n\nEXT. ROAD #2#\n\n@MINA\n{second}\n"
+    original = f"{known}。{purpose}。{restraint}。\n{second}"
+    end = original.index("\n")
+    source = SourceContext.from_text(original, ())
+    first_event = StoryEvent(event_id="wait", summary=purpose, source_anchor=SourceAnchor.text(0, end))
+    later_event = StoryEvent(
+        event_id="reveal", summary=second, source_anchor=SourceAnchor.text(end + 1, len(original))
+    )
+    adaptation = AdaptationResult(
+        fountain=fountain,
+        source_context=source,
+        scene_contexts={1: SceneContext(1, (), (first_event,), ()), 2: SceneContext(2, (), (later_event,), ())},
+    )
+    evidence = ReviewedPerformanceEvidence(adaptation, (
+        SourcePerformanceIntent(1, 0, "MINA", first, "wait", original[:end], purpose, known, restraint),
+        SourcePerformanceIntent(1, 0, "MINA", first, "reveal", second, "Future event must stay out"),
+        SourcePerformanceIntent(2, 0, "MINA", second, "reveal", "Different source text", "Unsupported purpose"),
+        SourcePerformanceIntent(2, 0, "OTHER", second, "reveal", second, "Different speaker must stay out"),
+    ))
+    analyzer = VertexDocumentAnalyzer.__new__(VertexDocumentAnalyzer)
+    analyzer.performance_review_max_output_tokens = 4096
+    analysis = CanonicalAnalysis(metadata={}, emotion_arc={}, characters=[], turning_points=[])
+    calls = []
+
+    def collect(**kwargs):
+        calls.append(kwargs)
+        if kwargs["operation"] == "performance_context":
+            response = '{"scenes":[{"scene_number":1,"intent":"Wait."},{"scene_number":2,"intent":"Reply."}]}'
+        else:
+            data = json.loads(kwargs["contents"].rsplit("\n", 1)[1])
+            edits = [dict(scene_number=1, utterance_index=0, split_offsets=[], styles=["calm"], insertions=[])]
+            response = json.dumps({"edits": edits if data["context"].get("reviewed_turn_intents") else []})
+        return CollectedStream(response, len(response), ("STOP",))
+
+    monkeypatch.setattr(analyzer, "_collect_stream_text", collect)
+    service = PerformanceReviewService(analyzer, PerformanceReviewConfig())
+    options = dict(
+        source_cards=(), deadline=monotonic() + 10, ensure_not_cancelled=lambda: None,
+        on_progress=lambda _: None, preserve_existing_directions=False,
+    )
+    assert service.review_performance(fountain, analysis, **options) == fountain
+    baseline = calls[:]
+    calls.clear()
+    candidate = service.review_performance(fountain, analysis, reviewed_evidence=evidence, **options)
+    expected_operations = ["performance_context", "performance_review", "performance_review"]
+    assert [call["operation"] for call in baseline] == [call["operation"] for call in calls] == expected_operations
+    assert [call["max_output_tokens"] for call in calls] == [4096] * 3
+    assert [call["processing_deadline"] for call in calls] == [options["deadline"]] * 3
+    for index in (0, 2):
+        assert {key: value for key, value in calls[index].items() if key != "on_progress"} == {
+            key: value for key, value in baseline[index].items() if key != "on_progress"
+        }
+    assert calls[1]["config"] == baseline[1]["config"]
+    extra_bytes = len(calls[1]["contents"].encode()) - len(baseline[1]["contents"].encode())
+    assert 0 < extra_bytes < 1000
+    candidate_data = json.loads(calls[1]["contents"].rsplit("\n", 1)[1])
+    assert candidate_data["context"]["reviewed_turn_intents"] == [
+        dict(utterance_index=0, purpose=purpose, known=known, restraint=restraint)
+    ]
+    assert "Future event must stay out" not in calls[1]["contents"]
+    assert "Unsupported purpose" not in calls[2]["contents"]
+    assert "Different speaker must stay out" not in calls[2]["contents"]
+    before, after = FountainParser.parse(fountain), FountainParser.parse(candidate)
+    assert [scene.heading for scene in before.scenes] == [scene.heading for scene in after.scenes]
+    assert [(u.speaker, u.text) for u in before.all_utterances()] == [
+        (u.speaker, u.text) for u in after.all_utterances()
+    ]
+    assert after.all_utterances()[0].performance_direction == "calm"
+
+    def tts_body(script):
+        plan = build_playback_plan({
+            "source_fountain": script,
+            "voice_assignments": [
+                {"speaker": "MINA", "voice_id": "voice_synthetic_mina"},
+                {"speaker": "Narrator", "voice_id": "voice_synthetic_narrator"},
+            ],
+        }, start_utterance_index=1)
+        segments = build_speech_segments(plan.utterances[0])
+        assert len(segments) == 1
+        return build_tts_request(segments[0], "gemini-3.8-flash-tts", language_code)
+
+    baseline_tts = tts_body(fountain)
+    candidate_tts = tts_body(candidate)
+    assert candidate_tts["contents"][0]["parts"][0].pop("speechMetadata") == {"style": "calm"}
+    assert candidate_tts == baseline_tts
+
+    calls.clear()
+    edited = fountain.replace(first, first + "!")
+    assert service.review_performance(edited, analysis, reviewed_evidence=evidence, **options) == edited
+    assert all("reviewed_turn_intents" not in call["contents"] for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("same", {"utterance_index": 1, "previous_utterance_index": 0}),
+        ("reordered", None),
+        ("wrong speaker", None),
+        ("case-folded speaker", None),
+        ("duplicated", None),
+        ("outside anchor", None),
+        ("direction without predecessor", None),
+    ],
+)
+def test_import_performance_grounds_turns_in_preserved_source_order(change, expected):
+    import json
+
+    from narravant.services.narrative_adaptation import (
+        AdaptationResult,
+        SceneContext,
+        SourceAnchor,
+        SourceContext,
+        StoryEvent,
+    )
+    from narravant.services.vertex_analysis import CanonicalAnalysis, CollectedStream, VertexDocumentAnalyzer
+
+    first = "@INEZ\nThree flashes mean the crossing is clear."
+    second = "@OMAR\nThen wait until the rope is tied."
+    source = (
+        f"\nTitle: Synthetic\n\nINT. ROOM #1#\n\n{first}\n\n"
+        "@OMAR\n(with quiet urgency)\nThen wait until the rope is tied."
+        "\n\nEXT. DOCK #2#\n\n@OMAR\nThe messenger was an impostor.\n"
+    )
+    turns = [first, second]
+    if change == "reordered":
+        turns = [second, first]
+    elif change == "wrong speaker":
+        turns[1] = second.replace("@OMAR", "@MINA")
+    elif change == "case-folded speaker":
+        source = source.replace("@OMAR", "@Straße", 1)
+        turns[1] = second.replace("@OMAR", "@STRASSE")
+    elif change == "duplicated":
+        turns.append(second)
+    elif change == "direction without predecessor":
+        source = source.replace(first + "\n\n", "")
+        turns = [second]
+    draft = "INT. ROOM #1#\n\n" + "\n\n".join(turns)
+    start = source.index("Then wait") if change == "direction without predecessor" else 0
+    end = source.index("EXT. DOCK") if change != "outside anchor" else source.index("@OMAR")
+    event = StoryEvent(
+        event_id="signal",
+        summary="The signal is delayed.",
+        source_anchor=SourceAnchor.text(start, end),
+        knowledge_changes={"OMAR": "Knowledge acquired later must stay out."},
+    )
+    adaptation = AdaptationResult(
+        fountain=draft, source_context=SourceContext.from_text(source, ()),
+        scene_contexts={1: SceneContext(1, (), (event,), ())},
+    )
+    analyzer = VertexDocumentAnalyzer.__new__(VertexDocumentAnalyzer)
+    analyzer.performance_review_max_output_tokens = 4096
+    captured = []
+
+    def collect(**kwargs):
+        captured.append(kwargs)
+        text = (
+            '{"scenes":[{"scene_number":1,"intent":"Agree when to send the signal."}]}'
+            if kwargs["operation"] == "performance_context"
+            else '{"edits":[]}'
+        )
+        return CollectedStream(text, len(text), ("STOP",))
+
+    analyzer._collect_stream_text = collect
+    service = PerformanceReviewService(analyzer, PerformanceReviewConfig())
+    analysis = CanonicalAnalysis(metadata={}, emotion_arc={}, characters=[], turning_points=[])
+    opts = dict(
+        source_cards=(), deadline=monotonic() + 10, ensure_not_cancelled=lambda: None,
+        on_progress=lambda _: None, preserve_existing_directions=False,
+    )
+    assert service.review_performance(draft, analysis, **opts) == draft
+    baseline_prompt = captured[-1]["contents"]
+    captured.clear()
+    assert service.review_performance(draft, analysis, source_adaptation=adaptation, **opts) == draft
+    assert [call["operation"] for call in captured] == ["performance_context", "performance_review"]
+    assert {call["max_output_tokens"] for call in captured} == {4096}
+    assert {call["processing_deadline"] for call in captured} == {opts["deadline"]}
+    prompt = captured[-1]["contents"]
+    assert "impostor" not in prompt and "Knowledge acquired later" not in prompt and "with quiet urgency" not in prompt
+    if expected is None:
+        assert prompt == baseline_prompt
+    else:
+        body = json.loads(prompt.rsplit("\n", 1)[1])
+        assert body["context"]["source_turns"] == [expected]
 
 
 def test_review_changes_directions_without_rewriting_dialogue():

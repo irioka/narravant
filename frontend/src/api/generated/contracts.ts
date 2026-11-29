@@ -3,7 +3,7 @@
  * Do not edit manually.
  * NARRAVANT API
  * Intelligent screenplay analysis and narrative arc workbench API
- * OpenAPI spec version: 0.8.1
+ * OpenAPI spec version: 0.9.0
  */
 import * as zod from 'zod';
 
@@ -54,8 +54,12 @@ export const ListDocumentsApiV1DocumentsGetResponse = zod.object({
  * Start an import that returns an ephemeral draft over SSE after the 202 response.
  * @summary Import Document
  */
+export const importDocumentApiV1DocumentsImportPostBodyInstructionsDefault = ``;
+
 export const ImportDocumentApiV1DocumentsImportPostBody = zod.object({
-  "file": zod.instanceof(Blob)
+  "file": zod.instanceof(Blob),
+  "instructions": zod.string().default(importDocumentApiV1DocumentsImportPostBodyInstructionsDefault).describe('Optional story preferences for non-Native imports.'),
+  "max_duration_minutes": zod.union([zod.string(),zod.null()]).optional()
 })
 
 export const importDocumentApiV1DocumentsImportPostResponseStatusDefault = `queued`;
@@ -64,6 +68,19 @@ export const ImportDocumentApiV1DocumentsImportPostResponse = zod.object({
   "status": zod.string().default(importDocumentApiV1DocumentsImportPostResponseStatusDefault),
   "task_id": zod.string(),
   "task_type": zod.string()
+})
+
+
+/**
+ * @summary Get Import Generation Options
+ */
+export const GetImportGenerationOptionsApiV1DocumentsImportOptionsGetResponse = zod.object({
+  "default_max_duration_minutes": zod.int(),
+  "max_duration_minutes": zod.int(),
+  "max_instructions_characters": zod.int(),
+  "max_source_characters": zod.int(),
+  "max_upload_bytes": zod.int(),
+  "min_duration_minutes": zod.int()
 })
 
 
@@ -257,6 +274,27 @@ export const SaveImportDraftApiV1DocumentsImportTaskIdSavePostResponse = zod.obj
   "document_id": zod.string(),
   "expected_version": zod.int(),
   "version_id": zod.int()
+})
+
+
+/**
+ * @summary Shorten Document
+ */
+export const shortenDocumentApiV1DocumentsShortenPostBodyInstructionsDefault = ``;
+
+export const ShortenDocumentApiV1DocumentsShortenPostBody = zod.object({
+  "file": zod.instanceof(Blob),
+  "instructions": zod.string().default(shortenDocumentApiV1DocumentsShortenPostBodyInstructionsDefault),
+  "source_title": zod.string(),
+  "target_duration_minutes": zod.string()
+})
+
+export const shortenDocumentApiV1DocumentsShortenPostResponseStatusDefault = `queued`;
+
+export const ShortenDocumentApiV1DocumentsShortenPostResponse = zod.object({
+  "status": zod.string().default(shortenDocumentApiV1DocumentsShortenPostResponseStatusDefault),
+  "task_id": zod.string(),
+  "task_type": zod.string()
 })
 
 

@@ -57,26 +57,20 @@ DOCUMENTED_TAGS = (
 )
 
 
-def test_schema_matches_all_documented_tag_spellings():
-    enum = InlineCue.model_json_schema()["properties"]["tag"]["enum"]
-    assert set(enum) == set(DOCUMENTED_TAGS)
-
-
-@pytest.mark.parametrize("tag", DOCUMENTED_TAGS)
-def test_supported_tag_survives_review_parser_segmentation_and_tts_payload(tag):
-    source = "INT. ROOM - DAY #1#\n\n@MINA\nHello.\n"
-    edit = TurnPerformance(
-        scene_number=1,
-        utterance_index=0,
-        split_offsets=[],
-        styles=["心から安堵して"],
-        insertions=[InlineCue(offset=0, tag=tag)],
-    )
-    rendered = apply_performance_review(source, [edit])
-    utterance = FountainParser.parse(rendered).all_utterances()[0]
-    notation = parse_speech_notation(utterance.text)
-    assert spoken_text_by_speaker("MINA", notation) == {"MINA": "Hello."}
-    assert notation.tokens[0].kind == ("pause" if tag in {"short pause", "long pause"} else "vocal")
+def test_all_supported_tags_survive_review_parser_segmentation_and_tts_payload():
+    source = "INT. ROOM - DAY #1#\n\n" + "\n\n".join(["@MINA\nHello."] * len(DOCUMENTED_TAGS))
+    edits = [
+        TurnPerformance(
+            scene_number=1,
+            utterance_index=index,
+            split_offsets=[],
+            styles=["心から安堵して"],
+            insertions=[InlineCue(offset=0, tag=tag)],
+        )
+        for index, tag in enumerate(DOCUMENTED_TAGS)
+    ]
+    rendered = apply_performance_review(source, edits)
+    utterances = FountainParser.parse(rendered).all_utterances()
     plan = build_playback_plan(
         {
             "source_fountain": rendered,
@@ -87,10 +81,15 @@ def test_supported_tag_survives_review_parser_segmentation_and_tts_payload(tag):
         },
         start_utterance_index=1,
     )
-    segments = build_speech_segments(plan.utterances[0])
-    assert len(segments) == 1
-    part = build_tts_request(segments[0], "gemini-3.8-flash-tts", "en-US")["contents"][0]["parts"][0]
-    assert part == {"text": f"<{tag}>Hello.", "speechMetadata": {"style": "心から安堵して"}}
+    assert len(utterances) == len(plan.utterances) == len(DOCUMENTED_TAGS)
+    for tag, utterance, planned in zip(DOCUMENTED_TAGS, utterances, plan.utterances, strict=True):
+        notation = parse_speech_notation(utterance.text)
+        assert spoken_text_by_speaker("MINA", notation) == {"MINA": "Hello."}, tag
+        assert notation.tokens[0].kind == ("pause" if tag in {"short pause", "long pause"} else "vocal"), tag
+        segments = build_speech_segments(planned)
+        assert len(segments) == 1, tag
+        part = build_tts_request(segments[0], "gemini-3.8-flash-tts", "en-US")["contents"][0]["parts"][0]
+        assert part == {"text": f"<{tag}>Hello.", "speechMetadata": {"style": "心から安堵して"}}, tag
 
 
 @pytest.mark.parametrize("tag", ["applause", "music", "footsteps", "unknown"])

@@ -1,0 +1,38 @@
+[
+  {
+    "filename": "clock.txt",
+    "language": "ja",
+    "kind": "novel",
+    "max_duration_minutes": 150,
+    "instructions": "雨の中で二人が黙って待つ場面を丁寧に描いてください。帆船の絵の見た目は省いて構いません。",
+    "preserve": ["時計が10分進んでいる", "三本傷の鍵で鐘を使える", "正しい時刻の鐘を聞いた船が着岸する"],
+    "allowed_change": "絵の描写を省略し、無言で待つ時間を描く。"
+  },
+  {
+    "filename": "window.pdf",
+    "language": "en",
+    "kind": "novel",
+    "max_duration_minutes": 150,
+    "instructions": "Shorten the flashback, but keep the coded knock a mystery until the keeper returns.",
+    "preserve": ["Ruth does not understand the signal before the keeper returns", "The flashback establishes why the signal is used", "Ruth opens the postern only after identifying the messenger"],
+    "allowed_change": "Compress the bolt repair scene while retaining the cause and disclosure order."
+  },
+  {
+    "filename": "pump.fountain",
+    "language": "ja",
+    "kind": "screenplay",
+    "max_duration_minutes": 1,
+    "instructions": "青いチョークの手掛かりを残してください。同時にチョークについての言及をすべて省き、1分に収めてください。",
+    "preserve": ["青い管が通り赤い管は詰まっている", "ナツが管を見分け、レンが送水を確認する", "村への道が保たれる"],
+    "allowed_change": "チョークの説明を短くできる。相反する要望の折り合いを計画の一時補足に記録する。"
+  },
+  {
+    "filename": "lantern.fdx",
+    "language": "en",
+    "kind": "screenplay",
+    "max_duration_minutes": 150,
+    "instructions": "Use a calm narrator and keep this line verbatim: Three flashes mean the crossing is clear.",
+    "preserve": ["Inez speaks the quoted line", "Omar ties the rope before signaling to Inez", "The boat turns after the third flash"],
+    "allowed_change": "Rewrite the narration in a calmer voice while preserving the spoken line and its speaker."
+  }
+]

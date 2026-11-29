@@ -54,6 +54,19 @@ class EphemeralTaskEvents:
 ephemeral_task_events = EphemeralTaskEvents()
 
 
+EPHEMERAL_RESULT_LOST_MESSAGES = {
+    "document_import": "サーバー再起動またはdraft有効期限切れのため、Importを再実行してください。",
+    "document_shortening": "サーバー再起動またはdraft有効期限切れのため、短縮版の生成を再実行してください。",
+    "pronunciation_dictionary": "サーバー再起動または有効期限切れのため、読み候補の作成を再実行してください。",
+}
+
+
+def import_cancellation_message(task_type: str) -> str:
+    if task_type == "document_shortening":
+        return "短縮版の生成をキャンセルしました。"
+    return "Importをキャンセルしました。"
+
+
 class TaskManager:
     def __init__(
         self,
@@ -96,7 +109,7 @@ class TaskManager:
             if not self.repository.transition(task_id, TaskStatus.RUNNING.value, TaskStatus.COMPLETED.value):
                 task = self.repository.get(task_id)
                 if task is not None and TaskStatus(task["status"]) is TaskStatus.CANCEL_REQUESTED:
-                    self.cancel(task_id, "Importをキャンセルしました。")
+                    self.cancel(task_id, import_cancellation_message(task["task_type"]))
                     return False
                 raise TaskStateError(f"Cannot complete import task {task_id}")
             persisted = self.events_after(task_id, 0)
@@ -173,7 +186,7 @@ class TaskManager:
                 completed_import_without_payload = (
                     task is not None
                     and TaskStatus(task["status"]) is TaskStatus.COMPLETED
-                    and task["task_type"] in {"document_import", "pronunciation_dictionary"}
+                    and task["task_type"] in EPHEMERAL_RESULT_LOST_MESSAGES
                     and not self.ephemeral_events.has(task_id)
                 )
             for event in events:
@@ -188,11 +201,7 @@ class TaskManager:
                             "error",
                             {
                                 "code": "PROCESS_RESTARTED",
-                                "message": (
-                                    "サーバー再起動またはdraft有効期限切れのため、Importを再実行してください。"
-                                    if task["task_type"] == "document_import"
-                                    else "サーバー再起動または有効期限切れのため、読み候補の作成を再実行してください。"
-                                ),
+                                "message": EPHEMERAL_RESULT_LOST_MESSAGES[task["task_type"]],
                                 "retryable": True,
                             },
                         )

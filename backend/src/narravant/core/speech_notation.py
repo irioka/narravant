@@ -291,8 +291,8 @@ def parse_speech_notation(text: str, listener: str | None = None) -> SpeechNotat
 
 def validate_generated_speech_notation(text: str, listener: str | None = None) -> SpeechNotation:
     """生成発話を厳密に検証し、タグだけの発話も拒否する。"""
-    if listener is None and "|" in text:
-        raise SpeechNotationError("pipe_requires_listener", offset=text.index("|"))
+    if listener is None and (pipe := next_speech_pipe(text, 0)) >= 0:
+        raise SpeechNotationError("pipe_requires_listener", offset=pipe)
     notation = _parse_speech_notation(text, listener, strict_unknown_tags=True)
     if not spoken_turns("", notation):
         raise SpeechNotationError("missing_speech", offset=0)

@@ -555,9 +555,10 @@ def test_existing_dictionary_pronunciations_are_preserved_on_generation(reading)
     assert existing.model_dump() == before
 
 
-@pytest.mark.parametrize(
-    "reading, language, expected",
-    [
+def test_provider_proposals_have_no_format_label_and_infer_values_locally():
+    from narravant.services.pronunciation_generation import CandidateProposalWindow, anchor_candidate_proposals
+
+    cases = [
         ("ひとけ", "en-US", "kana"),
         ("A P I", "ja-JP", "letter_spelling"),
         ("A", "en-US", "letter_spelling"),
@@ -565,21 +566,25 @@ def test_existing_dictionary_pronunciations_are_preserved_on_generation(reading)
         ("Showji", "ja-JP", "english_respelling"),
         (None, "ja-JP", "kana"),
         (None, "en-US", "english_respelling"),
-    ],
-)
-def test_provider_proposals_have_no_format_label_and_infer_values_locally(reading, language, expected):
-    from narravant.services.pronunciation_generation import CandidateProposalWindow, anchor_candidate_proposals
-
-    fragment = {"fragment_id": "0", "text": "Check API.", "language_code": language}
-    proposal = {"fragment_id": "0", "surface": "API", "context": "Check API.", "reading": reading}
+    ]
+    fragments = [
+        {"fragment_id": str(index), "text": "Check API.", "language_code": language}
+        for index, (_, language, _) in enumerate(cases)
+    ]
+    proposals = [
+        {"fragment_id": fragment["fragment_id"], "surface": "API", "context": "Check API.", "reading": reading}
+        for fragment, (reading, _, _) in zip(fragments, cases, strict=True)
+    ]
     schema = CandidateProposalWindow.model_json_schema()["$defs"]["CandidateProposal"]["properties"]
     assert "reading_format" not in schema and "language_code" not in schema
-    parsed = CandidateProposalWindow.model_validate({"candidates": [proposal]})
-    result = anchor_candidate_proposals([fragment], parsed)
-    assert result["candidates"][0]["reading_format"] == expected
-    assert result["candidates"][0]["reading"] == reading
+    parsed = CandidateProposalWindow.model_validate({"candidates": proposals})
+    result = anchor_candidate_proposals(fragments, parsed)
+    assert [
+        (candidate["fragment_id"], candidate["reading"], candidate["reading_format"])
+        for candidate in result["candidates"]
+    ] == [(str(index), reading, expected) for index, (reading, _, expected) in enumerate(cases)]
     with pytest.raises(ValueError):
-        CandidateProposalWindow.model_validate({"candidates": [{**proposal, "reading_format": expected}]})
+        CandidateProposalWindow.model_validate({"candidates": [{**proposals[0], "reading_format": "kana"}]})
 
 
 @pytest.mark.parametrize("reading", ["kana:ひとけ", "letters:A P I", "respell:NAS-uh", "人け", "/næsə/", "-"])

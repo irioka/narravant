@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+from narravant.core.speech_notation import parse_speech_notation, spoken_turns
+
+if TYPE_CHECKING:
+    from narravant.core.fountain import ParsedScript
 
 SourceLanguage = Literal["en", "ja", "und"]
 
@@ -61,6 +66,15 @@ def infer_source_language(text: str) -> SourceLanguage:
             return "en"
 
     return "und"
+
+
+def infer_audible_source_language(parsed: ParsedScript) -> SourceLanguage:
+    """Infer language from spoken turns without names, controls, or annotation readings."""
+    passages = []
+    for utterance in parsed.all_utterances():
+        notation = utterance.speech_notation or parse_speech_notation(utterance.text, utterance.listener)
+        passages.extend(text for _, text in spoken_turns(utterance.speaker, notation))
+    return infer_source_language("\n".join(passages))
 
 
 def validate_text_language(text: str, expected: SourceLanguage) -> None:

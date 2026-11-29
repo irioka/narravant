@@ -26,6 +26,14 @@ def _set_required_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
 
 
+def _gemini_setting(config, path):
+    *parents, key = path.split(".")
+    entry = config["gemini"]
+    for component in parents:
+        entry = entry[component]
+    return entry, key
+
+
 @pytest.mark.parametrize(
     "missing_name",
     [
@@ -70,18 +78,29 @@ def test_source_trait_settings_reach_analyzer(monkeypatch):
     assert analyzer._request_config({}, max_output_tokens=4096)["max_output_tokens"] >= 4096
 
 
-@pytest.mark.parametrize("attempts", [1, 2, 3])
-def test_planning_attempt_setting_reaches_analyzer(monkeypatch, tmp_path, attempts):
+def test_operation_and_shared_limits_reach_the_runtime(monkeypatch, tmp_path):
+    from narravant.api.dependencies import get_narrative_adaptation_service
     from narravant.core.settings import Settings
     from narravant.services.vertex_analysis import VertexDocumentAnalyzer
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"]["planning_max_attempts"] = attempts
+    gemini = config["gemini"]
+    gemini["operation_settings"]["plan_scenes"].update(max_attempts=4, max_output_tokens=32000)
+    gemini["operation_settings"]["read_text_window"]["window_max_characters"] = 18000
+    gemini["operation_settings"]["write_scene"]["max_output_tokens"] = 19000
+    gemini["shared_limits"]["scene_generation"] = {"max_attempts": 5, "max_output_tokens": 17000}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
     settings = Settings.load(tmp_path)
-    assert settings.gemini_planning_max_attempts == attempts
-    assert VertexDocumentAnalyzer(settings).planning_max_attempts == attempts
+    analyzer = VertexDocumentAnalyzer(settings)
+    assert analyzer.planning_max_attempts == 4
+    assert analyzer.planning_max_output_tokens == 32000
+    assert settings.gemini_text_reader_source_unit_max_characters == 18000
+    adapter = get_narrative_adaptation_service(settings, analyzer)
+    assert adapter.config.scene_regeneration_max_attempts == 5
+    assert analyzer._request_config(None, 17000, operation="write_scene")["max_output_tokens"] == 19000
+    assert analyzer._request_config(None, 17000, operation="revise_scene")["max_output_tokens"] == 17000
 
 
 def test_planning_attempt_setting_rejects_zero(monkeypatch, tmp_path):
@@ -89,9 +108,9 @@ def test_planning_attempt_setting_rejects_zero(monkeypatch, tmp_path):
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"]["planning_max_attempts"] = 0
+    config["gemini"]["operation_settings"]["plan_scenes"]["max_attempts"] = 0
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(SettingsError, match="planning_max_attempts"):
+    with pytest.raises(SettingsError, match="gemini.operation_settings.plan_scenes.max_attempts"):
         Settings.load(tmp_path)
 
 
@@ -319,18 +338,18 @@ def test_settings_requires_playback_configuration(monkeypatch: pytest.MonkeyPatc
     [
         "model",
         "tts_model",
-        "source_voice_traits_max_attempts",
-        "source_voice_traits_max_output_tokens",
-        "analysis_max_attempts",
+        "operation_settings.source_voice_traits.max_attempts",
+        "operation_settings.source_voice_traits.max_output_tokens",
+        "operation_settings.screenplay_analysis.max_attempts",
         "generation_max_attempts",
-        "voice_design_max_attempts",
-        "verification_max_attempts",
+        "operation_settings.voice_design.max_attempts",
+        "operation_settings.verify_scene.max_attempts",
         "retry_backoff_seconds",
         "connection_timeout_seconds",
         "chunk_timeout_seconds",
         "processing_timeout_seconds",
         "max_output_tokens",
-        "max_main_characters",
+        "operation_settings.screenplay_analysis.default_max_character_profiles",
         "thinking_level",
     ],
 )
@@ -341,7 +360,8 @@ def test_settings_rejects_missing_gemini_analysis_config(
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"].pop(key)
+    parent, name = _gemini_setting(config, key)
+    parent.pop(name)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
     with pytest.raises(SettingsError, match=f"gemini.{key}"):
@@ -349,34 +369,37 @@ def test_settings_rejects_missing_gemini_analysis_config(
 
 
 @pytest.mark.parametrize(
-    "key",
+    ("key", "value"),
     [
-        "source_voice_traits_max_attempts",
-        "source_voice_traits_max_output_tokens",
-        "analysis_max_attempts",
-        "generation_max_attempts",
-        "voice_design_max_attempts",
-        "retry_backoff_seconds",
-        "connection_timeout_seconds",
-        "chunk_timeout_seconds",
-        "processing_timeout_seconds",
-        "max_output_tokens",
-        "max_main_characters",
+        ("operation_settings.source_voice_traits.max_attempts", 0),
+        ("operation_settings.source_voice_traits.max_output_tokens", 0),
+        ("operation_settings.screenplay_analysis.max_attempts", 0),
+        ("generation_max_attempts", 0),
+        ("operation_settings.voice_design.max_attempts", 0),
+        ("retry_backoff_seconds", 0),
+        ("connection_timeout_seconds", 0),
+        ("chunk_timeout_seconds", 0),
+        ("processing_timeout_seconds", 0),
+        ("max_output_tokens", 0),
+        ("operation_settings.screenplay_analysis.default_max_character_profiles", 0),
+        ("operation_settings.source_voice_traits.max_attempts", "3"),
+        ("generation_max_attempts", "three"),
     ],
 )
-@pytest.mark.parametrize("value", [0, "three"])
 def test_settings_rejects_invalid_positive_gemini_integer(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: int | str, key: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str, value: int | str
 ) -> None:
     from narravant.core.settings import Settings, SettingsError
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"][key] = value
+    parent, name = _gemini_setting(config, key)
+    parent[name] = value
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
-    with pytest.raises(SettingsError, match=f"gemini.{key}"):
+    with pytest.raises(SettingsError) as raised:
         Settings.load(tmp_path)
+    assert f"gemini.{key} must be" in str(raised.value)
 
 
 def test_settings_rejects_invalid_gemini_thinking_level(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -565,50 +588,56 @@ def test_settings_loads_narrative_adaptation_parameters(
     assert settings.gemini_pdf_reader_page_window == 6
     assert settings.gemini_pdf_reader_page_overlap == 1
     assert settings.gemini_reader_refinement_max_attempts == 2
-    assert settings.gemini_scene_regeneration_max_attempts == 2
+    assert settings.gemini_scene_regeneration_max_attempts == 3
     assert settings.gemini_import_continuation_max_attempts == 9
     assert settings.gemini_classification_max_output_tokens == 2048
     assert settings.gemini_reader_max_output_tokens == 8192
-    assert settings.gemini_planning_max_output_tokens == 16384
+    assert settings.gemini_planning_max_output_tokens == 65536
     assert settings.gemini_scene_writing_max_output_tokens == 16384
-    assert settings.gemini_verification_max_output_tokens == 4096
+    assert settings.gemini_performance_review_max_output_tokens == settings.gemini_max_output_tokens == 65536
+    assert settings.gemini_verification_max_output_tokens == settings.gemini_max_output_tokens == 65536
     assert settings.gemini_verification_max_attempts == 3
+    analysis = settings.gemini_operation_settings["screenplay_analysis"]
+    assert analysis.thinking_level == "HIGH"
+    short_analysis = analysis.short_script
+    assert short_analysis is not None
+    assert short_analysis.max_scenes == 6
+    assert short_analysis.max_characters == 12000
+    assert short_analysis.model == "gemini-3.8-flash"
+    assert short_analysis.thinking_level == "MEDIUM"
 
 
-def test_scene_retry_limit_from_yaml_reaches_adaptation_service(monkeypatch, tmp_path) -> None:
-    from unittest.mock import MagicMock
-
-    from narravant.api.dependencies import get_narrative_adaptation_service
-    from narravant.core.settings import Settings
-    from narravant.services.vertex_analysis import VertexDocumentAnalyzer
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("max_scenes", 0), ("max_characters", 12.5), ("max_scenes", True), ("thinking_level", "TURBO")],
+)
+def test_settings_rejects_invalid_short_script_analysis_values(monkeypatch, tmp_path, key, value) -> None:
+    from narravant.core.settings import Settings, SettingsError
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"]["scene_regeneration_max_attempts"] = 4
+    config["gemini"]["operation_settings"]["screenplay_analysis"]["short_script"][key] = value
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
-    service = get_narrative_adaptation_service(
-        Settings.load(tmp_path), MagicMock(spec=VertexDocumentAnalyzer),
-    )
-
-    assert service.config.scene_regeneration_max_attempts == 4
+    with pytest.raises(SettingsError, match=rf"gemini\.operation_settings\.screenplay_analysis\.short_script\.{key}"):
+        Settings.load(tmp_path)
 
 
 @pytest.mark.parametrize(
     "key",
     [
-        "text_reader_source_unit_max_characters",
-        "text_reader_source_unit_overlap_characters",
-        "pdf_classifier_page_window",
-        "pdf_reader_page_window",
-        "pdf_reader_page_overlap",
-        "reader_refinement_max_attempts",
-        "scene_regeneration_max_attempts",
-        "classification_max_output_tokens",
-        "reader_max_output_tokens",
-        "planning_max_output_tokens",
-        "scene_writing_max_output_tokens",
-        "verification_max_output_tokens",
+        "operation_settings.read_text_window.window_max_characters",
+        "operation_settings.read_text_window.overlap_characters",
+        "operation_settings.classify_pdf_window.window_pages",
+        "operation_settings.read_pdf_window.window_pages",
+        "operation_settings.read_pdf_window.overlap_pages",
+        "operation_settings.read_text_window.max_attempts",
+        "shared_limits.scene_generation.max_attempts",
+        "shared_limits.source_classification.max_output_tokens",
+        "shared_limits.source_reading.max_output_tokens",
+        "operation_settings.plan_scenes.max_output_tokens",
+        "shared_limits.scene_generation.max_output_tokens",
+        "operation_settings.verify_scene.max_output_tokens",
     ],
 )
 def test_settings_rejects_missing_narrative_adaptation_config(
@@ -618,7 +647,8 @@ def test_settings_rejects_missing_narrative_adaptation_config(
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"].pop(key)
+    parent, name = _gemini_setting(config, key)
+    parent.pop(name)
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
     with pytest.raises(SettingsError, match=f"gemini.{key}"):
@@ -631,20 +661,20 @@ def test_settings_rejects_invalid_overlap_relationships(monkeypatch: pytest.Monk
     _set_required_environment(monkeypatch)
 
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"]["text_reader_source_unit_overlap_characters"] = 24000
+    config["gemini"]["operation_settings"]["read_text_window"]["overlap_characters"] = 24000
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(
         SettingsError,
-        match="gemini.text_reader_source_unit_overlap_characters must be less than",
+        match="gemini.operation_settings.read_text_window.overlap_characters must be less than",
     ):
         Settings.load(tmp_path)
 
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["gemini"]["pdf_reader_page_overlap"] = 6
+    config["gemini"]["operation_settings"]["read_pdf_window"]["overlap_pages"] = 6
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(
         SettingsError,
-        match="gemini.pdf_reader_page_overlap must be less than pdf_reader_page_window",
+        match="gemini.operation_settings.read_pdf_window.overlap_pages must be less than window_pages",
     ):
         Settings.load(tmp_path)
 
@@ -703,7 +733,7 @@ def test_settings_resolves_default_per_operation_models_and_thinking_levels(
         "verify_scene": ("gemini-3.8-flash", "MEDIUM"),
         "screenplay_analysis": ("gemini-3.8-flash", "HIGH"),
         "performance_context": ("gemini-3.8-flash", "LOW"),
-        "performance_review": ("gemini-3.8-flash", "MEDIUM"),
+        "performance_review": ("gemini-3.8-flash", "LOW"),
         "pronunciation_dictionary": ("gemini-3.8-flash", "MEDIUM"),
         "voice_naming": ("gemini-3.8-flash", "LOW"),
     }
@@ -726,14 +756,12 @@ async def test_analyzer_uses_per_operation_model_thinking_and_overrides(
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
     config["gemini"]["model"] = "gemini-3.8-flash"
-    config["gemini"]["operation_settings"]["plan_scenes"] = {
-        "model": "gemini-4-hydrogen",
-        "thinking_level": "XHIGH",
-    }
-    config["gemini"]["operation_settings"]["pronunciation_dictionary"] = {
-        "model": "gemini-3.8-flash",
-        "thinking_level": "HIGH",
-    }
+    config["gemini"]["operation_settings"]["plan_scenes"].update(
+        model="gemini-4-hydrogen", thinking_level="XHIGH", max_output_tokens=2048,
+    )
+    config["gemini"]["operation_settings"]["pronunciation_dictionary"].update(
+        model="gemini-3.8-flash", thinking_level="HIGH",
+    )
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
     settings = Settings.load(tmp_path)
@@ -816,4 +844,41 @@ def test_settings_rejects_invalid_operation_settings(
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
     with pytest.raises(SettingsError, match=r"gemini\.operation_settings\.write_scene\.thinking_level"):
+        Settings.load(tmp_path)
+
+
+def test_import_duration_settings_defaults(monkeypatch):
+    from narravant.core.settings import Settings
+
+    _set_required_environment(monkeypatch)
+    settings = Settings.load(BACKEND_ROOT)
+    assert settings.file_import_default_max_duration_minutes == 150
+    assert settings.file_import_shortening_max_source_characters == 1_000_000
+
+
+@pytest.mark.parametrize("key", ["default_max_duration_minutes", "shortening_max_source_characters"])
+@pytest.mark.parametrize("value", [True, 0, 1.5, "150", None])
+def test_import_duration_settings_require_strict_integers(monkeypatch, tmp_path, key, value):
+    from narravant.core.settings import Settings, SettingsError
+
+    _set_required_environment(monkeypatch)
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["file_import"].update(default_max_duration_minutes=150, shortening_max_source_characters=1_000_000)
+    if value is None:
+        del config["file_import"][key]
+    else:
+        config["file_import"][key] = value
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(SettingsError, match=key):
+        Settings.load(tmp_path)
+
+
+def test_import_duration_default_rejects_more_than_one_day(monkeypatch, tmp_path):
+    from narravant.core.settings import Settings, SettingsError
+
+    _set_required_environment(monkeypatch)
+    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    config["file_import"].update(default_max_duration_minutes=1441, shortening_max_source_characters=1_000_000)
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(SettingsError, match="default_max_duration_minutes"):
         Settings.load(tmp_path)

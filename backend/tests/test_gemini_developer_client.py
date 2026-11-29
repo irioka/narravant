@@ -113,8 +113,10 @@ def test_analyzer_passes_model_to_client_stream(dummy_settings, threshold) -> No
         characters=["MAYA"], causal_notes="Synthetic cause",
     )
     context = SceneContext(scene_number=1, source_unit_ids=("su_test",), retained_events=(), source_material=())
+    DummyChunk.text = '{"fountain_body":"@MAYA\\nWe are leaving."}'
     assert "INT. ROOM - DAY #1#" in analyzer.write_scene(plan, context)
     assert dummy_client.last_kwargs["model"] == "gemini-3.8-flash"
+    assert dummy_client.last_kwargs["config"]["response_mime_type"] == "application/json"
     safety = dummy_client.last_kwargs["config"]["safety_settings"]
     assert {item["category"]: item["threshold"] for item in safety} == {
         "HARM_CATEGORY_HARASSMENT": threshold,

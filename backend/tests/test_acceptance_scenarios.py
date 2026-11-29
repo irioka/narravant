@@ -26,7 +26,9 @@ from narravant.core.emotion_arc_resolution import scene_mapping_payload
 from narravant.core.fountain import FountainParser
 from narravant.core.settings import Settings, SettingsError
 from narravant.db.database import DatabaseManager, DocumentRepository, OptimisticLockError, TaskRepository
+from narravant.domain.import_duration import GenerationDefaults
 from narravant.main import app
+from narravant.services.import_duration import make_duration_profile
 from narravant.services.ingestion import (
     ImportDraftStore,
     ImportService,
@@ -166,6 +168,15 @@ def test_scenario_a1_upload_and_auto_generation_without_auth(
         drafts,
         analyzer,
         adapter,
+        generation_defaults=GenerationDefaults(
+            150,
+            make_duration_profile(
+                scene_pause_ms=3000,
+                speaker_change_pause_ms=1000,
+                narrator_sentence_pause_ms=1000,
+            ),
+        ),
+        shortening_max_source_characters=1_000_000,
         processing_timeout_seconds=60,
         max_size_bytes=1024 * 1024,
         pdf_max_pages=100,

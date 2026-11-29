@@ -9,7 +9,7 @@ const document = {
   expected_version: 9,
   capabilities: { can_edit: true, can_share: true, can_delete: true },
   title: '物語 / test',
-  source_fountain: 'Title: 物語 / test\n\nINT. ROOM - DAY #1#\n\nAction.\n',
+  source_fountain: 'Title: 物語 / test\nAuthor: Aya Sato\n\nINT. ROOM - DAY #1#\n\nAction.\n',
   metadata: { title: '物語 / test', logline: 'Logline', synopsis: 'Synopsis', theme_setting: 'Theme' },
   analysis: {
     status: 'completed',
@@ -110,6 +110,21 @@ describe('Native JSON export', () => {
     expect(canExportNative(document)).toBe(true)
     expect(canExportNative({ ...document, source_fountain: `${document.source_fountain}\n\nEXT. STREET - NIGHT #2#\n\nMore.` })).toBe(false)
     expect(canExportNative({ ...document, title: 'Different' })).toBe(true)
+  })
+
+  it.each(['灯台・夕方 #1#', '.灯台・夕方'])('exports analyzed Fountain with the heading %s', (heading) => {
+    const shortened = {
+      ...document,
+      source_fountain: `Title: Shortened\n\n${heading}\n\n[[Notes\nINT. A fake scene #2#\n]]\n\n@A\nThe box reads ١.\n!This is action #3#`,
+      generation_report: { status: 'unavailable' },
+    }
+    expect(canExportNative(shortened)).toBe(true)
+    const exported = JSON.stringify(serializeNativeJson(shortened))
+    expect(exported).toContain('١')
+    expect(exported).not.toContain('generation_report')
+    expect(canExportNative({
+      ...shortened, source_fountain: shortened.source_fountain + '\n\n桟橋 #2#\n\nMore.',
+    })).toBe(false)
   })
 
   it('タイトル変更後も三つのタイトルを揃えてNative JSONを書き出せる', () => {

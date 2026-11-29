@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { importDocument, discardImportDraft } from '@/api/documents'
 import { cancelTask, streamTaskProgress, type TaskStreamCallbacks } from '@/api/tasks'
 import { ImportSessionProvider, useImportSession } from './ImportSessionProvider'
-vi.mock('@/api/documents', () => ({ importDocument: vi.fn(), discardImportDraft: vi.fn() }))
+vi.mock('@/api/documents', () => ({ getImportGenerationOptions: vi.fn(), importDocument: vi.fn(), discardImportDraft: vi.fn(), shortenDocument: vi.fn() }))
 vi.mock('@/api/tasks', () => ({ streamTaskProgress: vi.fn(), cancelTask: vi.fn() }))
 afterEach(() => { cleanup(); vi.resetAllMocks() })
 const file = new File(['synthetic'], 'synthetic.txt')

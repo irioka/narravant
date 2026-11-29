@@ -20,7 +20,9 @@ from narravant.api.documents import save_import_draft
 from narravant.api.emotion_arc import reanalyze_import_draft_emotion_arc
 from narravant.api.schemas import ImportDraftReanalyzeRequest, ImportDraftSaveRequest
 from narravant.db.database import DatabaseManager, DocumentRepository, TaskRepository
+from narravant.domain.import_duration import GenerationDefaults
 from narravant.main import app
+from narravant.services.import_duration import make_duration_profile
 from narravant.services.ingestion import (
     ImportDraftStore,
     ImportService,
@@ -33,6 +35,7 @@ from narravant.services.narrative_adaptation import (
     NarrativeAdaptationError,
     SourceContext,
     SourceKind,
+    TextSourceClassification,
 )
 from narravant.services.reanalysis import ImportDraftReanalysisService
 from narravant.services.tasks import EphemeralTaskEvents, TaskManager
@@ -152,6 +155,15 @@ def _service() -> tuple[ImportService, DocumentRepository, InMemoryScriptStorage
         ImportDraftStore(3600),
         NoGeminiAnalyzer(),
         NoGeminiAdapter(),
+        generation_defaults=GenerationDefaults(
+            150,
+            make_duration_profile(
+                scene_pause_ms=3000,
+                speaker_change_pause_ms=1000,
+                narrator_sentence_pause_ms=1000,
+            ),
+        ),
+        shortening_max_source_characters=1_000_000,
         processing_timeout_seconds=60,
         max_size_bytes=1024 * 1024,
         pdf_max_pages=100,
@@ -243,10 +255,10 @@ async def test_background_import_allows_other_document_requests_before_release(m
     run = service.run
     validate = document_api.validate_import
 
-    def blocking_worker(task_id, body):
+    def blocking_worker(task_id, body, *, options=None):
         reached.set()
         assert release.wait(5)
-        run(task_id, body)
+        run(task_id, body, options=options)
 
     def blocking_validation(*args, **kwargs):
         reached.set()
@@ -259,6 +271,11 @@ async def test_background_import_allows_other_document_requests_before_release(m
         monkeypatch.setattr(service, "run", blocking_worker)
     monkeypatch.setattr(document_api, "_import_service", lambda *args: service)
     settings = SimpleNamespace(
+        file_import_default_max_duration_minutes=150,
+        file_import_shortening_max_source_characters=1_000_000,
+        playback_scene_pause_duration_ms=3000,
+        playback_speaker_change_pause_duration_ms=1000,
+        playback_narrator_sentence_pause_duration_ms=1000,
         file_import_max_size_mb=1, file_import_pdf_max_pages=100, file_import_fdx_max_depth=32,
         file_import_txt_minimum_confidence=0.70, emotion_arc_max_points=36,
     )
@@ -551,6 +568,11 @@ async def test_import_save_api_accepts_and_publishes_the_current_client_draft() 
         gemini_performance_context_window_max_characters=24000,
         gemini_processing_timeout_seconds=60,
         vertex_ai_processing_timeout_seconds=60,
+        file_import_default_max_duration_minutes=150,
+        file_import_shortening_max_source_characters=1_000_000,
+        playback_scene_pause_duration_ms=3000,
+        playback_speaker_change_pause_duration_ms=1000,
+        playback_narrator_sentence_pause_duration_ms=1000,
         file_import_max_size_mb=1,
         file_import_pdf_max_pages=100,
         file_import_fdx_max_depth=32,
@@ -770,6 +792,8 @@ class FakeNarrativeAdapter:
         pdf_kind: SourceKind = SourceKind.NARRATIVE_PROSE,
     ) -> None:
         self.text_kind = text_kind
+        self.text_title: str | None = None
+        self.text_author: str | None = None
         self.pdf_kind = pdf_kind
         self.calls: list[str] = []
         self.fountain = "Title: Adapted\n\nINT. ROOM - DAY #1#\n\nAdapted scene.\n"
@@ -778,11 +802,13 @@ class FakeNarrativeAdapter:
         self.revised_fountain: str | None = None
         self.fail_final_verification = False
 
-    def classify_text(self, text: str, on_progress=None, deadline=None) -> SourceKind:
+    def classify_text(self, text: str, on_progress=None, deadline=None) -> TextSourceClassification:
         self.calls.append("classify_text")
         if on_progress:
             on_progress(100)
-        return self.text_kind
+        return TextSourceClassification(
+            source_type=self.text_kind, source_title=self.text_title, source_author=self.text_author,
+        )
 
     def classify_pdf(self, pdf_bytes: bytes, on_progress=None, deadline=None) -> SourceKind:
         self.calls.append("classify_pdf")
@@ -798,6 +824,7 @@ class FakeNarrativeAdapter:
         deadline=None,
         *,
         source_language: str = "und",
+        generation_policy=None,
     ) -> AdaptationResult:
         self.calls.append("adapt_text")
         self.adapt_languages.append(source_language)
@@ -814,6 +841,8 @@ class FakeNarrativeAdapter:
         on_progress=None,
         ensure_not_cancelled=None,
         deadline=None,
+        *,
+        generation_policy=None,
     ) -> AdaptationResult:
         self.calls.append("adapt_pdf")
         if on_progress:
@@ -891,6 +920,7 @@ class FakeDocumentAnalyzer:
         self.analyzed_fountains: list[str] = []
         self.normalize_languages: list[str] = []
         self.analyze_languages: list[str] = []
+        self.analysis_speed_preferences: list[bool] = []
 
     def normalize_screenplay_text(
         self,
@@ -948,8 +978,10 @@ class FakeDocumentAnalyzer:
         expected_characters: list[str] | None = None,
         source_language: str = "und",
         source_character_cards=(),
+        prefer_fast_analysis: bool = False,
     ) -> CanonicalAnalysis:
         self.calls.append("analyze")
+        self.analysis_speed_preferences.append(prefer_fast_analysis)
         self.analyzed_fountains.append(fountain)
         self.analyze_languages.append(source_language)
         from narravant.services.vertex_analysis import CanonicalAnalysis
@@ -1039,6 +1071,15 @@ def _service_with_adapter(
         ImportDraftStore(3600),
         analyzer or FakeDocumentAnalyzer(),
         adapter or FakeNarrativeAdapter(),
+        generation_defaults=GenerationDefaults(
+            150,
+            make_duration_profile(
+                scene_pause_ms=3000,
+                speaker_change_pause_ms=1000,
+                narrator_sentence_pause_ms=1000,
+            ),
+        ),
+        shortening_max_source_characters=1_000_000,
         processing_timeout_seconds=60,
         max_size_bytes=1024 * 1024,
         pdf_max_pages=100,
@@ -1118,8 +1159,13 @@ def test_analysis_validation_failure_keeps_safe_context_and_never_persists(caplo
     assert storage._objects == {}
 
 
-@pytest.mark.parametrize("revised", [False, True])
-def test_performance_review_runs_after_final_verification_once(revised):
+@pytest.mark.parametrize(
+    ("revised", "instructions"), [(False, ""), (False, "Keep it quiet."), (True, "Keep it quiet.")]
+)
+def test_performance_review_runs_after_final_verification_once(revised, instructions):
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
     adapter = FakeNarrativeAdapter()
     if revised:
         adapter.revised_fountain = adapter.fountain.replace("Adapted scene.", "Revised scene.")
@@ -1132,6 +1178,11 @@ def test_performance_review_runs_after_final_verification_once(revised):
             assert analyzer.analyzed_fountains[-1] == fountain
             assert adapter.calls[-1] == "verify_after_analysis"
             assert kwargs["preserve_existing_directions"] is False
+            source = kwargs.get("source_adaptation")
+            assert (source is not None) == bool(instructions)
+            if source is not None:
+                assert source.fountain == fountain
+                assert source.source_context.source_text == content.decode()
             kwargs["ensure_not_cancelled"]()
             reviewed.append(fountain)
             return fountain
@@ -1142,7 +1193,9 @@ def test_performance_review_runs_after_final_verification_once(revised):
         "story.txt", content, 1024 * 1024, pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7
     )
     task_id = service.start("owner-1", imported)
-    service.run(task_id, content)
+    limit = make_duration_limit(150, service.generation_defaults.profile)
+    options = GenerationOptions(GenerationPolicy("import", limit, instructions))
+    service.run(task_id, content, options=options)
     assert reviewed == [adapter.revised_fountain or adapter.fountain]
     assert service.drafts.get(task_id) is not None
 
@@ -1247,6 +1300,56 @@ def test_screenplay_review_invalid_edits_do_not_discard_verified_draft(fail):
     )
     assert service.tasks.events_after(task_id, 0)[-1].event_type == "completed"
     assert "PRIVATE_PERFORMANCE_CONTEXT_SENTINEL" not in json.dumps(draft.structured)
+
+
+def test_parallel_performance_review_cancellation_stops_before_next_batch():
+    from threading import Barrier
+
+    from narravant.services.performance_review import PerformanceReviewConfig, PerformanceReviewService
+
+    analyzer = FakeDocumentAnalyzer()
+    analyzer.fountain = "\n\n".join(
+        f"INT. ROOM - DAY #{number}#\n\n@MINA\nSynthetic dialogue."
+        for number in range(1, 4)
+    )
+    service, _, _, tasks = _service_with_adapter(analyzer=analyzer)
+    barrier = Barrier(2, timeout=3)
+    started = []
+    observed_cancellation = []
+
+    class Client:
+        def summarize_performance_window(self, text, numbers, analysis, **kwargs):
+            return {number: "Synthetic intent" for number in numbers}
+
+        def review_scene_performance(self, number, utterances, context, **kwargs):
+            started.append(number)
+            barrier.wait()
+            if number == 1:
+                tasks.request_cancel(task_id)
+            barrier.wait()
+            with pytest.raises(RuntimeError, match="cancelled"):
+                kwargs["ensure_not_cancelled"]()
+            observed_cancellation.append(number)
+            barrier.wait()
+            kwargs["ensure_not_cancelled"]()
+            pytest.fail("cancelled scene review continued")
+
+    service.performance_reviewer = PerformanceReviewService(Client(), PerformanceReviewConfig(parallel_scenes=2))
+    content = analyzer.fountain.encode()
+    imported = validate_import(
+        "test.fountain", content, 1024 * 1024, pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7
+    )
+    task_id = service.start("owner-1", imported)
+    service.run(task_id, content)
+
+    assert sorted(started) == [1, 2]
+    assert sorted(observed_cancellation) == [1, 2]
+    terminal = [
+        event.event_type for event in tasks.events_after(task_id, 0)
+        if event.event_type in {"cancelled", "error", "completed"}
+    ]
+    assert terminal == ["cancelled"]
+    assert service.drafts.get(task_id) is None
 
 
 @pytest.mark.parametrize("extension", [".fountain", ".fdx", ".txt", ".pdf"])
@@ -1490,6 +1593,134 @@ def test_import_routes_screenplay_and_prose_correctly() -> None:
     assert adapter.initial_analyses[0]["metadata"]
 
 
+@pytest.mark.parametrize(("reason", "parsed_count"), [("scene_heading_mismatch", None), ("scene_count_mismatch", 0)])
+def test_import_logs_terminal_scene_validation_reason_without_generated_text(reason, parsed_count, caplog, monkeypatch):
+    adapter = FakeNarrativeAdapter()
+    error = NarrativeAdaptationError.scene_failure(reason, 1, 2, 2)
+    if parsed_count is not None:
+        error.context["parsed_scene_count"] = parsed_count
+
+    def fail_adaptation(*args, **kwargs):
+        raise NarrativeAdaptationError(
+            error.code, "Synthetic private generated text", context=error.context,
+        )
+
+    monkeypatch.setattr(adapter, "adapt_text", fail_adaptation)
+    service, _, _, tasks = _service_with_adapter(adapter, FakeDocumentAnalyzer())
+    content = "合成原稿です。".encode()
+    imported = validate_import(
+        "novel.txt", content, service.max_size_bytes,
+        pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7,
+    )
+    task_id = service.start("owner-1", imported)
+    service.run(task_id, content)
+
+    terminal = tasks.events_after(task_id, 0)[-1]
+    assert terminal.event_type == "error" and terminal.payload["context"] == error.context
+    record, = [
+        record for record in caplog.records
+        if record.name == "narravant.services.ingestion" and record.levelno == logging.ERROR
+    ]
+    assert f"task_id={task_id}" in record.message
+    assert "code=ADAPTATION_VERIFICATION_FAILED" in record.message
+    assert f"reason={reason}" in record.message
+    assert f"parsed_scene_count={parsed_count}" in record.message
+    assert "scene_number=1" in record.message
+    assert "revision_count=2" in record.message and "max_retries=2" in record.message
+    assert "Synthetic private generated text" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_title"),
+    [
+        ("\ufeff架空の研究棟からの脱出\r\n\r\n研究員は窓の外を見た。", "架空の研究棟からの脱出"),
+        ("架空の研究棟からの脱出\n著者：野村美香\n\n研究員は窓の外を見た。", "架空の研究棟からの脱出"),
+        ("題名：架空の研究棟からの脱出\n研究員は窓の外を見た。", "架空の研究棟からの脱出"),
+        ("研究員は窓の外を見て\n静かに廊下へ出た。", None),
+        ("研究員は窓の外を見て\nlooked away\n静かに廊下へ出た。", None),
+    ],
+)
+def test_prose_title_fallback_recognizes_headings(text, expected_title):
+    from narravant.services.ingestion import _prose_text_title
+
+    assert _prose_text_title(text) == expected_title
+
+
+@pytest.mark.parametrize(
+    ("kind", "text", "candidate", "author_candidate", "expected_title", "expected_author"),
+    [
+        pytest.param(
+            SourceKind.NARRATIVE_PROSE,
+            "\ufeff架空の研究棟からの脱出\r\nMikaNomura\r\n研究員は窓の外を見た。",
+            None, "MikaNomura", "架空の研究棟からの脱出", "MikaNomura",
+            id="prose-title-fallback",
+        ),
+        pytest.param(
+            SourceKind.SCREENPLAY,
+            "創作ノート\n下書き\n『灯台の\n手紙』\n野村美香\n\n無線が鳴った。",
+            "灯台の 手紙", "野村美香", "灯台の 手紙", "野村美香",
+            id="screenplay-title-and-author",
+        ),
+        pytest.param(
+            SourceKind.NARRATIVE_PROSE,
+            "研究員は窓の外を見た。\n\nやがて廊下に足音が近づいた。\n野村\n美香",
+            "自動生成した題名", "野村\n美香", "森の石松", None,
+            id="unusable-candidates",
+        ),
+        pytest.param(
+            SourceKind.SCREENPLAY,
+            "創作ノート\n下書き\n野村美香\n\n無線が鳴った。",
+            None, "野村美香", "森の石松", "野村美香",
+            id="screenplay-author-only",
+        ),
+    ],
+)
+def test_txt_import_preserves_source_title_page_through_save(
+    kind, text, candidate, author_candidate, expected_title, expected_author,
+):
+    adapter = FakeNarrativeAdapter(text_kind=kind)
+    adapter.text_title = candidate
+    adapter.text_author = author_candidate
+    adapter.revised_fountain = "Title: Revised\nAuthor: Generated Name\n\nINT. ROOM - DAY #1#\n\nRevised scene.\n"
+    analyzer = FakeDocumentAnalyzer()
+    analyzer.fountain = adapter.revised_fountain
+    service, _, storage, _ = _service_with_adapter(adapter, analyzer)
+    content = text.encode("utf-8")
+    imported = validate_import(
+        "different-title.txt", content, service.max_size_bytes,
+        pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7,
+    )
+    task_id = service.start("owner-1", imported)
+    service.run(task_id, content)
+
+    draft = draft_response(service.drafts.get(task_id))
+    assert draft.title == expected_title
+    assert draft.source_fountain.startswith(f"Title: {expected_title}\n")
+    expected_author_lines = [f"Author: {expected_author}"] if expected_author else []
+    assert [line for line in draft.source_fountain.splitlines() if line.startswith("Author:")] == expected_author_lines
+    document_id, _, _ = service.save(task_id, "owner-1")
+    stored, _ = storage.read_structured_script(document_id, 1)
+    assert stored["metadata"]["title"] == expected_title
+    assert stored["source_fountain"] == draft.source_fountain
+    assert adapter.calls.count("classify_text") == 1
+
+
+def test_fountain_import_keeps_the_original_title_page_through_normalization():
+    analyzer = FakeDocumentAnalyzer()
+    service, _, _, _ = _service_with_adapter(FakeNarrativeAdapter(), analyzer)
+    content = b"Title: The Arrival\nAuthors: Maya Park and Sam Reed\n\nINT. ROOM #1#\n\nThe door opens."
+    imported = validate_import(
+        "source.fountain", content, service.max_size_bytes,
+        pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7,
+    )
+    task_id = service.start("owner-1", imported)
+    service.run(task_id, content)
+
+    draft = draft_response(service.drafts.get(task_id))
+    assert draft.title == "The Arrival"
+    assert draft.source_fountain.startswith("Title: The Arrival\nAuthor: Maya Park and Sam Reed\n\n")
+
+
 def test_import_reanalyzes_only_revised_novel_and_verifies_final_analysis_before_publish() -> None:
     adapter = FakeNarrativeAdapter()
     adapter.revised_fountain = "Title: Revised\n\nINT. ROOM - DAY #1#\n\nRevised scene.\n"
@@ -1510,6 +1741,7 @@ def test_import_reanalyzes_only_revised_novel_and_verifies_final_analysis_before
 
     assert analyzer.calls == ["analyze", "analyze"]
     assert analyzer.analyzed_fountains == [adapter.fountain, adapter.revised_fountain]
+    assert analyzer.analysis_speed_preferences == [True, False]
     assert len(adapter.initial_analyses) == 2
     assert adapter.calls == ["classify_text", "adapt_text", "verify_after_analysis", "verify_after_analysis"]
     draft = service.drafts.get(task_id)
@@ -1671,6 +1903,7 @@ def test_import_inconclusive_pdf_and_failed_adaptation_emit_terminal_error_witho
             deadline=None,
             *,
             source_language: str = "und",
+            generation_policy=None,
         ) -> str:
             raise NarrativeAdaptationError(
                 "ADAPTATION_VERIFICATION_FAILED",
@@ -1792,6 +2025,15 @@ async def test_import_and_save_pipeline_with_local_storage_client(tmp_path: Path
         ImportDraftStore(3600),
         analyzer,
         adapter,
+        generation_defaults=GenerationDefaults(
+            150,
+            make_duration_profile(
+                scene_pause_ms=3000,
+                speaker_change_pause_ms=1000,
+                narrator_sentence_pause_ms=1000,
+            ),
+        ),
+        shortening_max_source_characters=1_000_000,
         processing_timeout_seconds=60,
         max_size_bytes=1024 * 1024,
         pdf_max_pages=100,
@@ -1831,6 +2073,11 @@ async def test_import_and_save_pipeline_with_local_storage_client(tmp_path: Path
         gemini_performance_context_window_max_characters=24000,
         gemini_processing_timeout_seconds=60,
         vertex_ai_processing_timeout_seconds=60,
+        file_import_default_max_duration_minutes=150,
+        file_import_shortening_max_source_characters=1_000_000,
+        playback_scene_pause_duration_ms=3000,
+        playback_speaker_change_pause_duration_ms=1000,
+        playback_narrator_sentence_pause_duration_ms=1000,
         file_import_max_size_mb=1,
         file_import_pdf_max_pages=100,
         file_import_fdx_max_depth=32,
@@ -1935,43 +2182,6 @@ def test_import_service_propagates_source_language() -> None:
     assert analyzer_prose.analyze_languages == ["en"]
 
 
-@pytest.mark.parametrize(
-    "invalid_cue_body",
-    [
-        "@MAYA stands beside @JON, watching the rain.\nThe shutter rattles.",
-        "@MAYA sits on the wooden floor.\nThe shutter rattles.",
-        "@MAYA\n(quietly)\n\n@JON\nHello.",
-    ],
-)
-def test_import_fails_on_invalid_generated_cue(invalid_cue_body: str) -> None:
-    analyzer = FakeDocumentAnalyzer()
-    analyzer.fountain = f"Title: Test\n\nINT. CABIN - DAY #1#\n\n{invalid_cue_body}\n"
-    adapter = FakeNarrativeAdapter(text_kind=SourceKind.SCREENPLAY)
-    service, repo, storage, tasks = _service_with_adapter(adapter, analyzer=analyzer)
-
-    content = b"Title: Test\n\nINT. CABIN - DAY #1#\n\n@MAYA\nHello.\n"
-    imported = validate_import(
-        "test.fountain",
-        content,
-        1024 * 1024,
-        pdf_max_pages=10,
-        fdx_max_depth=10,
-        txt_minimum_confidence=0.7,
-    )
-    task_id = service.start("owner-1", imported)
-    service.run(task_id, content)
-
-    events = tasks.events_after(task_id, 0)
-    error = events[-1]
-    assert error.event_type == "error"
-    assert error.payload["code"] == "INVALID_SCRIPT_STRUCTURE"
-    assert len(analyzer.analyze_languages) == 0
-    assert not any(item.event_type == "completed" for item in events)
-    assert service.drafts.get(task_id) is None
-    assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
-
-
 def test_import_sentence_in_cue_respects_known_source_speakers() -> None:
     analyzer = FakeDocumentAnalyzer()
     analyzer.fountain = "Title: Test\n\nINT. CABIN - DAY #1#\n\n@MAYA van Meer.\nI am here.\n"
@@ -2054,35 +2264,37 @@ def test_import_fails_on_generated_speech_language_mismatch() -> None:
 
 
 @pytest.mark.parametrize(
-    ("filename", "ext", "is_pdf", "text_kind", "pdf_kind"),
+    ("filename", "kind", "invalid_cue_body"),
     [
-        ("script.fountain", ".fountain", False, SourceKind.SCREENPLAY, SourceKind.SCREENPLAY),
-        ("script.fdx", ".fdx", False, SourceKind.SCREENPLAY, SourceKind.SCREENPLAY),
-        ("screenplay.txt", ".txt", False, SourceKind.SCREENPLAY, SourceKind.SCREENPLAY),
-        ("novel.txt", ".txt", False, SourceKind.NARRATIVE_PROSE, SourceKind.SCREENPLAY),
-        ("screenplay.pdf", ".pdf", True, SourceKind.SCREENPLAY, SourceKind.SCREENPLAY),
-        ("novel.pdf", ".pdf", True, SourceKind.SCREENPLAY, SourceKind.NARRATIVE_PROSE),
+        ("script.fountain", SourceKind.SCREENPLAY, None),
+        ("script.fdx", SourceKind.SCREENPLAY, None),
+        ("screenplay.txt", SourceKind.SCREENPLAY, None),
+        ("novel.txt", SourceKind.NARRATIVE_PROSE, None),
+        ("screenplay.pdf", SourceKind.SCREENPLAY, None),
+        ("novel.pdf", SourceKind.NARRATIVE_PROSE, None),
+        ("script.fountain", SourceKind.SCREENPLAY, "@MAYA sits on the wooden floor.\nThe shutter rattles."),
+        ("script.fountain", SourceKind.SCREENPLAY, "@MAYA\n(quietly)\n\n@JON\nHello."),
     ],
 )
 def test_all_import_formats_reject_invalid_cue_at_final_boundary(
-    filename: str, ext: str, is_pdf: bool, text_kind: SourceKind, pdf_kind: SourceKind
+    filename: str, kind: SourceKind, invalid_cue_body: str | None
 ) -> None:
-    invalid_fountain = (
-        "Title: Test\n\nINT. CABIN - DAY #1#\n\n@MAYA stands beside @JON, watching the rain.\nThe shutter rattles.\n"
-    )
+    cue_body = invalid_cue_body or "@MAYA stands beside @JON, watching the rain.\nThe shutter rattles."
+    invalid_fountain = f"Title: Test\n\nINT. CABIN - DAY #1#\n\n{cue_body}\n"
     analyzer = FakeDocumentAnalyzer()
     analyzer.fountain = invalid_fountain
-    adapter = FakeNarrativeAdapter(text_kind=text_kind, pdf_kind=pdf_kind)
+    adapter = FakeNarrativeAdapter(text_kind=kind, pdf_kind=kind)
     adapter.fountain = invalid_fountain
     service, repo, storage, tasks = _service_with_adapter(adapter, analyzer=analyzer)
 
-    if is_pdf:
+    extension = Path(filename).suffix
+    if extension == ".pdf":
         pdf_stream = BytesIO()
         writer = PdfWriter()
         writer.add_blank_page(width=72, height=72)
         writer.write(pdf_stream)
         content = pdf_stream.getvalue()
-    elif ext == ".fdx":
+    elif extension == ".fdx":
         content = (
             b'<?xml version="1.0" encoding="UTF-8"?>\n'
             b'<FinalDraft DocumentType="Script" Template="No" Version="1">\n'
@@ -2108,3 +2320,544 @@ def test_all_import_formats_reject_invalid_cue_at_final_boundary(
     assert events[-1].event_type == "error"
     assert events[-1].payload["code"] == "INVALID_SCRIPT_STRUCTURE"
     assert len(analyzer.analyze_languages) == 0
+    assert not any(event.event_type == "completed" for event in events)
+    assert service.drafts.get(task_id) is None
+    assert repo.list_documents(limit=10, offset=0)[1] == 0
+    assert storage._objects == {}
+
+
+@pytest.mark.asyncio
+async def test_shortening_options_and_endpoint_reject_invalid_forms_before_creating_a_task(monkeypatch):
+    from fastapi import FastAPI
+
+    from narravant.api import dependencies as deps
+    from narravant.api import documents as document_api
+    from narravant.api.errors import register_error_handlers
+
+    service, repo, storage, tasks = _service()
+    isolated = FastAPI()
+    isolated.include_router(document_api.router)
+    register_error_handlers(isolated)
+    settings = SimpleNamespace(
+        file_import_default_max_duration_minutes=97,
+        file_import_shortening_max_source_characters=80,
+        file_import_max_size_mb=1,
+        file_import_pdf_max_pages=10,
+        file_import_fdx_max_depth=32,
+        file_import_txt_minimum_confidence=0.70,
+    )
+    isolated.dependency_overrides.update(
+        {
+            deps.get_current_user: lambda: CurrentUser("owner-1", "owner@example.test"),
+            deps.get_document_repo: lambda: repo,
+            deps.get_storage_client: lambda: storage,
+            deps.get_task_manager: lambda: tasks,
+            deps.get_import_draft_store: lambda: service.drafts,
+            deps.get_document_analyzer: lambda: service.analyzer,
+            deps.get_narrative_adaptation_service: lambda: service.adapter,
+            deps.get_settings: lambda: settings,
+        }
+    )
+    starts = []
+    runs = []
+
+    def start_task(owner, imported, **kwargs):
+        starts.append((owner, imported, kwargs))
+        return "synthetic-task"
+
+    monkeypatch.setattr(service, "start", start_task)
+    monkeypatch.setattr(service, "run", lambda task_id, content, *, options: runs.append((content, options)))
+    monkeypatch.setattr(document_api, "_import_service", lambda *args: service)
+    async with AsyncClient(transport=ASGITransport(app=isolated), base_url="http://synthetic") as client:
+        response = await client.get("/api/v1/documents/import/options")
+        assert response.status_code == 200
+        assert response.json() == {
+            "default_max_duration_minutes": 97,
+            "min_duration_minutes": 1,
+            "max_duration_minutes": 1440,
+            "max_instructions_characters": 4000,
+            "max_source_characters": 80,
+            "max_upload_bytes": 1048576,
+        }
+        good = ("input.fountain", b"INT. ROOM #1#\n\n@MAYA\nSynthetic line.")
+        cases = [
+            (good, {"target_duration_minutes": "012"}, 422, "VALIDATION_ERROR"),
+            (good, {"target_duration_minutes": "1.0"}, 422, "VALIDATION_ERROR"),
+            (good, {"target_duration_minutes": ""}, 422, "VALIDATION_ERROR"),
+            (good, {"instructions": "😀" * 4001}, 422, "VALIDATION_ERROR"),
+            (good, {"source_title": "\ufeff\u00a0"}, 422, "VALIDATION_ERROR"),
+            (good, {"source_title": " \ta"}, 422, "VALIDATION_ERROR"),
+            (good, {"source_title": "a\u2028b"}, 422, "VALIDATION_ERROR"),
+            (("input.txt", good[1]), {}, 422, "UNSUPPORTED_MEDIA_TYPE"),
+            (("input.fountain", b"\xff"), {}, 422, "INVALID_ENCODING"),
+            (("input.fountain", good[1] + b"x" * 80), {}, 413, "FILE_TOO_LARGE"),
+            (("input.fountain", b"Title: Synthetic input"), {}, 422, "INVALID_SCRIPT_STRUCTURE"),
+            (
+                ("input.fountain", b"INT. ROOM #1#\n\n@MAYA\n{{secret synthetic input|@@@}}"),
+                {},
+                422,
+                "INVALID_SCRIPT_STRUCTURE",
+            ),
+        ]
+        for file, fields, status, code in cases:
+            data = {"source_title": "Synthetic", "target_duration_minutes": "10", **fields}
+            response = await client.post("/api/v1/documents/shorten", files={"file": file}, data=data)
+            assert response.status_code == status, (fields, response.text)
+            assert response.json()["error"]["code"] == code
+            assert "secret synthetic input" not in response.text
+        assert starts == [] and runs == []
+        for form, minutes in (({}, 97), ({"max_duration_minutes": ""}, 97), ({"max_duration_minutes": "12"}, 12)):
+            response = await client.post("/api/v1/documents/import", files={"file": good}, data=form)
+            assert response.status_code == 202
+            assert runs[-1][1].policy.limit.max_seconds == minutes * 60
+        response = await client.post(
+            "/api/v1/documents/import", files={"file": good}, data={"max_duration_minutes": " "}
+        )
+        assert response.status_code == 422
+        assert len(starts) == len(runs) == 3
+
+        source = good[1] + b" " * (80 - len(good[1]))
+        response = await client.post(
+            "/api/v1/documents/shorten",
+            files={"file": ("input.fountain", source)},
+            data={
+                "source_title": "\ufeff" + "😀" * 200 + "\u3000",
+                "target_duration_minutes": "1440",
+                "instructions": "😀" * 4000,
+            },
+        )
+        assert response.status_code == 202
+        assert response.json()["task_type"] == "document_shortening"
+        assert starts[-1][1].filename == "shortened.fountain"
+        assert runs[-1][0] == source
+        assert runs[-1][1].source_title == "😀" * 200
+
+        baseline = runs[0][1].policy
+        for instructions in ("", " \r\n\t", "\u3000\ufeff\u2028"):
+            response = await client.post(
+                "/api/v1/documents/import", files={"file": good}, data={"instructions": instructions}
+            )
+            assert response.status_code == 202
+            assert runs[-1][1].policy == baseline
+
+        settled = len(starts)
+        private_text = "synthetic private instruction"
+        for file, instructions in (
+            (good, "😀" * 4001 + private_text),
+            (good, " \x00" + private_text),
+            (good, "\v"),
+            (("backup.JSON", _native_bytes()), private_text),
+        ):
+            response = await client.post(
+                "/api/v1/documents/import", files={"file": file}, data={"instructions": instructions}
+            )
+            assert response.status_code == 422
+            assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+            assert private_text not in response.text
+        assert len(starts) == len(runs) == settled
+
+        instructions = " \t" + "😀" * 3997 + "\n"
+        for file, value in ((good, instructions), (("backup.JSON", _native_bytes()), "\ufeff\u3000")):
+            response = await client.post(
+                "/api/v1/documents/import", files={"file": file}, data={"instructions": value}
+            )
+            assert response.status_code == 202
+            assert runs[-1][1].policy.instructions == (instructions if file == good else "")
+        assert instructions not in repr(runs[-2][1])
+
+
+def test_shortening_is_a_new_ephemeral_draft_and_save_excludes_report():
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
+    analyzer = FakeDocumentAnalyzer()
+    adapter = NoGeminiAdapter()
+    service, repo, storage, tasks = _service_with_adapter(adapter, analyzer=analyzer)
+    source = (
+        b"INT. CABIN - DAY #1#\n\n@MAYA\nThe river rose, and she knew that the group with her would need shelter.\n"
+    )
+    imported = validate_import(
+        "shortened.fountain",
+        source,
+        1024 * 1024,
+        pdf_max_pages=100,
+        fdx_max_depth=32,
+        txt_minimum_confidence=0.70,
+    )
+    native_content = _native_bytes()
+    native = validate_import(
+        "original.json",
+        native_content,
+        service.max_size_bytes,
+        pdf_max_pages=100,
+        fdx_max_depth=32,
+        txt_minimum_confidence=0.70,
+    )
+    original_task = service.start("owner-1", native)
+    service.run(original_task, native_content)
+    assert service.drafts.get(original_task).generation_report is None
+    original_id, _, _ = service.save(original_task, "owner-1")
+    original_row = deepcopy(repo.get_document(original_id))
+    original_payload, original_generation = storage.read_structured_script(original_id, 1)
+    profile = make_duration_profile(scene_pause_ms=3000, speaker_change_pause_ms=1000, narrator_sentence_pause_ms=1000)
+    options = GenerationOptions(GenerationPolicy("shorten", make_duration_limit(10, profile), ""), "Original")
+    task_id = service.start("owner-1", imported, operation="shorten")
+    service.run(task_id, source, options=options)
+    task = tasks.repository.get(task_id)
+    assert task["task_type"] == "document_shortening" and task["status"] == "completed"
+    assert set(json.loads(task["payload_json"])) == {"filename", "document_id"}
+    draft = service.drafts.get(task_id)
+    assert draft is not None and repo.get_document(draft.document_id) is None
+    assert draft_response(draft).generation_report.reason_codes == ["already_within_limit"]
+    assert "generation_report" not in draft.structured
+    with pytest.raises(KeyError):
+        service.save(task_id, "other-owner")
+    assert service.drafts.get(task_id) is draft
+    document_id, _, _ = service.save(task_id, "owner-1")
+    stored, _ = storage.read_structured_script(document_id, 1)
+    assert document_id == draft.document_id and document_id != original_id
+    assert stored["metadata"]["title"] == "Original (Shortened)"
+    assert "generation_report" not in stored
+    assert repo.get_document(original_id) == original_row
+    source_now, source_generation = storage.read_structured_script(original_id, 1)
+    assert source_now == original_payload and source_generation == original_generation
+
+
+@pytest.mark.parametrize(
+    "dialogue",
+    ["[[listener:B]]\nThis road |yes| leads home.", "The sign read ١."],
+    ids=["overlapping-reaction", "unsupported-digit"],
+)
+def test_shortening_without_instructions_keeps_unestimated_source(monkeypatch, dialogue):
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
+    analyzer = FakeDocumentAnalyzer()
+    analyzed = []
+    analyze = analyzer.analyze
+
+    def record_analyze(fountain, *args, **kwargs):
+        analyzed.append(fountain)
+        return analyze(fountain, *args, **kwargs)
+
+    monkeypatch.setattr(analyzer, "analyze", record_analyze)
+    service, repo, _, tasks = _service_with_adapter(NoGeminiAdapter(), analyzer=analyzer)
+    fountain = f"INT. CABIN #1#\n\n@A\n{dialogue}\n"
+    content = fountain.encode()
+    imported = validate_import(
+        "shortened.fountain",
+        content,
+        service.max_size_bytes,
+        pdf_max_pages=100,
+        fdx_max_depth=32,
+        txt_minimum_confidence=0.70,
+    )
+    options = GenerationOptions(
+        GenerationPolicy("shorten", make_duration_limit(10, service.generation_defaults.profile), ""),
+        "Original",
+    )
+    task_id = service.start("owner-1", imported, operation="shorten")
+    service.run(task_id, content, options=options)
+
+    assert tasks.repository.get(task_id)["status"] == "completed"
+    assert analyzed == [fountain]
+    draft = service.drafts.get(task_id)
+    assert draft is not None and repo.get_document(draft.document_id) is None
+    assert dialogue in draft.structured["source_fountain"]
+    report = draft_response(draft).generation_report
+    assert report.status == "unavailable"
+    assert report.estimated_seconds is None
+    assert report.reason_codes == ["estimate_unavailable"]
+
+
+def test_shortening_report_uses_final_performance_pauses_without_another_revision():
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
+    analyzer = FakeDocumentAnalyzer()
+    service, _, _, tasks = _service_with_adapter(NoGeminiAdapter(), analyzer=analyzer)
+    text = "INT. CABIN - DAY #1#\n\n@MAYA\n" + "She was with them " * 36 + "Then the tide rose"
+    imported = validate_import(
+        "synthetic.fountain",
+        text.encode(),
+        1024 * 1024,
+        pdf_max_pages=100,
+        fdx_max_depth=32,
+        txt_minimum_confidence=0.70,
+    )
+    analyzed = []
+    analyze = analyzer.analyze
+
+    def record_analyze(fountain, *args, **kwargs):
+        analyzed.append((fountain, kwargs))
+        return analyze(fountain, *args, **kwargs)
+
+    def add_pause(fountain, analysis, **kwargs):
+        assert analysis.metadata["title"] == "Script (Shortened)"
+        return fountain.strip() + " <long pause>\n"
+
+    analyzer.analyze = record_analyze
+    service.performance_reviewer = SimpleNamespace(review_performance=add_pause)
+    opts = GenerationOptions(
+        GenerationPolicy("shorten", make_duration_limit(1, service.generation_defaults.profile), ""),
+        "Script",
+    )
+    task = service.start("owner-1", imported, operation="shorten")
+    service.run(task, text.encode(), options=opts)
+    assert tasks.repository.get(task)["status"] == "completed"
+    draft = service.drafts.get(task)
+    assert draft.generation_report.status == "above_limit"
+    assert draft.generation_report.reason_codes == ["time_limit_not_met"]
+    assert analyzed[0][0] == text and len(analyzed) == 1
+    assert analyzed[0][1]["source_filename"] is None
+    assert analyzed[0][1]["source_character_cards"] == ()
+    assert draft.structured["source"]["filename"] == "shortened.fountain"
+
+
+@pytest.mark.parametrize("status", ["within_limit", "above_limit", "unavailable"])
+def test_screenplay_import_estimates_normalized_fountain_before_deciding_to_reconstruct(monkeypatch, status):
+    from narravant.services import ingestion
+
+    original = b"INT. CABIN #1#\n\n@OLD SPEAKER\nSynthetic original."
+    lines = {
+        "within_limit": "The normalized scene begins.",
+        "above_limit": "Long normalized content. " * 100,
+        "unavailable": "Visible digits ١.",
+    }
+    analyzer = FakeDocumentAnalyzer()
+    analyzer.fountain = f"INT. CABIN #1#\n\n@NEW SPEAKER\n{lines[status]}"
+    adapter = FakeNarrativeAdapter()
+    service, _, _, tasks = _service_with_adapter(adapter, analyzer)
+    service.generation_defaults = replace(service.generation_defaults, default_max_duration_minutes=1)
+    observed = []
+
+    def reconstruct(fountain, *, generation_policy, **kwargs):
+        observed.append(fountain)
+        assert generation_policy.limit.max_seconds == 60
+        return AdaptationResult(
+            fountain="INT. CABIN #1#\n\n@NEW SPEAKER\nA concise scene.",
+            source_context=SourceContext.from_text(fountain, ()),
+        )
+
+    validation = []
+    validate = ingestion.validate_generated_fountain_cues
+
+    def capture(fountain, *, known_source_speakers, strict_speaker_names):
+        validation.append((fountain, known_source_speakers))
+        return validate(
+            fountain, known_source_speakers=known_source_speakers, strict_speaker_names=strict_speaker_names
+        )
+
+    adapter.adapt_script = reconstruct
+    monkeypatch.setattr(ingestion, "validate_generated_fountain_cues", capture)
+    imported = validate_import(
+        "script.fountain",
+        original,
+        service.max_size_bytes,
+        pdf_max_pages=100,
+        fdx_max_depth=32,
+        txt_minimum_confidence=0.70,
+    )
+    task = service.start("owner-1", imported)
+    service.run(task, original)
+    assert tasks.repository.get(task)["status"] == "completed"
+    assert validation[0] == (analyzer.fountain, ["OLD SPEAKER"])
+    report = service.drafts.get(task).generation_report
+    if status == "above_limit":
+        assert observed == [analyzer.fountain]
+        assert validation[1][1] == ["NEW SPEAKER"]
+        assert "extract_screenplay_character_cards_text" not in analyzer.calls
+        assert report.status == "within_limit"
+    else:
+        assert observed == []
+        assert validation == [(analyzer.fountain, ["OLD SPEAKER"])]
+        assert "extract_screenplay_character_cards_text" in analyzer.calls
+        assert report.status == status
+
+
+_INSTRUCTION_FIXTURES = Path(__file__).parent / "fixtures" / "import-content-instructions"
+_INSTRUCTION_CASES = json.loads((_INSTRUCTION_FIXTURES / "cases.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", _INSTRUCTION_CASES, ids=lambda case: case["filename"])
+def test_import_instructions_baseline_preserves_existing_routes(case):
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
+    filename = case["filename"]
+    content = (_INSTRUCTION_FIXTURES / filename).read_bytes()
+    is_novel = case["kind"] == "novel"
+    kind = SourceKind.NARRATIVE_PROSE if is_novel else SourceKind.SCREENPLAY
+    fixture_fountain = (
+        "INT. CABIN #1#\n\n@MAYA\n彼女は川の近くで青い鍵を見つけました。"
+        if case["language"] == "ja"
+        else "INT. CABIN #1#\n\n@MAYA\nShe found the key when she walked down to the river."
+    )
+    traces = []
+    for explicit_empty in (False, True):
+        analyzer = FakeDocumentAnalyzer()
+        analyzer.fountain = fixture_fountain
+        adapter = FakeNarrativeAdapter(text_kind=kind, pdf_kind=kind)
+        adapter.fountain = fixture_fountain
+        verify = adapter.verify_after_analysis
+
+        def verify_with_unsolicited_note(*args, verify=verify, **kwargs):
+            return replace(verify(*args, **kwargs), generation_notes=("Synthetic planning summary.",))
+
+        adapter.verify_after_analysis = verify_with_unsolicited_note
+        service, _, _, tasks = _service_with_adapter(adapter, analyzer)
+        imported = validate_import(
+            filename, content, service.max_size_bytes, pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7
+        )
+        task = service.start("owner-1", imported)
+        options = None
+        if explicit_empty:
+            defaults = service.generation_defaults
+            limit = make_duration_limit(defaults.default_max_duration_minutes, defaults.profile)
+            options = GenerationOptions(GenerationPolicy("import", limit, ""))
+        service.run(task, content, options=options)
+        assert tasks.repository.get(task)["status"] == "completed"
+        draft = service.drafts.get(task)
+        assert draft is not None and draft.generation_report.limit_seconds == 150 * 60
+        assert not draft.generation_report.notes
+        traces.append((adapter.calls, analyzer.calls, draft.structured["source_fountain"]))
+
+    assert traces[0] == traces[1]
+    if is_novel:
+        media = "pdf" if Path(filename).suffix == ".pdf" else "text"
+        assert traces[0][0] == [f"classify_{media}", f"adapt_{media}", "verify_after_analysis"]
+    else:
+        assert traces[0][0] == []
+        assert "normalize_screenplay_text" in traces[0][1]
+
+
+@pytest.mark.parametrize(
+    ("filename", "fixture"),
+    [("source.fountain", "pump.fountain"), ("source.fdx", "lantern.fdx"),
+     ("source.txt", "pump.fountain"), ("source.pdf", "window.pdf")],
+)
+def test_screenplay_import_instructions_trigger_reconstruction_of_normalized_source(filename, fixture, monkeypatch):
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
+    content = (_INSTRUCTION_FIXTURES / fixture).read_bytes()
+    analyzer = FakeDocumentAnalyzer()
+    analyzer.fountain = (
+        "INT. CABIN #1#\n\n@MAYA\n彼女は川の近くで鍵を見つけました。"
+        if fixture == "pump.fountain"
+        else "INT. CABIN #1#\n\n@MAYA\nShe found the key when she walked down to the river."
+    )
+    adapter = FakeNarrativeAdapter(text_kind=SourceKind.SCREENPLAY, pdf_kind=SourceKind.SCREENPLAY)
+    service, repo, storage, tasks = _service_with_adapter(adapter, analyzer)
+    limit = make_duration_limit(150, service.generation_defaults.profile)
+    policy = GenerationPolicy("import", limit, "Synthetic request")
+    notes = ("The agreed ending was kept.",)
+    reconstructions = []
+
+    def reconstruct(fountain, *, generation_policy, **kwargs):
+        reconstructions.append((fountain, generation_policy))
+        return AdaptationResult(
+            fountain=fountain, source_context=SourceContext.from_text(fountain, ()), generation_notes=notes,
+        )
+
+    monkeypatch.setattr(adapter, "adapt_script", reconstruct, raising=False)
+    imported = validate_import(
+        filename, content, service.max_size_bytes, pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7
+    )
+    task = service.start("owner-1", imported)
+    service.run(task, content, options=GenerationOptions(policy))
+
+    assert reconstructions == [(analyzer.fountain, policy)]
+    row = tasks.repository.get(task)
+    assert row["status"] == "completed" and policy.instructions not in row["payload_json"]
+    draft = service.drafts.get(task)
+    assert draft is not None and repo.get_document(draft.document_id) is None
+    assert draft.generation_report.notes == list(notes)
+    assert "generation_report" not in draft.structured
+    assert "extract_screenplay_character_cards_text" not in analyzer.calls
+    assert "extract_screenplay_character_cards_pdf" not in analyzer.calls
+    persisted_events = json.dumps(tasks.repository.events_after(task, 0))
+    assert policy.instructions not in persisted_events and notes[0] not in persisted_events
+    document_id, _, _ = service.save(task, "owner-1")
+    stored, _ = storage.read_structured_script(document_id, 1)
+    encoded = json.dumps(stored)
+    assert "generation_report" not in stored and policy.instructions not in encoded and notes[0] not in encoded
+
+
+@pytest.mark.parametrize(
+    ("line", "language", "suffix", "reason_codes"),
+    [
+        ("She was with the group, and her brother followed.", "en", " (Shortened)", []),
+        ("She was with the group at gate ١, and her brother followed.", "en", " (Shortened)", ["estimate_unavailable"]),
+        ("青い空が広がっていて、みんなで桟橋に向かいました。", "ja", "（短縮版）", []),
+        ("Go.", "und", "（短縮版）", []),
+    ],
+)
+def test_current_fountain_can_be_shortened_twice_without_the_original_file(line, language, suffix, reason_codes):
+    from narravant.core.fountain import FountainParser
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit
+
+    analyzer = FakeDocumentAnalyzer()
+    adapter = FakeNarrativeAdapter()
+    service, repo, storage, tasks = _service_with_adapter(adapter, analyzer)
+    current_fountain = (
+        f"Title: Current\nAuthor: Sam Reed\n\nINT. ROOM #1#\n\n@MAYA\n(quietly)\n{line} <long pause> " + "{{Test|A I}}."
+    )
+    title = "\ufeff" + "X" * 200 + "\u00a0"
+    captures = []
+    analysis_options = []
+    analyze = analyzer.analyze
+
+    def adapt(fountain, *, generation_policy, source_language, **kwargs):
+        captures.append(fountain)
+        assert generation_policy.instructions == "Keep the scene."
+        assert source_language == language
+        return AdaptationResult(
+            fountain=fountain.replace("Author: Sam Reed\n", ""),
+            source_context=SourceContext.from_text(fountain, ()),
+            generation_notes=("Retained the scene.",),
+        )
+
+    def capture_analysis(fountain, *args, **kwargs):
+        analysis_options.append(kwargs)
+        assert "{{Test|A I}}" in fountain and "<long pause>" in fountain and "(quietly)" in fountain
+        return analyze(fountain, *args, **kwargs)
+
+    adapter.adapt_script = adapt
+    analyzer.analyze = capture_analysis
+    policy = GenerationPolicy(
+        "shorten", make_duration_limit(150, service.generation_defaults.profile), "Keep the scene."
+    )
+    document_ids = set()
+    for _ in range(2):
+        content = current_fountain.encode()
+        validated = validate_import(
+            "ignored-original-name.fountain",
+            content,
+            service.max_size_bytes,
+            pdf_max_pages=100,
+            fdx_max_depth=32,
+            txt_minimum_confidence=0.70,
+        )
+        task_id = service.start("owner-1", validated, operation="shorten")
+        service.run(task_id, content, options=GenerationOptions(policy, title))
+        assert tasks.repository.get(task_id)["status"] == "completed"
+        draft = service.drafts.get(task_id)
+        report = draft_response(draft).generation_report
+        assert report.notes == ["Retained the scene."]
+        assert report.reason_codes == reason_codes
+        assert captures[-1] == current_fountain
+        current_fountain = draft.structured["source_fountain"]
+        title = draft.structured["metadata"]["title"]
+        assert len(title) == 200 and title.endswith(suffix)
+        assert FountainParser.parse(current_fountain).metadata.title == title
+        assert FountainParser.parse(current_fountain).metadata.raw_key_values["author"] == "Sam Reed"
+        document_ids.add(draft.document_id)
+    assert len(document_ids) == 2
+    assert all(call["source_filename"] is None for call in analysis_options)
+    assert analyzer.analysis_speed_preferences == [True, True]
+    assert adapter.calls == ["verify_after_analysis", "verify_after_analysis"]
+    assert analyzer.calls == ["analyze", "analyze"]
+    assert repo.list_documents(limit=10, offset=0)[1] == 0
+    assert storage._objects == {}

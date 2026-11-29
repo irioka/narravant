@@ -14,8 +14,8 @@ from typing import Any, Protocol
 
 import httpx
 
-from narravant.core.fountain import NARRATOR_SPEAKERS, normalize_speaker_name
 from narravant.core.gemini_safety import DEFAULT_SAFETY_THRESHOLD, gemini_safety_settings
+from narravant.core.playback_timing import PlaybackTimingCursor
 from narravant.core.settings import Settings
 from narravant.services.playback import PlannedUtterance
 from narravant.services.pronunciation import prepare_pronunciation_segment
@@ -320,22 +320,21 @@ class TtsPlaybackCoordinator:
         self._stopped = False
         self._current_task = asyncio.current_task()
 
-        previous_scene: int | None = None
-        previous_speaker: str | None = None
-        previous_was_heading = False
-        previous_sentence_end = False
-        previous_was_narrator = False
+        timing = PlaybackTimingCursor(
+            self.scene_pause_duration_ms,
+            self.speaker_change_pause_duration_ms,
+            self.narrator_sentence_pause_duration_ms,
+        )
         for utterance in utterances:
             if self._stopped:
                 break
 
-            if previous_scene is not None and utterance.scene_number != previous_scene:
-                previous_speaker = None
-                previous_was_heading = False
+            pause_ms = timing.start_utterance(utterance.scene_number)
+            if pause_ms is not None:
                 yield {
                     "type": "scene_pause",
                     "scene_number": utterance.scene_number,
-                    "duration_ms": self.scene_pause_duration_ms,
+                    "duration_ms": pause_ms,
                 }
 
             yield {
@@ -347,23 +346,10 @@ class TtsPlaybackCoordinator:
             }
 
             try:
+                is_narrator = utterance.target_type == "narrator"
                 for segment in build_speech_segments(utterance):
-                    speaker = normalize_speaker_name(segment.primary.speaker)
-                    if speaker in NARRATOR_SPEAKERS:
-                        speaker = NARRATOR_SPEAKERS[0]
-                    # 見出し後は既に場面用pauseを送っているため、他の固定pauseを足さない。
-                    pause_ms = 0
-                    if previous_speaker is not None and not previous_was_heading:
-                        if speaker != previous_speaker:
-                            pause_ms = self.speaker_change_pause_duration_ms
-                        elif (
-                            previous_was_narrator
-                            and utterance.target_type == "narrator"
-                            and not utterance.is_scene_heading
-                            and previous_sentence_end
-                        ):
-                            pause_ms = self.narrator_sentence_pause_duration_ms
-                    if pause_ms > 0:
+                    pause_ms = timing.before_segment(segment.primary.speaker, is_narrator, utterance.is_scene_heading)
+                    if pause_ms is not None:
                         yield {
                             "type": "utterance_pause",
                             "scene_number": utterance.scene_number,
@@ -401,10 +387,7 @@ class TtsPlaybackCoordinator:
                         "scene_number": utterance.scene_number,
                         "utterance_index": utterance.utterance_index,
                     }
-                    previous_speaker = speaker
-                    previous_sentence_end = ends_with_sentence_ending(segment.text)
-                    previous_was_narrator = utterance.target_type == "narrator"
-                    previous_was_heading = False
+                    timing.end_segment(segment.primary.speaker, is_narrator, ends_with_sentence_ending(segment.text))
             except asyncio.CancelledError:
                 self._stopped = True
                 return
@@ -425,13 +408,12 @@ class TtsPlaybackCoordinator:
                 "scene_number": utterance.scene_number,
                 "utterance_index": utterance.utterance_index,
             }
-            previous_scene = utterance.scene_number
-            previous_was_heading = utterance.is_scene_heading
-            if utterance.is_scene_heading and not self._stopped:
+            pause_ms = timing.end_utterance(utterance.scene_number, utterance.is_scene_heading)
+            if pause_ms is not None and not self._stopped:
                 yield {
                     "type": "scene_pause",
                     "scene_number": utterance.scene_number,
-                    "duration_ms": self.scene_pause_duration_ms,
+                    "duration_ms": pause_ms,
                 }
 
         if not self._stopped:

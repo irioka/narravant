@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from narravant.core.speech_notation import PERFORMANCE_TAGS, SpeechToken, parse_speech_notation
-from narravant.domain.pronunciation import ReadingDiagnostic, SourceTextSpan
+from narravant.core.speech_notation import PERFORMANCE_TAGS, SpeechNotation, SpeechToken, parse_speech_notation
+from narravant.domain.pronunciation import ReadingDiagnostic, ReadingHint, SourceTextSpan
 
 if TYPE_CHECKING:
     from narravant.services.playback import PlannedUtterance
@@ -185,10 +186,28 @@ def _has_body(atoms: list[_Atom]) -> bool:
     return False
 
 
-def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, ...]:
-    """Split a planned utterance without cutting tags or reaction spans."""
-    notation = utterance.notation or parse_speech_notation(utterance.text)
-    source = utterance.text
+@dataclass(frozen=True)
+class SpeechTextSlice:
+    text: str
+    source_spans: tuple[SourceTextSpan, ...]
+    first_reaction_offset: int | None = None
+
+    @property
+    def has_reaction(self) -> bool:
+        return self.first_reaction_offset is not None
+
+
+def split_speech_text(
+    text: str,
+    *,
+    notation: SpeechNotation | None = None,
+    reading_hints: Sequence[ReadingHint] = (),
+    scene_number: int = 0,
+    utterance_index: int = 0,
+) -> tuple[SpeechTextSlice, ...]:
+    """Split speech without resolving voice, style, or listener assignments."""
+    notation = notation or parse_speech_notation(text)
+    protected = tuple((hint.start, hint.end) for hint in reading_hints)
     atoms: list[_Atom] = []
     for token in notation.tokens:
         if token.kind in {"text", "pronunciation"}:
@@ -196,18 +215,18 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
                 _text_atoms(
                     token.value,
                     token.start + (2 if token.kind == "pronunciation" else 0),
-                    protected=tuple((h.start, h.end) for h in utterance.reading_hints),
+                    protected=protected,
                 )
             )
             continue
-        raw = _raw_token_text(source, token)
+        raw = _raw_token_text(text, token)
         if token.kind == "reaction":
             if _visible_reaction_length(token.value) > MAX_TTS_SEGMENT_CHARACTERS:
                 raise SpeechSegmentError(
                     "reaction_too_long",
                     offset=token.start,
-                    scene_number=utterance.scene_number,
-                    utterance_index=utterance.utterance_index,
+                    scene_number=scene_number,
+                    utterance_index=utterance_index,
                 )
             atoms.append(_Atom(raw, "reaction", token.start))
         else:
@@ -220,8 +239,8 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
                 raise SpeechSegmentError(
                     "adjacent_pause_tags",
                     offset=atom.offset,
-                    scene_number=utterance.scene_number,
-                    utterance_index=utterance.utterance_index,
+                    scene_number=scene_number,
+                    utterance_index=utterance_index,
                 )
             previous_pause_offset = atom.offset
         elif atom.kind in {"text", "reaction"} and (
@@ -235,12 +254,11 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
         raise SpeechSegmentError(
             "missing_speech",
             offset=0,
-            scene_number=utterance.scene_number,
-            utterance_index=utterance.utterance_index,
+            scene_number=scene_number,
+            utterance_index=utterance_index,
         )
 
-    primary = SegmentVoice(utterance.speaker, utterance.voice_id)
-    segments: list[SpeechSegment] = []
+    slices: list[SpeechTextSlice] = []
     current: list[_Atom] = []
     pending_vocal: list[_Atom] = []
     boundary_pending = False
@@ -253,16 +271,7 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
         if not rendered or not _has_body(current):
             current = []
             return
-        has_reaction = any(atom.kind == "reaction" for atom in current)
-        listener_voice = utterance.listener_voice if has_reaction else None
-        if has_reaction and listener_voice is None:
-            reaction = next(atom for atom in current if atom.kind == "reaction")
-            raise SpeechSegmentError(
-                "missing_listener_voice",
-                offset=reaction.offset,
-                scene_number=utterance.scene_number,
-                utterance_index=utterance.utterance_index,
-            )
+        reaction_offset = next((atom.offset for atom in current if atom.kind == "reaction"), None)
         spans = []
         cursor = 0
         for atom in current:
@@ -271,16 +280,7 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
                 if a < b:
                     spans.append(SourceTextSpan(atom.offset + a, atom.offset + b, cursor + a - trim, cursor + b - trim))
             cursor += len(atom.text)
-        segments.append(
-            SpeechSegment(
-                rendered,
-                primary,
-                listener_voice,
-                utterance.performance_direction,
-                utterance.language_code,
-                source_spans=tuple(spans),
-            )
-        )
+        slices.append(SpeechTextSlice(rendered, tuple(spans), reaction_offset))
         current = []
 
     for atom in atoms:
@@ -306,4 +306,36 @@ def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, .
     if pending_vocal:
         current.extend(pending_vocal)
     flush()
+    return tuple(slices)
+
+
+def build_speech_segments(utterance: PlannedUtterance) -> tuple[SpeechSegment, ...]:
+    """Split a planned utterance and resolve the voices needed by each slice."""
+    primary = SegmentVoice(utterance.speaker, utterance.voice_id)
+    segments: list[SpeechSegment] = []
+    for speech in split_speech_text(
+        utterance.text,
+        notation=utterance.notation,
+        reading_hints=utterance.reading_hints,
+        scene_number=utterance.scene_number,
+        utterance_index=utterance.utterance_index,
+    ):
+        listener = utterance.listener_voice if speech.has_reaction else None
+        if speech.first_reaction_offset is not None and listener is None:
+            raise SpeechSegmentError(
+                "missing_listener_voice",
+                offset=speech.first_reaction_offset,
+                scene_number=utterance.scene_number,
+                utterance_index=utterance.utterance_index,
+            )
+        segments.append(
+            SpeechSegment(
+                speech.text,
+                primary,
+                listener,
+                utterance.performance_direction,
+                utterance.language_code,
+                source_spans=speech.source_spans,
+            )
+        )
     return tuple(segments)

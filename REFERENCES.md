@@ -1,8 +1,10 @@
 # References
 
-Last reviewed: 2026-10-26.
+Last reviewed: 2026-11-16.
 
 These are the research and technical sources used as background or references for NARRAVANT. Each entry explains its use and limits. A citation does not imply a complete reproduction of a paper's method or guarantee the quality of an individual audiobook.
+
+Research citations identify conceptual influences. A bibliographic citation alone does not incorporate a publication's code, prompts, datasets, or license into NARRAVANT. Third-party software and assets retain their own applicable licenses.
 
 ## Story analysis
 
@@ -31,6 +33,14 @@ Pinelopi Papalampidi, Frank Keller, and Mirella Lapata. **Movie Plot Analysis vi
 - Limits: this framework was studied for movie plots. It does not establish that every literary work contains all five points at fixed positions, and it does not justify inventing events to fit the framework.
 
 ## Source-grounded scene generation and local revision
+
+### REF-MUSE
+
+Jianxiang Ma, Xiaocui Yang, Daling Wang, Mingfu Zhang, Zijing Wang, Yuesong Hou, Yichen Gao, and Junzhao Huang. **MUSE: A Theory-Harnessed Story Engine for Vibe Narrativizing.** arXiv:2609.15188v4, 13 October 2026.
+
+- Source: [arXiv, §3.3 and Appendix B.1](https://arxiv.org/html/2609.15188v4).
+- Use: the idea of recording story decisions during planning and referring to them in later stages informed NARRAVANT's optional Import instructions. Accepted emphasis, omissions, and other changes are recorded in the existing scene plan and referenced during writing, verification, and local revision. The Performance subsection of §3.3 also informed how the review uses the character's intent and local context. When consecutive lines match the source and draft, their positions can guide performance review for an Import with instructions.
+- Limits: the application uses its own data structures and instructions. The reference does not establish script fidelity, disclosure order, or speech quality in NARRAVANT. The automatic match covers preserved dialogue within a scene and carries no annotations about a character's knowledge or intent.
 
 ### REF-R2
 

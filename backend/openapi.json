@@ -60,6 +60,7 @@
           "MALFORMED_FDX",
           "MALFORMED_PDF",
           "INVALID_NATIVE_DOCUMENT",
+          "INVALID_SCRIPT_STRUCTURE",
           "PROCESS_RESTARTED",
           "UNAUTHENTICATED",
           "AUTHENTICATION_UNAVAILABLE",
@@ -131,12 +132,59 @@
             "description": ".fountain/.txt/.pdf/.fdx/.json script. Text input uses strict charset detection; PDF input, including image-only PDF, is sent to Gemini as application/pdf. Input bytes are not persisted.",
             "title": "File",
             "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "description": "Optional story preferences for non-Native imports.",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "max_duration_minutes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Duration Minutes"
           }
         },
         "required": [
           "file"
         ],
         "title": "Body_import_document_api_v1_documents_import_post",
+        "type": "object"
+      },
+      "Body_shorten_document_api_v1_documents_shorten_post": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "Current script as UTF-8 Fountain.",
+            "title": "File",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "source_title": {
+            "title": "Source Title",
+            "type": "string"
+          },
+          "target_duration_minutes": {
+            "title": "Target Duration Minutes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "source_title",
+          "target_duration_minutes"
+        ],
+        "title": "Body_shorten_document_api_v1_documents_shorten_post",
         "type": "object"
       },
       "CharacterAnalysisSchema": {
@@ -911,6 +959,143 @@
         "title": "DocumentVersionListResponse",
         "type": "object"
       },
+      "DraftGenerationReport": {
+        "additionalProperties": false,
+        "description": "Transient estimated duration and the decisions made during generation.",
+        "properties": {
+          "assumptions": {
+            "$ref": "#/components/schemas/DurationAssumptions"
+          },
+          "estimated_seconds": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Seconds"
+          },
+          "limit_seconds": {
+            "exclusiveMinimum": 0,
+            "title": "Limit Seconds",
+            "type": "integer"
+          },
+          "notes": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Notes",
+            "type": "array"
+          },
+          "operation": {
+            "enum": [
+              "import",
+              "shorten"
+            ],
+            "title": "Operation",
+            "type": "string"
+          },
+          "profile_id": {
+            "const": "reading-v1",
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "reason_codes": {
+            "items": {
+              "enum": [
+                "time_limit_not_met",
+                "revision_budget_unavailable",
+                "no_safe_improvement",
+                "known_pause_floor",
+                "estimate_unavailable",
+                "already_within_limit"
+              ],
+              "type": "string"
+            },
+            "maxItems": 6,
+            "title": "Reason Codes",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "within_limit",
+              "above_limit",
+              "unavailable"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "limit_seconds",
+          "estimated_seconds",
+          "status",
+          "profile_id",
+          "assumptions",
+          "reason_codes",
+          "notes"
+        ],
+        "title": "DraftGenerationReport",
+        "type": "object"
+      },
+      "DurationAssumptions": {
+        "additionalProperties": false,
+        "properties": {
+          "en_words_per_minute": {
+            "exclusiveMinimum": 0,
+            "title": "En Words Per Minute",
+            "type": "integer"
+          },
+          "ja_characters_per_minute": {
+            "exclusiveMinimum": 0,
+            "title": "Ja Characters Per Minute",
+            "type": "integer"
+          },
+          "long_pause_ms": {
+            "minimum": 0,
+            "title": "Long Pause Ms",
+            "type": "integer"
+          },
+          "narrator_sentence_pause_ms": {
+            "minimum": 0,
+            "title": "Narrator Sentence Pause Ms",
+            "type": "integer"
+          },
+          "scene_pause_ms": {
+            "minimum": 0,
+            "title": "Scene Pause Ms",
+            "type": "integer"
+          },
+          "short_pause_ms": {
+            "minimum": 0,
+            "title": "Short Pause Ms",
+            "type": "integer"
+          },
+          "speaker_change_pause_ms": {
+            "minimum": 0,
+            "title": "Speaker Change Pause Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ja_characters_per_minute",
+          "en_words_per_minute",
+          "scene_pause_ms",
+          "speaker_change_pause_ms",
+          "narrator_sentence_pause_ms",
+          "short_pause_ms",
+          "long_pause_ms"
+        ],
+        "title": "DurationAssumptions",
+        "type": "object"
+      },
       "EmotionArcPointMappingSchema": {
         "additionalProperties": false,
         "description": "One aggregated emotion-arc point's inclusive source-scene range.",
@@ -1115,6 +1300,16 @@
             "default": null,
             "title": "Expected Version"
           },
+          "generation_report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DraftGenerationReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "metadata": {
             "additionalProperties": true,
             "title": "Metadata",
@@ -1212,6 +1407,44 @@
           "emotion_arc"
         ],
         "title": "ImportDraftSaveRequest",
+        "type": "object"
+      },
+      "ImportGenerationOptionsResponse": {
+        "properties": {
+          "default_max_duration_minutes": {
+            "title": "Default Max Duration Minutes",
+            "type": "integer"
+          },
+          "max_duration_minutes": {
+            "title": "Max Duration Minutes",
+            "type": "integer"
+          },
+          "max_instructions_characters": {
+            "title": "Max Instructions Characters",
+            "type": "integer"
+          },
+          "max_source_characters": {
+            "title": "Max Source Characters",
+            "type": "integer"
+          },
+          "max_upload_bytes": {
+            "title": "Max Upload Bytes",
+            "type": "integer"
+          },
+          "min_duration_minutes": {
+            "title": "Min Duration Minutes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_max_duration_minutes",
+          "min_duration_minutes",
+          "max_duration_minutes",
+          "max_instructions_characters",
+          "max_source_characters",
+          "max_upload_bytes"
+        ],
+        "title": "ImportGenerationOptionsResponse",
         "type": "object"
       },
       "ImportSaveResponse": {
@@ -2297,7 +2530,7 @@
   "info": {
     "description": "Intelligent screenplay analysis and narrative arc workbench API",
     "title": "NARRAVANT API",
-    "version": "0.8.1"
+    "version": "0.9.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -2590,6 +2823,97 @@
           }
         },
         "summary": "Import Document",
+        "tags": [
+          "documents"
+        ]
+      }
+    },
+    "/api/v1/documents/import/options": {
+      "get": {
+        "operationId": "get_import_generation_options_api_v1_documents_import_options_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportGenerationOptionsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Get Import Generation Options",
         "tags": [
           "documents"
         ]
@@ -2912,6 +3236,107 @@
           }
         },
         "summary": "Save Import Draft",
+        "tags": [
+          "documents"
+        ]
+      }
+    },
+    "/api/v1/documents/shorten": {
+      "post": {
+        "operationId": "shorten_document_api_v1_documents_shorten_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_shorten_document_api_v1_documents_shorten_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskAcceptedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Shorten Document",
         "tags": [
           "documents"
         ]

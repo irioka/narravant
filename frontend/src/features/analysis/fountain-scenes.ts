@@ -90,7 +90,23 @@ function listenerSpeech(line: string, listener: string | undefined): { main: str
 }
 
 export function countSceneHeadings(text: string): number {
-  return text.split(/\r?\n/).filter((line) => SCENE_HEADING.test(line)).length
+  let count = 0
+  let inRegularNote = false
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (inRegularNote) {
+      if (line.includes(']]')) inRegularNote = false
+      continue
+    }
+    // The backend also recognizes forced headings and headings with a trailing scene number.
+    const forcedHeading = line.startsWith('.') && line.length > 1 && !line.startsWith('...')
+    if (!line.startsWith('!') && (isSceneHeading(line) || forcedHeading || SCENE_NUMBER_SUFFIX.test(line))) {
+      count++
+    } else if (count > 0 && isFountainNote(line) && !isListenerNoteCandidate(line)) {
+      inRegularNote = !line.includes(']]')
+    }
+  }
+  return count
 }
 
 export interface TextRange {
@@ -317,7 +333,7 @@ function playbackUtteranceRanges(source: string): Array<{ scene: number; range: 
 }
 
 export function hasSceneHeadings(text: string): boolean {
-  return SCENE_HEADING.test(text)
+  return countSceneHeadings(text) > 0
 }
 
 /** A Fountain scene heading line, used to add its speakable content to narration. */

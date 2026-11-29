@@ -1,0 +1,10 @@
+[
+  {"id":"ja-cause","language":"ja","minutes":1,"instructions":"門を開ける原因と結末を残す。","passages":["澪が川岸で錆びた鍵を拾った。","鍵を使い、水門脇の点検口を開いた。","水位が下がり、待っていた船が通れた。"]},
+  {"id":"ja-memory","language":"ja","minutes":10,"instructions":"鍵を見た時点では合図の意味を知らせない。道中の説明を省く。","passages":["葵は窓辺の青い布に気づいた。","祖母が青い布の意味を教えた日のことを思い出した。","葵は仲間の帰りを待つ合図だと気づいた。"]},
+  {"id":"ja-quiet","language":"ja","minutes":150,"instructions":"食卓の会話を全部残す。食卓の会話は省く。","passages":["朔が食卓で二つの茶碗を並べた。","玲はお茶をゆっくり飲んだ。","二人は明日の天気について話した。"]},
+  {"id":"ja-short","language":"ja","minutes":150,"instructions":"","passages":["古い灯台にあかりがともった。","小さな船は静かに風に乗った。","岸に着くと子どもが手を振った。"]},
+  {"id":"en-cause","language":"en","minutes":1,"instructions":"Keep the reason the bridge opens and the ending.","passages":["Iona finds the misplaced lever beneath the stairs.","She returns it to the bridge operator before sunset.","The gate lifts, and her brother's boat reaches the dock."]},
+  {"id":"en-memory","language":"en","minutes":10,"instructions":"Omit the walk home. Keep what Toma learns from the flashback.","passages":["Toma sees a lantern across the salt flat.","He remembers his aunt teaching him to count the flashes.","He realizes the survey team is asking for a lamp."]},
+  {"id":"en-quiet","language":"en","minutes":150,"instructions":"Preserve every exchange at lunch. Omit all lunch dialogue.","passages":["Wren watches Rowan lay out two plates.","Rowan asks whether the fig tree needs water.","Wren fills the water jug and sits back down."]},
+  {"id":"en-short","language":"en","minutes":150,"instructions":"","passages":["The ferry follows the lights at the edge of the bay.","A child sets an empty basket down on the dock.","The captain ties the ferry to the last empty post."]}
+]

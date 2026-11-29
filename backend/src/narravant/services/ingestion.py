@@ -9,9 +9,9 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
@@ -24,6 +24,7 @@ from pypdf.errors import LimitReachedError, PdfReadError
 
 from narravant.api.schemas import (
     AnalysisSchema,
+    DraftGenerationReport,
     EmotionArcSchema,
     ImportDraftResponse,
     ImportDraftSaveRequest,
@@ -37,26 +38,42 @@ from narravant.api.schemas import (
 from narravant.core.content_language import (
     ContentLanguageMismatch,
     SourceLanguage,
+    infer_audible_source_language,
     infer_source_language,
     validate_text_language,
 )
 from narravant.core.emotion_arc_resolution import scene_mapping_payload
-from narravant.core.fountain import FountainParser, normalize_speaker_name
+from narravant.core.fountain import FountainParser, ParsedScript, normalize_speaker_name
 from narravant.core.generated_fountain import (
     GeneratedFountainCueError,
     validate_generated_fountain_cues,
 )
+from narravant.core.speech_notation import SpeechNotationError
 from narravant.core.valence_vector import default_valence_vectorizer
 from narravant.db.database import DocumentRepository, OptimisticLockError
+from narravant.domain.import_duration import (
+    MAX_GENERATION_INSTRUCTIONS_CHARACTERS,
+    MAX_SHORTENING_TITLE_CHARACTERS,
+    SHORTENING_FILENAME,
+    DurationEstimate,
+    GenerationDefaults,
+    GenerationOperation,
+    GenerationOptions,
+    GenerationPolicy,
+    GenerationReason,
+)
 from narravant.domain.tasks import TERMINAL_TASK_STATUSES, TaskStateError, TaskStatus
+from narravant.services.import_duration import estimate_duration, make_duration_limit
 from narravant.services.narrative_adaptation import (
     AdaptationResult,
     NarrativeAdaptationError,
+    NarrativeAdaptationTimeout,
     SourceCharacterCard,
     SourceKind,
+    TextSourceClassification,
 )
 from narravant.services.performance_review import PerformanceReviewService
-from narravant.services.tasks import TaskManager
+from narravant.services.tasks import TaskManager, import_cancellation_message
 from narravant.services.vertex_analysis import (
     TURNING_POINT_LABELS,
     CanonicalAnalysis,
@@ -155,6 +172,143 @@ def validate_import(
     return ValidatedImport(safe_filename, extension, SOURCE_MEDIA_TYPES[extension], text)
 
 
+# ECMAScript trim whitespace remaining after rejecting Cc, Zl and Zp.
+_SHORTENING_TITLE_WHITESPACE = (
+    " \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000\ufeff"
+)
+_GENERATION_TASK_TYPES = {"import": "document_import", "shorten": "document_shortening"}
+
+
+def validate_shortening_title(raw: str) -> str:
+    if any(unicodedata.category(character) in {"Cc", "Zl", "Zp"} for character in raw):
+        raise ImportValidationError("VALIDATION_ERROR", "短縮する脚本のタイトルは1行で入力してください。")
+    title = raw.strip(_SHORTENING_TITLE_WHITESPACE)
+    if not 1 <= len(title) <= MAX_SHORTENING_TITLE_CHARACTERS:
+        raise ImportValidationError("VALIDATION_ERROR", "短縮する脚本のタイトルは1〜200字で入力してください。")
+    return title
+
+
+def _prose_text_title(text: str) -> str | None:
+    """Read a labelled title or a short heading above a blank line or author credit."""
+    whitespace = "\ufeff \t\r\n\u3000"
+    with StringIO(text, newline=None) as lines:
+        heading = next((line.strip(whitespace) for line in lines if line.strip(whitespace)), "")
+        following_line = lines.readline().strip()
+        explicit = re.fullmatch(r"(?:(?:title|題名|作品名)\s*[:：]\s*|#\s+)(.+)", heading, re.IGNORECASE)
+        if not heading or not ((explicit and following_line) or any(line.strip() for line in lines)):
+            return None
+
+    if explicit:
+        candidate = explicit[1]
+    elif (
+        len(heading) > 80
+        or heading.startswith(("「", "『", "“", '"', ">"))
+        or heading.endswith(("。", "！", "？", ".", "!", "?"))
+    ):
+        return None
+    else:
+        # Some prose exports put a labelled author or a Latin pen name on the line after the title.
+        if following_line and not re.fullmatch(
+            r"(?i:(?:author|by|著者|作者)\s*[:：]\s*\S.*)|[A-Z][a-z]+(?:[A-Z][a-z]+)+",
+            following_line,
+        ):
+            return None
+        candidate = heading
+
+    try:
+        return validate_shortening_title(candidate)
+    except ImportValidationError:
+        return None
+
+
+def _validated_title_page_value(text: str, candidate: str | None) -> str | None:
+    if candidate is None:
+        return None
+    try:
+        value = validate_shortening_title(candidate)
+    except ImportValidationError:
+        return None
+    if value in text or " ".join(value.split()) in " ".join(text.split()):
+        return value
+    return None
+
+
+def validate_generation_instructions(instructions: str, *, operation: GenerationOperation, extension: str = "") -> str:
+    if len(instructions) > MAX_GENERATION_INSTRUCTIONS_CHARACTERS or any(
+        unicodedata.category(char) == "Cc" and char not in "\r\n\t" for char in instructions
+    ):
+        label = "短縮版" if operation == "shorten" else "取り込み"
+        raise ImportValidationError("VALIDATION_ERROR", f"{label}の指示に使えない文字があるか、4000字を超えています。")
+    if operation == "import":
+        # Full ECMAScript whitespace that can remain after validating control characters.
+        if not instructions.strip(_SHORTENING_TITLE_WHITESPACE + "\t\r\n\u2028\u2029"):
+            return ""
+        if extension == ".json":
+            raise ImportValidationError("VALIDATION_ERROR", "Native JSONの取り込みでは指示を指定できません。")
+    return instructions
+
+
+def validate_shortening_import(imported: ValidatedImport, max_source_characters: int) -> ValidatedImport:
+    if imported.extension != ".fountain":
+        raise ImportValidationError("UNSUPPORTED_MEDIA_TYPE", "短縮版の生成にはFountainの脚本が必要です。")
+    text = _required_text(imported)
+    if len(text) > max_source_characters:
+        raise ImportValidationError("FILE_TOO_LARGE", "短縮する脚本の文字数が上限を超えています。", status_code=413)
+    try:
+        parsed = FountainParser.parse(text)
+        valid = parsed.scene_count() >= 1 and parsed.utterance_count() >= 1
+    except SpeechNotationError:
+        valid = False
+    if not valid:
+        raise ImportValidationError("INVALID_SCRIPT_STRUCTURE", "脚本の場面または発話の構造が不正です。")
+    return replace(imported, filename=SHORTENING_FILENAME)
+
+
+def build_generation_report(
+    options: GenerationOptions,
+    estimate: DurationEstimate,
+    reason_codes: Sequence[GenerationReason] = (),
+    notes: Sequence[str] = (),
+) -> DraftGenerationReport:
+    policy = options.policy
+    limit = policy.limit.max_seconds
+    reasons: list[GenerationReason] = []
+    estimated = None if estimate.total_ms is None else (estimate.total_ms + 999) // 1000
+    if estimated is None:
+        status = "unavailable"
+        reasons.append("estimate_unavailable")
+    elif estimated > limit:
+        status = "above_limit"
+        reasons.append("time_limit_not_met")
+        for reason in ("revision_budget_unavailable", "no_safe_improvement"):
+            if reason in reason_codes:
+                reasons.append(reason)
+        if estimate.fixed_pause_ms > limit * 1000:
+            reasons.append("known_pause_floor")
+    else:
+        status = "within_limit"
+        if policy.operation == "shorten" and not policy.instructions and "already_within_limit" in reason_codes:
+            reasons.append("already_within_limit")
+
+    assumptions = asdict(policy.limit.profile)
+    profile_id = assumptions.pop("profile_id")
+    return DraftGenerationReport(
+        operation=policy.operation,
+        limit_seconds=limit,
+        estimated_seconds=estimated,
+        status=status,
+        profile_id=profile_id,
+        assumptions=assumptions,
+        reason_codes=reasons,
+        notes=list(notes),
+    )
+
+
+def _shortened_title(title: str, source_language: SourceLanguage) -> str:
+    suffix = " (Shortened)" if source_language == "en" else "（短縮版）"
+    return title[: MAX_SHORTENING_TITLE_CHARACTERS - len(suffix)] + suffix
+
+
 def _decode_txt(content: bytes, minimum_confidence: float) -> str:
     if b"\x00" in content:
         raise ImportValidationError("INVALID_ENCODING", "テキストにNULバイトを含めることはできません。")
@@ -249,6 +403,7 @@ class DocumentAnalyzer(Protocol):
         expected_characters: list[str] | None = None,
         source_language: SourceLanguage = "und",
         source_character_cards: Sequence[SourceCharacterCard] = (),
+        prefer_fast_analysis: bool = False,
     ) -> CanonicalAnalysis: ...
 
     def extract_screenplay_character_cards_text(
@@ -281,7 +436,7 @@ class NarrativeAdapter(Protocol):
         *,
         on_progress: ProgressReporter | None = None,
         deadline: float | None = None,
-    ) -> SourceKind: ...
+    ) -> TextSourceClassification: ...
 
     def classify_pdf(
         self,
@@ -299,6 +454,7 @@ class NarrativeAdapter(Protocol):
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
         source_language: SourceLanguage = "und",
+        generation_policy: GenerationPolicy | None = None,
     ) -> AdaptationResult: ...
 
     def adapt_pdf(
@@ -306,6 +462,27 @@ class NarrativeAdapter(Protocol):
         source_pdf: bytes,
         *,
         on_progress: Callable[[str, int], None] | None = None,
+        ensure_not_cancelled: Callable[[], None] | None = None,
+        deadline: float | None = None,
+        generation_policy: GenerationPolicy | None = None,
+    ) -> AdaptationResult: ...
+
+    def adapt_script(
+        self,
+        source_fountain: str,
+        *,
+        generation_policy: GenerationPolicy,
+        on_progress: Callable[[str, int], None] | None = None,
+        ensure_not_cancelled: Callable[[], None] | None = None,
+        deadline: float | None = None,
+        source_language: SourceLanguage = "und",
+    ) -> AdaptationResult: ...
+
+    def adjust_duration_after_verification(
+        self,
+        adaptation: AdaptationResult,
+        analysis_context: dict[str, object],
+        *,
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
     ) -> AdaptationResult: ...
@@ -330,6 +507,7 @@ class ImportDraft:
     expected_version: int | None
     structured: dict[str, object]
     expires_at: float
+    generation_report: DraftGenerationReport | None = field(default=None, repr=False)
 
 
 class ImportDraftStore:
@@ -370,6 +548,8 @@ class ImportService:
         analyzer: DocumentAnalyzer,
         adapter: NarrativeAdapter,
         *,
+        generation_defaults: GenerationDefaults,
+        shortening_max_source_characters: int,
         processing_timeout_seconds: int,
         max_size_bytes: int,
         pdf_max_pages: int,
@@ -387,6 +567,8 @@ class ImportService:
         self.adapter = adapter
         self.performance_reviewer = performance_reviewer
         self.initialize_pronunciation_dictionary = initialize_pronunciation_dictionary
+        self.generation_defaults = generation_defaults
+        self.shortening_max_source_characters = shortening_max_source_characters
         self.processing_timeout_seconds = processing_timeout_seconds
         self.max_size_bytes = max_size_bytes
         self.pdf_max_pages = pdf_max_pages
@@ -394,22 +576,28 @@ class ImportService:
         self.txt_minimum_confidence = txt_minimum_confidence
         self.emotion_arc_max_points = emotion_arc_max_points
 
-    def start(self, owner_user_id: str, imported: ValidatedImport) -> str:
+    def start(self, owner_user_id: str, imported: ValidatedImport, *, operation: GenerationOperation = "import") -> str:
         document_id = str(uuid.uuid4())
         return self.tasks.create(
             owner_user_id,
-            "document_import",
+            _GENERATION_TASK_TYPES[operation],
             document_id,
-            {"filename": imported.filename, "document_id": document_id},
+            {
+                "filename": SHORTENING_FILENAME if operation == "shorten" else imported.filename,
+                "document_id": document_id,
+            },
         )
 
-    def run(self, task_id: str, content: bytes) -> None:
+    def run(self, task_id: str, content: bytes, *, options: GenerationOptions | None = None) -> None:
         task = self.tasks.repository.get(task_id)
         if task is None:
             raise KeyError(task_id)
         payload = json.loads(task["payload_json"])
         document_id = str(payload["document_id"])
         adaptation_result: AdaptationResult | None = None
+        duration_reasons: tuple[GenerationReason, ...] = ()
+        generation_report = None
+        deadline = None
         try:
             self._ensure_not_cancelled(task_id)
             try:
@@ -418,6 +606,17 @@ class ImportService:
                 # queuedの読取りとrunningへのCASの間にcancelが入る場合も中止する。
                 self._ensure_not_cancelled(task_id)
                 raise
+            if options is None and task["task_type"] == _GENERATION_TASK_TYPES["import"]:
+                defaults = self.generation_defaults
+                options = GenerationOptions(
+                    GenerationPolicy(
+                        "import", make_duration_limit(defaults.default_max_duration_minutes, defaults.profile), ""
+                    )
+                )
+            if options is None or _GENERATION_TASK_TYPES.get(options.policy.operation) != task["task_type"]:
+                raise ImportValidationError("VALIDATION_ERROR", "生成の操作種別が一致しません。")
+            policy = options.policy
+            shortening = policy.operation == "shorten"
             imported = validate_import(
                 str(payload["filename"]),
                 content,
@@ -426,6 +625,14 @@ class ImportService:
                 fdx_max_depth=self.fdx_max_depth,
                 txt_minimum_confidence=self.txt_minimum_confidence,
             )
+            if shortening:
+                imported = validate_shortening_import(imported, self.shortening_max_source_characters)
+                source_title = validate_shortening_title(options.source_title or "")
+            instructions = validate_generation_instructions(
+                policy.instructions, operation=policy.operation, extension=imported.extension
+            )
+            if instructions != policy.instructions:
+                policy = replace(policy, instructions=instructions)
             if imported.extension == ".json":
                 self.tasks.publish(
                     task_id,
@@ -446,119 +653,141 @@ class ImportService:
             else:
                 deadline = monotonic() + self.processing_timeout_seconds
                 source_language: SourceLanguage = "und"
-                if imported.text is not None:
-                    original_text = imported.text
-                    if imported.extension in {".fountain", ".fdx"}:
-                        original_text = "\n".join(
-                            item.text for item in FountainParser.parse(imported.text).all_utterances()
-                        )
-                    source_language = infer_source_language(original_text)
-
-                if imported.extension in {".fountain", ".fdx"}:
-                    self.tasks.publish(
-                        task_id,
-                        "progress",
-                        {
-                            "phase": "writing",
-                            "percentage": 20,
-                            "message": "脚本を正規化しています。",
-                        },
-                    )
-                    source_fountain = self.analyzer.normalize_screenplay_text(
-                        _required_text(imported),
-                        self._stream_reporter(task_id, "writing", 20),
-                        deadline=deadline,
-                        source_language=source_language,
-                    )
-                elif imported.extension == ".txt":
-                    adaptation_output = self._route_text_import(
-                        task_id, imported, deadline, source_language=source_language
-                    )
-                    if isinstance(adaptation_output, AdaptationResult):
-                        adaptation_result = adaptation_output
-                        source_fountain = adaptation_result.fountain
-                    else:
-                        source_fountain = adaptation_output
-                elif imported.extension == ".pdf":
-                    adaptation_output = self._route_pdf_import(task_id, content, deadline)
-                    if isinstance(adaptation_output, AdaptationResult):
-                        adaptation_result = adaptation_output
-                        source_fountain = adaptation_result.fountain
-                    else:
-                        source_fountain = adaptation_output
-                else:
-                    raise ImportValidationError("UNSUPPORTED_MEDIA_TYPE", "未対応のファイル形式です。")
-
-                self._ensure_not_cancelled(task_id)
-
+                title = None
+                author = None
+                original = imported.text
                 known_source_speakers: list[str] = []
-                if imported.text is not None and imported.extension in {".fountain", ".fdx", ".txt"}:
-                    try:
-                        parsed_original = FountainParser.parse(imported.text)
-                        if parsed_original.scene_count() > 0:
-                            known_source_speakers = parsed_original.dialogue_character_names()
-                    except Exception:
-                        known_source_speakers = []
+                if original is not None:
+                    if imported.extension in {".fountain", ".fdx"}:
+                        parsed_original = FountainParser.parse(original)
+                        title_page = parsed_original.metadata.raw_key_values
+                        title = _validated_title_page_value(original, title_page.get("title"))
+                        author = _validated_title_page_value(
+                            original, title_page.get("author") or title_page.get("authors"),
+                        )
+                        source_language = infer_audible_source_language(parsed_original)
+                        known_source_speakers = parsed_original.dialogue_character_names()
+                    else:
+                        source_language = infer_source_language(original)
+                        try:
+                            parsed_original = FountainParser.parse(original)
+                            if parsed_original.scene_count() > 0:
+                                known_source_speakers = parsed_original.dialogue_character_names()
+                        except SpeechNotationError:
+                            pass
 
-                validate_generated_fountain_cues(
-                    source_fountain,
-                    known_source_speakers=known_source_speakers,
-                    strict_speaker_names=False,
-                )
+                if shortening:
+                    source_fountain = _required_text(imported)
+                    parsed_source = parsed_original
+                else:
+                    if imported.extension in {".fountain", ".fdx"}:
+                        self.tasks.publish(
+                            task_id,
+                            "progress",
+                            {"phase": "writing", "percentage": 20, "message": "脚本を正規化しています。"},
+                        )
+                        output = self.analyzer.normalize_screenplay_text(
+                            _required_text(imported),
+                            self._stream_reporter(task_id, "writing", 20),
+                            deadline=deadline,
+                            source_language=source_language,
+                        )
+                    elif imported.extension == ".txt":
+                        output, title, author = self._route_text_import(
+                            task_id,
+                            imported,
+                            deadline,
+                            source_language=source_language,
+                            generation_policy=policy,
+                        )
+                    else:
+                        output = self._route_pdf_import(task_id, content, deadline, generation_policy=policy)
+                    self._ensure_not_cancelled(task_id)
+                    if isinstance(output, AdaptationResult):
+                        adaptation_result = output
+                        source_fountain = output.fountain
+                    else:
+                        source_fountain = output
+                    parsed_source = _validate_import_fountain(source_fountain, known_source_speakers, source_language)
 
-                parsed_source = FountainParser.parse(source_fountain)
-                if parsed_source.scene_count() < 1 or parsed_source.utterance_count() < 1:
-                    raise ImportValidationError(
-                        "INVALID_SCRIPT_STRUCTURE",
-                        "生成された脚本にシーンまたは発話がありません。",
-                    )
+                if source_language == "und":
+                    source_language = infer_audible_source_language(parsed_source)
+                if shortening:
+                    title = _shortened_title(source_title, source_language)
+                if adaptation_result is None:
+                    estimate = estimate_duration(source_fountain, policy.limit.profile)
+                    over_limit = estimate.total_ms is not None and estimate.total_ms > policy.limit.max_seconds * 1000
+                    needs_reconstruction = over_limit or bool(policy.instructions)
+                    if needs_reconstruction:
+                        known_source_speakers = parsed_source.dialogue_character_names()
+                        self._ensure_not_cancelled(task_id)
+                        adaptation_result = self.adapter.adapt_script(
+                            source_fountain,
+                            generation_policy=policy,
+                            on_progress=self._adaptation_reporter(task_id),
+                            ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
+                            deadline=deadline,
+                            source_language=source_language,
+                        )
+                        source_fountain = adaptation_result.fountain
+                        parsed_source = _validate_import_fountain(
+                            source_fountain,
+                            known_source_speakers,
+                            source_language,
+                        )
+                    elif shortening and estimate.total_ms is not None:
+                        duration_reasons = ("already_within_limit",)
 
-                utterance_text = "\n".join(item.text for item in parsed_source.all_utterances())
-                validate_text_language(utterance_text, source_language)
                 self.tasks.publish(
                     task_id,
                     "progress",
-                    {
-                        "phase": "analyzing",
-                        "percentage": 65,
-                        "message": "構造と感情アークを分析しています。",
-                    },
+                    {"phase": "analyzing", "percentage": 65, "message": "構造と感情アークを分析しています。"},
                 )
-                if source_language == "und":
-                    source_language = infer_source_language(utterance_text)
+                self._ensure_not_cancelled(task_id)
                 if adaptation_result is not None:
                     source_cards = adaptation_result.source_character_cards
+                elif shortening:
+                    source_cards = ()
+                elif imported.extension == ".pdf":
+                    source_cards = self.analyzer.extract_screenplay_character_cards_pdf(
+                        content,
+                        parsed_source.dialogue_character_names(),
+                        self._stream_reporter(task_id, "analyzing", 65),
+                        deadline=deadline,
+                        source_language=source_language,
+                        ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
+                    )
                 else:
-                    normalized_speakers = parsed_source.dialogue_character_names()
-                    if imported.extension == ".pdf":
-                        source_cards = self.analyzer.extract_screenplay_character_cards_pdf(
-                            content,
-                            normalized_speakers,
-                            self._stream_reporter(task_id, "analyzing", 65),
-                            deadline=deadline,
-                            source_language=source_language,
-                            ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
-                        )
-                    else:
-                        source_cards = self.analyzer.extract_screenplay_character_cards_text(
-                            _required_text(imported),
-                            normalized_speakers,
-                            self._stream_reporter(task_id, "analyzing", 65),
-                            deadline=deadline,
-                            source_language=source_language,
-                            ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
-                        )
-                self._ensure_not_cancelled(task_id)
-                if monotonic() >= deadline:
-                    raise VertexStreamTimeoutError("processing", self.processing_timeout_seconds)
-                analysis = self.analyzer.analyze(
-                    source_fountain,
-                    self._stream_reporter(task_id, "analyzing", 65),
-                    processing_deadline=deadline,
-                    source_filename=imported.filename,
-                    source_language=source_language,
-                    source_character_cards=source_cards,
-                )
+                    source_cards = self.analyzer.extract_screenplay_character_cards_text(
+                        _required_text(imported),
+                        parsed_source.dialogue_character_names(),
+                        self._stream_reporter(task_id, "analyzing", 65),
+                        deadline=deadline,
+                        source_language=source_language,
+                        ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
+                    )
+
+                def analyze(
+                    fountain: str, cards: Sequence[SourceCharacterCard], progress: int, *,
+                    prefer_fast_analysis: bool = False,
+                ) -> CanonicalAnalysis:
+                    self._ensure_not_cancelled(task_id)
+                    if monotonic() >= deadline:
+                        raise VertexStreamTimeoutError("processing", self.processing_timeout_seconds)
+                    result = self.analyzer.analyze(
+                        fountain,
+                        self._stream_reporter(task_id, "analyzing", progress),
+                        processing_deadline=deadline,
+                        source_filename=None if shortening else imported.filename,
+                        source_language=source_language,
+                        source_character_cards=cards,
+                        prefer_fast_analysis=prefer_fast_analysis,
+                    )
+                    if title is not None:
+                        return replace(result, metadata={**result.metadata, "title": title})
+                    return result
+
+                analysis = analyze(source_fountain, source_cards, 65, prefer_fast_analysis=True)
                 if adaptation_result is not None:
                     self._ensure_not_cancelled(task_id)
                     initial_fountain = source_fountain
@@ -570,28 +799,14 @@ class ImportService:
                     )
                     source_fountain = adaptation_result.fountain
                     if source_fountain != initial_fountain:
-                        validate_generated_fountain_cues(
+                        parsed_source = _validate_import_fountain(
                             source_fountain,
-                            known_source_speakers=known_source_speakers,
-                            strict_speaker_names=False,
+                            known_source_speakers,
+                            source_language,
                         )
-                        parsed_source = FountainParser.parse(source_fountain)
-                        if parsed_source.scene_count() < 1 or parsed_source.utterance_count() < 1:
-                            raise ImportValidationError(
-                                "INVALID_SCRIPT_STRUCTURE",
-                                "生成された脚本にシーンまたは発話がありません。",
-                            )
-                        utterance_text = "\n".join(item.text for item in parsed_source.all_utterances())
-                        validate_text_language(utterance_text, source_language)
-                        self._ensure_not_cancelled(task_id)
-                        analysis = self.analyzer.analyze(
-                            source_fountain,
-                            self._stream_reporter(task_id, "analyzing", 80),
-                            processing_deadline=deadline,
-                            source_filename=imported.filename,
-                            source_language=source_language,
-                            source_character_cards=source_cards,
-                        )
+                        if adaptation_result.generation_policy is not None:
+                            source_cards = adaptation_result.source_character_cards
+                        analysis = analyze(source_fountain, source_cards, 80)
                         final_verification = self.adapter.verify_after_analysis(
                             adaptation_result,
                             _canonical_analysis_context(analysis),
@@ -602,12 +817,35 @@ class ImportService:
                         if final_verification.fountain != source_fountain:
                             raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
                         adaptation_result = final_verification
+                    if adaptation_result.generation_policy is not None:
+                        adaptation_result, analysis, parsed_source = _adjust_verified_generation_duration(
+                            self.adapter,
+                            adaptation_result,
+                            analysis,
+                            parsed_source,
+                            validate_candidate=lambda text: _validate_import_fountain(
+                                text,
+                                known_source_speakers,
+                                source_language,
+                            ),
+                            analyze_candidate=lambda candidate: analyze(
+                                candidate.fountain,
+                                candidate.source_character_cards,
+                                85,
+                            ),
+                            ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
+                            deadline=deadline,
+                        )
+                        source_fountain = adaptation_result.fountain
+                        source_cards = adaptation_result.source_character_cards
+                        duration_reasons = adaptation_result.duration_reason_codes
                 if self.performance_reviewer is not None:
                     source_fountain = self.performance_reviewer.review_performance(
                         source_fountain, analysis, source_cards=source_cards,
                         deadline=deadline, ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
                         on_progress=self._stream_reporter(task_id, "analyzing", 90),
                         preserve_existing_directions=adaptation_result is None,
+                        source_adaptation=adaptation_result if not shortening and policy.instructions else None,
                     )
                 structured = canonical_analysis_to_v1(
                     source_fountain,
@@ -616,6 +854,7 @@ class ImportService:
                     task["owner_user_id"],
                     imported,
                     max_points=self.emotion_arc_max_points,
+                    author=author,
                 )
             self._ensure_not_cancelled(task_id)
             if imported.extension != ".json" and self.initialize_pronunciation_dictionary:
@@ -675,6 +914,18 @@ class ImportService:
                     initial_dictionary = PronunciationDictionary(initialization="failed")
                 structured["pronunciation_dictionary"] = initial_dictionary.model_dump(mode="json")
             self._ensure_not_cancelled(task_id)
+            if deadline is not None:
+                if monotonic() >= deadline:
+                    raise VertexStreamTimeoutError("processing", self.processing_timeout_seconds)
+                generation_report = build_generation_report(
+                    options,
+                    estimate_duration(str(structured["source_fountain"]), policy.limit.profile),
+                    duration_reasons,
+                    adaptation_result.generation_notes if adaptation_result is not None and policy.instructions else (),
+                )
+                if monotonic() >= deadline:
+                    raise VertexStreamTimeoutError("processing", self.processing_timeout_seconds)
+            self._ensure_not_cancelled(task_id)
             draft = ImportDraft(
                 task_id,
                 task["owner_user_id"],
@@ -682,6 +933,7 @@ class ImportService:
                 None,
                 structured,
                 monotonic() + self.drafts.ttl_seconds,
+                generation_report=generation_report,
             )
             self.drafts.put(draft)
             completed = self.tasks.complete_import_draft(
@@ -701,11 +953,14 @@ class ImportService:
         except ImportValidationError as exc:
             self._fail(task_id, exc.code, str(exc), retryable=False)
         except NarrativeAdaptationError as exc:
+            context = exc.context or {}
             logger.error(
-                "Import adaptation error task_id=%s code=%s message=%s",
-                task_id,
-                exc.code,
-                str(exc),
+                "Import adaptation error task_id=%s code=%s reason=%s phase=%s scene_number=%s "
+                "revision_count=%s max_retries=%s attempt_count=%s max_attempts=%s issue_types=%s "
+                "parsed_scene_count=%s",
+                task_id, exc.code, context.get("reason"), context.get("phase"), context.get("scene_number"),
+                context.get("revision_count"), context.get("max_retries"), context.get("attempt_count"),
+                context.get("max_attempts"), context.get("issue_types"), context.get("parsed_scene_count"),
             )
             self._fail(task_id, exc.code, str(exc), retryable=False, context=exc.context)
         except (OptimisticLockError, GcsConflictError):
@@ -726,7 +981,7 @@ class ImportService:
                 task_id, "IMPORT_FAILED", "生成された分析結果を検証できませんでした。",
                 retryable=False, context=exc.context,
             )
-        except VertexStreamTimeoutError:
+        except (VertexStreamTimeoutError, NarrativeAdaptationTimeout):
             self._fail(task_id, "IMPORT_FAILED", VERTEX_TIMEOUT_MESSAGE, retryable=True)
         except GeneratedFountainCueError as exc:
             logger.error(
@@ -795,7 +1050,8 @@ class ImportService:
         deadline: float,
         *,
         source_language: SourceLanguage = "und",
-    ) -> str | AdaptationResult:
+        generation_policy: GenerationPolicy,
+    ) -> tuple[str | AdaptationResult, str | None, str | None]:
         text = _required_text(imported)
         self.tasks.publish(
             task_id,
@@ -806,13 +1062,15 @@ class ImportService:
                 "message": "テキストの種別を判定しています。",
             },
         )
-        kind = self.adapter.classify_text(
+        classification = self.adapter.classify_text(
             text,
             on_progress=self._stream_reporter(task_id, "classifying", 10),
             deadline=deadline,
         )
         self._ensure_not_cancelled(task_id)
-        if kind == SourceKind.SCREENPLAY:
+        title = _validated_title_page_value(text, classification.source_title)
+        author = _validated_title_page_value(text, classification.source_author)
+        if classification.source_type == SourceKind.SCREENPLAY:
             self.tasks.publish(
                 task_id,
                 "progress",
@@ -822,21 +1080,31 @@ class ImportService:
                     "message": "脚本を正規化しています。",
                 },
             )
-            return self.analyzer.normalize_screenplay_text(
+            fountain = self.analyzer.normalize_screenplay_text(
                 text,
                 on_progress=self._stream_reporter(task_id, "writing", 20),
                 deadline=deadline,
                 source_language=source_language,
             )
-        return self.adapter.adapt_text(
+            return fountain, title, author
+        result = self.adapter.adapt_text(
             text,
             on_progress=self._adaptation_reporter(task_id),
             ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
             deadline=deadline,
             source_language=source_language,
+            generation_policy=generation_policy,
         )
+        return result, title or _prose_text_title(text), author
 
-    def _route_pdf_import(self, task_id: str, content: bytes, deadline: float) -> str | AdaptationResult:
+    def _route_pdf_import(
+        self,
+        task_id: str,
+        content: bytes,
+        deadline: float,
+        *,
+        generation_policy: GenerationPolicy,
+    ) -> str | AdaptationResult:
         self.tasks.publish(
             task_id,
             "progress",
@@ -872,6 +1140,7 @@ class ImportService:
             on_progress=self._adaptation_reporter(task_id),
             ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
             deadline=deadline,
+            generation_policy=generation_policy,
         )
 
     def _adaptation_reporter(self, task_id: str) -> Callable[[str, int], None]:
@@ -948,8 +1217,12 @@ class ImportService:
 
     def _ensure_not_cancelled(self, task_id: str) -> None:
         task = self.tasks.repository.get(task_id)
-        if task is not None and TaskStatus(task["status"]) is TaskStatus.CANCEL_REQUESTED:
-            self.tasks.cancel(task_id, "Importをキャンセルしました。")
+        if task is None:
+            return
+        status = TaskStatus(task["status"])
+        if status is TaskStatus.CANCEL_REQUESTED:
+            self.tasks.cancel(task_id, import_cancellation_message(task["task_type"]))
+        if status in {TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED}:
             raise RuntimeError("cancelled")
 
     def _fail(
@@ -989,6 +1262,91 @@ def _required_text(imported: ValidatedImport) -> str:
     if imported.text is None:
         raise ValueError("テキスト本文がありません。")
     return imported.text
+
+
+def _validate_import_fountain(
+    fountain: str, known_source_speakers: list[str], source_language: SourceLanguage
+) -> ParsedScript:
+    validate_generated_fountain_cues(fountain, known_source_speakers=known_source_speakers, strict_speaker_names=False)
+    parsed = FountainParser.parse(fountain)
+    if parsed.scene_count() < 1 or parsed.utterance_count() < 1:
+        raise ImportValidationError("INVALID_SCRIPT_STRUCTURE", "生成された脚本にシーンまたは発話がありません。")
+    validate_text_language("\n".join(item.text for item in parsed.all_utterances()), source_language)
+    return parsed
+
+
+def _adjust_verified_generation_duration(
+    adapter: NarrativeAdapter,
+    baseline: AdaptationResult,
+    analysis: CanonicalAnalysis,
+    parsed_source: ParsedScript,
+    *,
+    validate_candidate: Callable[[str], ParsedScript],
+    analyze_candidate: Callable[[AdaptationResult], CanonicalAnalysis],
+    ensure_not_cancelled: Callable[[], None],
+    deadline: float,
+) -> tuple[AdaptationResult, CanonicalAnalysis, ParsedScript]:
+    def check_active() -> None:
+        ensure_not_cancelled()
+        if monotonic() >= deadline:
+            raise NarrativeAdaptationTimeout("adaptation_processing_timeout")
+
+    check_active()
+    policy = baseline.generation_policy
+    if policy is None or baseline.duration_revision_attempted:
+        return baseline, analysis, parsed_source
+    estimate = estimate_duration(baseline.fountain, policy.limit.profile)
+    check_active()
+    if estimate.total_ms is None or estimate.total_ms <= policy.limit.max_seconds * 1000:
+        return baseline, analysis, parsed_source
+    candidate = adapter.adjust_duration_after_verification(
+        deepcopy(baseline),
+        deepcopy(_canonical_analysis_context(analysis)),
+        ensure_not_cancelled=check_active,
+        deadline=deadline,
+    )
+    check_active()
+    if candidate.fountain == baseline.fountain:
+        return candidate, analysis, parsed_source
+    try:
+        parsed_candidate = validate_candidate(candidate.fountain)
+        check_active()
+        candidate_analysis = analyze_candidate(candidate)
+        check_active()
+        final = adapter.verify_after_analysis(
+            candidate,
+            _canonical_analysis_context(candidate_analysis),
+            ensure_not_cancelled=check_active,
+            deadline=deadline,
+            allow_revision=False,
+        )
+        check_active()
+        if final.fountain != candidate.fountain:
+            raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
+        return final, candidate_analysis, parsed_candidate
+    except (GeneratedFountainCueError, ContentLanguageMismatch, VertexAnalysisValidationError):
+        pass
+    except ImportValidationError as exc:
+        if exc.code != "INVALID_SCRIPT_STRUCTURE":
+            raise
+    except NarrativeAdaptationError as exc:
+        if (
+            exc.code != "ADAPTATION_VERIFICATION_FAILED"
+            or (exc.context or {}).get("reason") != "major_issues_in_final_verification"
+        ):
+            raise
+
+    check_active()
+    return (
+        replace(
+            baseline,
+            revision_count=candidate.revision_count,
+            duration_revision_attempted=candidate.duration_revision_attempted,
+            duration_reason_codes=("no_safe_improvement",),
+        ),
+        analysis,
+        parsed_source,
+    )
 
 
 def _canonical_analysis_context(analysis: CanonicalAnalysis) -> dict[str, object]:
@@ -1113,8 +1471,9 @@ def canonical_analysis_to_v1(
     imported: ValidatedImport,
     *,
     max_points: int,
+    author: str | None = None,
 ) -> dict[str, object]:
-    enriched = compose_enriched_fountain(source_fountain, analysis)
+    enriched = compose_enriched_fountain(source_fountain, analysis, author=author)
     parsed = FountainParser.parse(enriched)
     if parsed.scene_count() < 1 or parsed.utterance_count() < 1:
         raise ImportValidationError("INVALID_SCRIPT_STRUCTURE", "分析済みFountainにシーンまたは発話がありません。")
@@ -1328,6 +1687,7 @@ def draft_response(draft: ImportDraft) -> ImportDraftResponse:
         narrator=narrator,
         voice_assignments=voice_assignments,
         pronunciation_dictionary=structured.get("pronunciation_dictionary", {}),
+        generation_report=draft.generation_report,
     )
 
 
@@ -1338,14 +1698,15 @@ def _is_japanese_content(text: str) -> bool:
     return bool(_JAPANESE_CHAR_PATTERN.search(text))
 
 
-def compose_enriched_fountain(source_fountain: str, analysis: CanonicalAnalysis) -> str:
-    """Render the title and canonical scene body without analysis section headings."""
+def compose_enriched_fountain(source_fountain: str, analysis: CanonicalAnalysis, *, author: str | None = None) -> str:
+    """Render the title page and canonical scene body without analysis section headings."""
     metadata = analysis.metadata
     title = str(metadata.get("title", "")).strip()
     if not title or not str(metadata.get("logline", "")).strip():
         raise ValueError("分析結果にtitleまたはloglineがありません。")
     _required_metadata_text(metadata, "theme_setting")
-    return f"Title: {title}\n\n{_source_scene_body(source_fountain)}\n"
+    author_line = f"\nAuthor: {author}" if author else ""
+    return f"Title: {title}{author_line}\n\n{_source_scene_body(source_fountain)}\n"
 
 
 def _source_scene_body(source_fountain: str) -> str:

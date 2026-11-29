@@ -1,5 +1,5 @@
 # Shared attempt-count convention:
-# Every *_max_attempts value includes the initial attempt: 1 = no retry, 2 = one retry, 3 = two retries.
+# Every max_attempts setting includes the initial attempt: 1 = no retry, 2 = one retry, 3 = two retries.
 # Limits apply per operation, input window, scene, or audio segment, not to the entire import or playback.
 # Expensive operations default to 2 attempts; short structured-response checks default to 3.
 # Nested limits are independent: a content/validation attempt can use generation_max_attempts requests.
@@ -12,46 +12,38 @@ gemini:
   # "OFF" / BLOCK_NONE / BLOCK_ONLY_HIGH / BLOCK_MEDIUM_AND_ABOVE / BLOCK_LOW_AND_ABOVE
   # Voice Design (POST /voices) has no corresponding safety setting.
   safety_threshold: BLOCK_NONE
-  # Invalid scene edits are skipped after these attempts; context-summary failures still stop the import.
-  performance_review_max_attempts: 2 # Total attempts; also capped at 2 in code
-  performance_review_max_output_tokens: 4096
-  performance_context_window_max_characters: 24000
-  source_voice_traits_max_attempts: 3 # Invalid source voice-trait response schemas or evidence references
-  source_voice_traits_max_output_tokens: 4096
-  analysis_max_attempts: 2 # Incomplete or invalid whole-work structured analysis
-  planning_max_attempts: 2 # Invalid plan JSON or source consistency; each can use generation_max_attempts
   generation_max_attempts: 2 # Shared text generation: transient errors, empty responses, or incomplete responses
-  voice_design_max_attempts: 2 # Transient 502/503/504 on create/read; uncertain creation results are not retried
   retry_backoff_seconds: 3 # Base retry wait unit (seconds); grows in proportion to the attempt number
   connection_timeout_seconds: 300 # Upper bound for stream start and first-chunk receipt (seconds)
   chunk_timeout_seconds: 60 # Upper bound for the interval between chunks after the first chunk (seconds)
   processing_timeout_seconds: 1800 # Upper bound for the whole generative-AI processing including conversion and analysis (seconds)
   http_timeout_milliseconds: 1800000 # SDK HTTP timeout; stream and whole-processing deadlines also apply
   minimum_output_tokens: 1 # Common settings apply to Gemini 3.8 Flash and models without an override
-  max_output_tokens: 65536
-  max_main_characters: 6
+  max_output_tokens: 65536 # Default model output budget, including thinking.
   thinking_level: MEDIUM # Default thinking level: LOW, MEDIUM, HIGH, or XHIGH
-  import_continuation_max_attempts: 9 # Initial screenplay conversion plus continuation requests for long sources
-  import_max_fountain_characters: 1000000
-  text_reader_source_unit_max_characters: 24000
-  text_reader_source_unit_overlap_characters: 3000
-  pdf_classifier_page_window: 8
-  pdf_reader_page_window: 6
-  pdf_reader_page_overlap: 1
-  reader_refinement_max_attempts: 2 # Invalid TXT reader results for an input window
-  scene_regeneration_max_attempts: 2 # Scene writing; structure repairs and content revisions share the limit
-  classification_max_output_tokens: 2048
-  reader_max_output_tokens: 8192
-  planning_max_output_tokens: 16384
-  scene_writing_max_output_tokens: 16384
-  verification_max_output_tokens: 4096
-  verification_max_attempts: 3 # Invalid scene-verification JSON or evidence references; separate from scene rewriting
-  operation_settings: # Per-operation overrides; omitted fields inherit gemini.model / gemini.thinking_level
+  shared_limits:
+    source_classification: # classify_text_source and classify_pdf_window
+      max_output_tokens: 2048
+    source_reading: # read_text_window, read_pdf_window, and build_causal_edges
+      max_output_tokens: 8192
+    screenplay_conversion: # TXT and PDF conversion, including continuation requests
+      max_attempts: 9
+      max_fountain_characters: 1000000 # Total accumulated Fountain, measured in Unicode code points.
+    scene_generation: # write_scene, revise_scene, and repair_combined_speaker_cues
+      max_attempts: 3 # Shared per scene across initial writing, structural repairs, and content revisions.
+      max_output_tokens: 16384
+    performance_review: # performance_context and performance_review
+      max_attempts: 2 # Per context window or scene; also capped at 2 in code.
+      max_output_tokens: 65536
+  # Per-operation settings inherit the default model and thinking level. A per-operation output limit
+  # overrides a shared output limit. Character limits count Unicode code points in application text.
+  operation_settings:
     classify_text_source:
       # model: gemini-3.8-flash # Optional per-operation model override
       thinking_level: LOW
     classify_pdf_window:
       thinking_level: LOW
+      window_pages: 8
     normalize_screenplay_text:
       thinking_level: LOW
     normalize_screenplay_pdf:
@@ -62,14 +54,23 @@ gemini:
       thinking_level: LOW
     read_text_window:
       thinking_level: MEDIUM
+      window_max_characters: 24000
+      overlap_characters: 3000
+      max_attempts: 2 # Invalid TXT reader results for an input window.
     read_pdf_window:
       thinking_level: MEDIUM
+      window_pages: 6
+      overlap_pages: 1
     source_voice_traits:
       thinking_level: MEDIUM
+      max_attempts: 3 # Invalid response schemas or evidence references.
+      max_output_tokens: 4096
     build_causal_edges:
       thinking_level: MEDIUM
     plan_scenes:
       thinking_level: HIGH
+      max_attempts: 2 # Invalid plan JSON or source consistency.
+      max_output_tokens: 65536
     write_scene:
       thinking_level: MEDIUM
     revise_scene:
@@ -78,16 +79,29 @@ gemini:
       thinking_level: LOW
     verify_scene:
       thinking_level: MEDIUM
+      max_attempts: 3 # Invalid verification JSON or evidence references.
+      max_output_tokens: 65536
     screenplay_analysis:
       thinking_level: HIGH
+      max_attempts: 2 # Incomplete or invalid whole-work structured analysis.
+      default_max_character_profiles: 6 # Character profiles (people), increased for required speakers.
+      short_script: # First Import/shortening analysis only; set to null to disable.
+        max_scenes: 6
+        max_characters: 12000 # Characters in the generated Fountain script.
+        model: gemini-3.8-flash # Match the effective model; this does not change it.
+        thinking_level: MEDIUM
     performance_context:
       thinking_level: LOW
+      window_max_characters: 24000
     performance_review:
-      thinking_level: MEDIUM
+      thinking_level: LOW
     pronunciation_dictionary:
       thinking_level: MEDIUM
+      max_output_tokens: 32768
     voice_naming:
       thinking_level: LOW
+    voice_design:
+      max_attempts: 2 # Transient 502/503/504 on create/read; uncertain creation results are not retried.
   model_overrides: # Selected by the effective model (gemini.model or gemini.operation_settings.<operation>.model); omitted values inherit the common settings above
     gemini-4-argon:
       minimum_output_tokens: 32768 # Includes thinking; applies to every generation stage
@@ -119,6 +133,8 @@ sse:
   poll_interval_milliseconds: 250
 
 file_import:
+  default_max_duration_minutes: 150 # Default estimated playback ceiling for generated imports.
+  shortening_max_source_characters: 1000000 # Maximum Unicode code points in a shortening source.
   max_size_mb: 50
   pdf_max_pages: 1000
   fdx_max_depth: 64

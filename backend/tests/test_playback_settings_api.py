@@ -11,17 +11,18 @@ from narravant.main import app
 FIELDS = ("scene_pause_duration_ms", "speaker_change_pause_duration_ms", "narrator_sentence_pause_duration_ms")
 
 
-@pytest.mark.parametrize("field", FIELDS)
-def test_start_accepts_explicit_zero_pause(field):
-    request = PlaybackStartRequest.model_validate({"action": "start", field: 0})
-    assert getattr(request, field) == 0
+@pytest.mark.parametrize("value", [0, 60000])
+def test_start_accepts_pause_boundaries(value):
+    pauses = dict.fromkeys(FIELDS, value)
+    request = PlaybackStartRequest.model_validate({"action": "start", **pauses})
+    assert request.model_dump(include=set(FIELDS)) == pauses
 
 
-@pytest.mark.parametrize("field", FIELDS)
-@pytest.mark.parametrize("value", [-1, 60001, True, 1.2, "1200", float("nan"), float("inf")])
-def test_start_rejects_invalid_pause(field, value):
-    with pytest.raises(ValidationError):
-        PlaybackStartRequest.model_validate({"action": "start", field: value})
+@pytest.mark.parametrize("value", [-1, 60001, True, 1.2, "1200", {}, float("nan"), float("inf")])
+def test_start_rejects_invalid_pause_for_each_field(value):
+    with pytest.raises(ValidationError) as raised:
+        PlaybackStartRequest.model_validate({"action": "start", **dict.fromkeys(FIELDS, value)})
+    assert {error["loc"] for error in raised.value.errors()} == {(field,) for field in FIELDS}
 
 
 @pytest.mark.asyncio

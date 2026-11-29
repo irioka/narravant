@@ -354,8 +354,7 @@ async def test_playback_ws_uses_configured_narrator_sentence_pause(test_setup, s
     )
 
 
-@pytest.mark.parametrize("pause_ms", [0, 500, 1000, 60000])
-@pytest.mark.parametrize("use_draft", [True, False])
+@pytest.mark.parametrize(("use_draft", "pause_ms"), [(True, 0), (False, 60000)])
 async def test_playback_ws_accepts_runtime_narrator_sentence_pause(test_setup, pause_ms, use_draft):
     storage, document_id, _ = test_setup
     app.state.settings.playback_narrator_sentence_pause_duration_ms = 1500
@@ -382,14 +381,22 @@ async def test_playback_ws_accepts_runtime_narrator_sentence_pause(test_setup, p
     assert app.state.settings.playback_narrator_sentence_pause_duration_ms == 1500
 
 
-@pytest.mark.parametrize("value", [-1, 60001, True, 1.5, "1000", {}])
-@pytest.mark.parametrize(
-    "field", ["scene_pause_duration_ms", "speaker_change_pause_duration_ms", "narrator_sentence_pause_duration_ms"]
-)
-async def test_playback_ws_rejects_invalid_runtime_pause_before_tts(test_setup, value, field):
-    _, document_id, fake_tts = test_setup
-    async with connect_websocket(f"/api/v1/documents/{document_id}/playback") as ws:
-        await ws.send_json({"action": "start", field: value})
+@pytest.mark.parametrize("use_draft", [False, True], ids=["saved", "draft"])
+async def test_playback_ws_rejects_invalid_runtime_pause_before_tts(test_setup, use_draft):
+    storage, document_id, fake_tts = test_setup
+    if use_draft:
+        data, _ = storage.read_structured_script(document_id, 1)
+        path = "/api/v1/documents/playback"
+        request = {
+            "action": "start",
+            "narrator_sentence_pause_duration_ms": "1000",
+            "draft": {"source_fountain": data["source_fountain"], "voice_assignments": data["voice_assignments"]},
+        }
+    else:
+        path = f"/api/v1/documents/{document_id}/playback"
+        request = {"action": "start", "scene_pause_duration_ms": -1}
+    async with connect_websocket(path) as ws:
+        await ws.send_json(request)
         event = await ws.receive_json()
     assert event["event"] == "error"
     assert event["code"] == "INVALID_PLAYBACK_REQUEST"

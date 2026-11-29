@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import type { ShorteningSnapshot } from '@/features/analysis/generation-input'
 import type { DocumentSortTerm } from '@/config/narravant'
 import type { Analysis, DocumentDetail } from './contracts'
 
@@ -10,6 +11,7 @@ import {
 import {
   DiscardImportDraftApiV1DocumentsImportTaskIdDeleteResponse,
   GetDocumentDetailApiV1DocumentsDocIdGetResponse,
+  GetImportGenerationOptionsApiV1DocumentsImportOptionsGetResponse,
   GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponse,
   GetEmotionArcSimilaritiesApiV1DocumentsDocIdEmotionArcSimilaritiesGetResponse,
   GetValencePatternsApiV1EmotionArcPatternsGetResponse,
@@ -17,6 +19,7 @@ import {
   ListDocumentsApiV1DocumentsGetResponse,
   ReanalyzeEmotionArcApiV1DocumentsDocIdEmotionArcReanalyzePostResponse,
   SaveImportDraftApiV1DocumentsImportTaskIdSavePostResponse,
+  ShortenDocumentApiV1DocumentsShortenPostResponse,
   UpdateDocumentApiV1DocumentsDocIdPutResponse,
 } from './generated/contracts'
 
@@ -54,10 +57,42 @@ export function getDocument(documentId: string) {
   return apiRequest(`/api/v1/documents/${documentId}`, GetDocumentDetailApiV1DocumentsDocIdGetResponse)
 }
 
-export function importDocument(file: File, fetcher?: typeof fetch) {
+export function getImportGenerationOptions(fetcher?: typeof fetch) {
+  return apiRequest(
+    '/api/v1/documents/import/options',
+    GetImportGenerationOptionsApiV1DocumentsImportOptionsGetResponse,
+    { fetcher },
+  )
+}
+
+export function importDocument(
+  file: File,
+  fetcher?: typeof fetch,
+  options: Readonly<{ maxDurationMinutes?: number; instructions?: string }> = {},
+) {
   const form = new FormData()
   form.append('file', file, file.name)
+  if (options.maxDurationMinutes !== undefined) form.append('max_duration_minutes', String(options.maxDurationMinutes))
+  if (options.instructions?.trim()) form.append('instructions', options.instructions)
   return apiRequest('/api/v1/documents/import', ImportDocumentApiV1DocumentsImportPostResponse, {
+    method: 'POST',
+    body: form,
+    fetcher,
+  })
+}
+
+export function shortenDocument(
+  snapshot: ShorteningSnapshot,
+  options: Readonly<{ targetDurationMinutes: number; instructions: string }>,
+  fetcher?: typeof fetch,
+) {
+  const file = new File([snapshot.sourceFountain], 'shortened.fountain', { type: 'text/x-fountain;charset=utf-8' })
+  const form = new FormData()
+  form.append('file', file, file.name)
+  form.append('source_title', snapshot.title)
+  form.append('target_duration_minutes', String(options.targetDurationMinutes))
+  form.append('instructions', options.instructions)
+  return apiRequest('/api/v1/documents/shorten', ShortenDocumentApiV1DocumentsShortenPostResponse, {
     method: 'POST',
     body: form,
     fetcher,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { reanalyzeEmotionArc, reanalyzeImportDraftEmotionArc } from './documents'
+import { reanalyzeEmotionArc, reanalyzeImportDraftEmotionArc, shortenDocument } from './documents'
 
 describe('reanalyzeEmotionArc', () => {
   const acceptedResponse = () => new Response(JSON.stringify({
@@ -56,4 +56,26 @@ describe('reanalyzeImportDraftEmotionArc', () => {
       }),
     )
   })
+})
+
+it('posts the captured current script as UTF-8 with the selected shortening parameters', async () => {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+    task_id: 'synthetic-shortening', task_type: 'document_shortening', status: 'queued',
+  }), { status: 202, headers: { 'Content-Type': 'application/json' } }))
+  const fountain = 'INT. 合成 #1#\n\n@ミナ\n「到着しました」'
+  await shortenDocument(
+    { sourceKey: 'local-only', title: 'Original', sourceFountain: fountain },
+    { targetDurationMinutes: 15, instructions: 'Keep the ending.' },
+    fetcher,
+  )
+  const [url, request] = fetcher.mock.calls[0]
+  expect(url).toBe('/api/v1/documents/shorten')
+  const form = request?.body as FormData
+  expect([...form.keys()].sort()).toEqual(['file', 'instructions', 'source_title', 'target_duration_minutes'])
+  expect(form.get('source_title')).toBe('Original')
+  expect(form.get('target_duration_minutes')).toBe('15')
+  expect(form.get('instructions')).toBe('Keep the ending.')
+  const file = form.get('file') as File
+  expect(file.name).toBe('shortened.fountain')
+  expect(await file.text()).toBe(fountain)
 })

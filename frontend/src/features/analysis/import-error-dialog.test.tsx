@@ -72,6 +72,44 @@ describe('Importの再試行案内', () => {
     }).message).toBe(ja.errors.codes.ADAPTATION_VERIFICATION_FAILED)
   })
 
+  it.each([
+    ['ja', 'トークン上限', '場面3'],
+    ['en', 'token limit', 'Scene 3'],
+  ] as const)('場面照合の出力上限と場面番号を%sで表示する', (locale, limit, scene) => {
+    const error = importTaskRuntimeError(errorsT(locale), {
+      code: 'ADAPTATION_VERIFICATION_FAILED', message: 'PRIVATE_VERIFICATION_TEXT', retryable: false,
+      context: { reason: 'verification_output_limit', phase: 'verifying', scene_number: 3 },
+    })
+    expect(error.message).toContain(limit)
+    expect(error.message).toContain(scene)
+    expect(error.message).not.toContain('PRIVATE_')
+  })
+
+  it.each([
+    ['ja', 0, '場面を認識できませんでした'],
+    ['en', 0, 'No scene could be read'],
+    ['ja', 2, '生成結果に2場面'],
+    ['en', 2, 'generated text contained 2'],
+  ] as const)('認識した場面数を%sで表示する (%d)', (locale, parsedSceneCount, expected) => {
+    const error = importTaskRuntimeError(errorsT(locale), {
+      code: 'ADAPTATION_VERIFICATION_FAILED', message: 'PRIVATE_MESSAGE', retryable: false,
+      context: { reason: 'scene_count_mismatch', scene_number: 1, parsed_scene_count: parsedSceneCount },
+    })
+    expect(error.message).toContain(expected)
+    expect(error.message).not.toContain('PRIVATE_MESSAGE')
+  })
+
+  it.each(['ja', 'en'] as const)('場面の構造不一致と再試行の上限を%sで表示する', (locale) => {
+    const error = importTaskRuntimeError(errorsT(locale), {
+      code: 'ADAPTATION_VERIFICATION_FAILED', message: 'PRIVATE_MESSAGE', retryable: false,
+      context: { reason: 'scene_heading_mismatch', scene_number: 1, revision_count: 2, max_retries: 2 },
+    })
+    expect(error.message).toContain(locale === 'ja' ? '見出しが計画と一致しません' : 'heading did not match the plan')
+    expect(error.message).toContain(locale === 'ja' ? '場面1' : 'Scene 1')
+    expect(error.message).toContain(locale === 'ja' ? '2/2回' : '2/2 retries')
+    expect(error.message).not.toContain('PRIVATE_MESSAGE')
+  })
+
   it('未知の停止理由を本文として表示しない', () => {
     const error = importTaskRuntimeError(errorsT('ja'), {
       code: 'ADAPTATION_VERIFICATION_FAILED', message: 'PRIVATE_MESSAGE', retryable: false,

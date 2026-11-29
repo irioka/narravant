@@ -180,20 +180,40 @@ async def test_import_completion_stream_emits_completed_event_when_payload_regis
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_first", [True, False])
-async def test_import_completion_cancel_race_has_one_terminal_and_matching_draft(monkeypatch, cancel_first):
+@pytest.mark.parametrize("operation", ["import", "shorten"])
+async def test_import_completion_cancel_race_has_one_terminal_and_matching_draft(monkeypatch, cancel_first, operation):
     from concurrent.futures import ThreadPoolExecutor
 
+    from narravant.domain.import_duration import GenerationOptions, GenerationPolicy
     from narravant.domain.tasks import TaskStateError
+    from narravant.services.import_duration import make_duration_limit
     from narravant.services.ingestion import validate_import
-    from test_import_api import _native_bytes, _service
+    from test_import_api import _native_bytes, _service, _service_with_adapter
 
-    service, _, _, manager = _service()
-    content = _native_bytes()
+    if operation == "shorten":
+        service, _, _, manager = _service_with_adapter()
+        filename = "shortened.fountain"
+        content = (
+            b"INT. CABIN - DAY #1#\n\n@MAYA\nThe river rose, and she knew that the group with her would need shelter.\n"
+        )
+        options = GenerationOptions(
+            GenerationPolicy("shorten", make_duration_limit(10, service.generation_defaults.profile), ""),
+            "Synthetic",
+        )
+    else:
+        service, _, _, manager = _service()
+        filename = "synthetic.json"
+        content = _native_bytes()
+        options = None
     imported = validate_import(
-        "synthetic.json", content, 1024 * 1024,
-        pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.70,
+        filename,
+        content,
+        1024 * 1024,
+        pdf_max_pages=100,
+        fdx_max_depth=32,
+        txt_minimum_confidence=0.70,
     )
-    task_id = service.start("owner-1", imported)
+    task_id = service.start("owner-1", imported, operation=operation)
     reached, release = Event(), Event()
     original = manager.repository.transition
 
@@ -211,7 +231,7 @@ async def test_import_completion_cancel_race_has_one_terminal_and_matching_draft
 
     monkeypatch.setattr(manager.repository, "transition", paused_transition)
     with ThreadPoolExecutor() as pool:
-        worker = pool.submit(service.run, task_id, content)
+        worker = pool.submit(service.run, task_id, content, options=options)
         try:
             assert reached.wait(5)
             if cancel_first:
@@ -232,6 +252,8 @@ async def test_import_completion_cancel_race_has_one_terminal_and_matching_draft
     ]
     assert len(terminals) == 1
     assert f"event: {status}\n" in terminals[0]
+    if cancel_first and operation == "shorten":
+        assert "短縮版の生成をキャンセルしました。" in terminals[0]
     if not cancel_first:
         # 完了後の後処理例外が成功draftだけを削除しない。
         service._fail(task_id, "IMPORT_FAILED", "synthetic cleanup failure", retryable=False)
@@ -239,7 +261,8 @@ async def test_import_completion_cancel_race_has_one_terminal_and_matching_draft
 
 
 @pytest.mark.asyncio
-async def test_completed_import_without_process_local_payload_still_requires_reimport() -> None:
+@pytest.mark.parametrize("task_type", ["document_import", "document_shortening"])
+async def test_completed_import_without_process_local_payload_still_requires_reimport(task_type) -> None:
     from narravant.db.database import DocumentRepository
     from narravant.services.tasks import EphemeralTaskEvents, TaskManager
 
@@ -248,7 +271,7 @@ async def test_completed_import_without_process_local_payload_still_requires_rei
     DocumentRepository(db).ensure_user("u-1", "u-1@example.test", "Test")
     repo = TaskRepository(db)
     manager = TaskManager(repo, ephemeral_events=EphemeralTaskEvents())
-    task_id = manager.create("u-1", "document_import", None, {})
+    task_id = manager.create("u-1", task_type, None, {})
     manager.start(task_id)
     manager.complete_import_draft(
         task_id, {"import_draft": {"source_fountain": "PRIVATE_SYNTHETIC_CONTENT"}}, 60,

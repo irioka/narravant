@@ -152,16 +152,18 @@ def test_continuation_fails_closed_for_terminal_or_invalid_streams(
         )
 
 
-def test_continuation_without_type_header_succeeds_when_not_required() -> None:
-    analyzer = _analyzer(
-        [
-            CollectedStream(
-                "Title: Story\n\nINT. ROOM - DAY #1#\n\nOne.\n=== NARRAVANT FOUNTAIN COMPLETE ===",
-                50,
-                ("STOP",),
-            )
-        ]
-    )
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        pytest.param("{}", id="plain"),
+        pytest.param("```fountain\n{}\n```", id="code-fence"),
+        pytest.param("{}\n以上で完了です。", id="trailing-comment"),
+    ],
+)
+def test_continuation_accepts_completed_fountain_without_optional_type_header(wrapper: str) -> None:
+    completed = "Title: Story\n\nINT. ROOM - DAY #1#\n\nOne.\n=== NARRAVANT FOUNTAIN COMPLETE ==="
+    text = wrapper.format(completed)
+    analyzer = _analyzer([CollectedStream(text, len(text), ("STOP",))])
     result = analyzer._convert_with_continuation(
         initial_contents="initial",
         continuation_contents=lambda _: "next",
@@ -172,50 +174,8 @@ def test_continuation_without_type_header_succeeds_when_not_required() -> None:
     )
     assert "#1#" in result
     assert "# TYPE:" not in result
-
-
-def test_continuation_accepts_marker_wrapped_in_markdown_code_fence() -> None:
-    analyzer = _analyzer(
-        [
-            CollectedStream(
-                "```fountain\nTitle: Story\n\nINT. ROOM - DAY #1#\n\nOne.\n=== NARRAVANT FOUNTAIN COMPLETE ===\n```",
-                60,
-                ("STOP",),
-            )
-        ]
-    )
-    result = analyzer._convert_with_continuation(
-        initial_contents="initial",
-        continuation_contents=lambda _: "next",
-        on_progress=lambda _: None,
-        operation="test",
-        processing_deadline=None,
-        require_type_header=False,
-    )
-    assert "#1#" in result
     assert "```" not in result
     assert "=== NARRAVANT FOUNTAIN COMPLETE ===" not in result
-
-
-def test_continuation_accepts_marker_followed_by_trailing_comments() -> None:
-    analyzer = _analyzer(
-        [
-            CollectedStream(
-                "Title: Story\n\nINT. ROOM - DAY #1#\n\nOne.\n=== NARRAVANT FOUNTAIN COMPLETE ===\n以上で完了です。",
-                60,
-                ("STOP",),
-            )
-        ]
-    )
-    result = analyzer._convert_with_continuation(
-        initial_contents="initial",
-        continuation_contents=lambda _: "next",
-        on_progress=lambda _: None,
-        operation="test",
-        processing_deadline=None,
-        require_type_header=False,
-    )
-    assert "#1#" in result
     assert "以上で完了です" not in result
 
 
@@ -425,6 +385,50 @@ async def test_collect_stream_text_retries_transient_with_proportional_backoff(
     assert attempts_count == 3  # 1 initial + 2 retries
     # generation_attempt 1: 1 * 3 = 3.0, generation_attempt 2: 2 * 3 = 6.0
     assert sleep_calls == [3.0, 6.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "attempts"), [("performance_review", 1), ("verify_scene", 2)])
+async def test_max_tokens_only_retries_at_scene_level_for_performance_review(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    attempts: int,
+) -> None:
+    from time import monotonic
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    analyzer = object.__new__(VertexDocumentAnalyzer)
+    analyzer.generation_max_attempts = 2
+    analyzer.retry_backoff_seconds = 0
+    analyzer.model = "gemini-3.8-flash"
+    analyzer.thinking_level = "LOW"
+    analyzer.processing_timeout_seconds = 60
+
+    async def stream():
+        yield SimpleNamespace(text='{"edits":')
+
+    generate = AsyncMock(side_effect=lambda **_: stream())
+    client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content_stream=generate),
+            aclose=AsyncMock(),
+        )
+    )
+    monkeypatch.setattr(analyzer, "_create_client", lambda: client)
+    monkeypatch.setattr(analyzer, "_request_config", lambda *_args, **_kwargs: {"max_output_tokens": 65536})
+    monkeypatch.setattr(analyzer, "_finish_reasons", lambda _: ("MAX_TOKENS",))
+    with pytest.raises(ValueError, match="finish_reason=MAX_TOKENS"):
+        await analyzer._collect_stream_text_async(
+            contents="Synthetic performance review",
+            on_progress=lambda _: None,
+            config=None,
+            operation=operation,
+            attempt=1,
+            processing_deadline=monotonic() + 10,
+            allow_non_stop=False,
+        )
+    assert generate.await_count == attempts
 
 
 @pytest.mark.asyncio

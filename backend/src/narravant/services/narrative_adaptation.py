@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import logging
+import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import FIRST_EXCEPTION, CancelledError, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from io import BytesIO
-from typing import Literal, Protocol
+from itertools import batched
+from threading import Event, Lock
+from time import monotonic
+from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pypdf import PdfReader, PdfWriter
@@ -17,16 +23,26 @@ from pypdf import PdfReader, PdfWriter
 from narravant.core.content_language import (
     ContentLanguageMismatch,
     SourceLanguage,
+    infer_audible_source_language,
     infer_source_language,
     validate_text_language,
 )
-from narravant.core.fountain import FountainParser
+from narravant.core.fountain import FountainParser, ParsedScript, normalize_speaker_name
 from narravant.core.generated_fountain import (
     GeneratedFountainCueError,
     combined_speaker_passages,
     strip_unknown_generated_fountain_tags,
     validate_generated_fountain_cues,
 )
+from narravant.core.speech_notation import SpeechNotationError, parse_speech_notation, spoken_turns
+from narravant.domain.import_duration import (
+    GenerationPolicy,
+    GenerationReason,
+    SceneDurationBudget,
+    SceneDurationFeedback,
+    SceneSourceSize,
+)
+from narravant.services.import_duration import build_scene_duration_budgets, count_source_units, estimate_duration
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +51,14 @@ PLAN_FAILURE_REASONS = frozenset({
     "plan_schema", "plan_scene_sequence", "plan_characters", "plan_event_reference",
     "plan_presentation_order", "plan_event_coverage", "plan_source_coverage", "plan_dependency",
 })
+
+
+class NarrativeAdaptationTimeout(TimeoutError):
+    """The shared processing deadline elapsed during adaptation."""
+
+
+GenerationNote = Annotated[str, Field(min_length=1, max_length=200)]
+SourceFormat = Literal["prose", "fountain"]
 
 
 class NarrativeAdaptationError(RuntimeError):
@@ -81,6 +105,13 @@ class NarrativeAdaptationError(RuntimeError):
 class SourceKind(StrEnum):
     SCREENPLAY = "SCREENPLAY"
     NARRATIVE_PROSE = "NARRATIVE_PROSE"
+
+
+class TextSourceClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_type: SourceKind
+    source_title: str | None = None
+    source_author: str | None = None
 
 
 class PdfWindowKind(StrEnum):
@@ -408,6 +439,7 @@ class NarrativePlan(BaseModel):
     story_plan: StoryPlan
     character_knowledge: list[CharacterKnowledge]
     planned_scenes: list[PlannedScene]
+    generation_notes: list[GenerationNote] = Field(default_factory=list, max_length=8, repr=False)
 
 
 @dataclass(frozen=True)
@@ -429,6 +461,8 @@ class SceneContext:
     character_knowledge: tuple[CharacterKnowledge, ...] = field(default=(), repr=False)
     unresolved_foreshadowings: tuple[ForeshadowingPlan, ...] = field(default=(), repr=False)
     related_previous_scenes: tuple[tuple[int, str], ...] = field(default=(), repr=False)
+    generation_policy: GenerationPolicy | None = None
+    duration_budget: SceneDurationBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -596,16 +630,26 @@ class AdaptationResult:
     scene_fountains: dict[int, str] = field(default_factory=dict)
     revision_count: dict[int, int] = field(default_factory=dict)
     source_language: SourceLanguage = "und"
+    generation_policy: GenerationPolicy | None = None
+    duration_revision_attempted: bool = False
+    duration_reason_codes: tuple[GenerationReason, ...] = ()
+    generation_notes: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def source_character_cards(self) -> tuple[SourceCharacterCard, ...]:
         """場面固有の状態を除き、原作にある恒常的な人物情報だけを返す。"""
+        speakers = None
+        if self.generation_policy is not None:
+            speakers = {
+                normalize_speaker_name(name) for name in FountainParser.parse(self.fountain).dialogue_character_names()
+            }
         return tuple(
             SourceCharacterCard(
                 character_name=card.character_name,
                 defining_traits=tuple(card.defining_traits),
             )
             for card in self.character_knowledge
+            if speakers is None or normalize_speaker_name(card.character_name) in speakers
         )
 
 
@@ -705,6 +749,16 @@ def _validate_narrative_plan(
     omitted_event_ids: set[str] = set()
     omitted_event_counts: dict[str, int] = defaultdict(int)
     for scene in plan.planned_scenes:
+        heading = scene.heading.strip()
+        heading_valid, heading_number, heading_text = FountainParser.parse_scene_heading(heading)
+        if (
+            len(heading.splitlines()) != 1
+            or not heading_valid
+            or heading_number != scene.scene_number
+            or not heading_text
+            or not heading.endswith(f"#{scene.scene_number}#")
+        ):
+            raise NarrativeAdaptationError.plan_failure("plan_scene_sequence", scene.scene_number)
         if (
             len(set(scene.source_unit_ids)) != len(scene.source_unit_ids)
             or not set(scene.source_unit_ids) <= unit_map.keys()
@@ -760,6 +814,7 @@ class NarrativeAdaptationConfig(BaseModel):
     planning_max_output_tokens: int = Field(ge=1)
     scene_writing_max_output_tokens: int = Field(ge=1)
     verification_max_output_tokens: int = Field(ge=1)
+    parallel_verification_scenes: int = Field(default=1, ge=1)
 
     @property
     def scene_regeneration_max_retries(self) -> int:
@@ -989,6 +1044,181 @@ def build_causal_dag(events: Sequence[StoryEvent], candidate_edges: Sequence[Cau
     return CausalPlotGraph(events=list(events), edges=accepted_edges)
 
 
+def _validate_quality_issue_references(
+    adaptation: AdaptationResult,
+    plan: PlannedScene,
+    context: SceneContext,
+    issues: list[QualityIssue],
+) -> list[QualityIssue]:
+    allowed_event_ids = set(plan.retained_event_ids) | set(plan.omitted_event_ids)
+    available_anchors = {
+        event.source_anchor.model_dump_json()
+        for event in adaptation.story_events
+        if event.event_id in allowed_event_ids
+    }
+    available_anchors.update(material.source_anchor.model_dump_json() for material in context.source_material)
+    for turning_point in adaptation.story_plan.turning_points:
+        if set(turning_point.event_ids) & allowed_event_ids:
+            available_anchors.update(anchor.model_dump_json() for anchor in turning_point.evidence)
+    for issue in issues:
+        if (
+            issue.scene_number != plan.scene_number
+            or not set(issue.event_ids) <= allowed_event_ids
+            or not {anchor.model_dump_json() for anchor in issue.source_anchors} <= available_anchors
+        ):
+            raise NarrativeAdaptationError(
+                "ADAPTATION_VERIFICATION_FAILED",
+                context={"reason": "invalid_verification_reference", "scene_number": plan.scene_number},
+            )
+    return issues
+
+
+class GeneratedSceneStructureError(NarrativeAdaptationError):
+    def __init__(self, reason: str, *, parsed_scene_count: int | None = None) -> None:
+        context = {"parsed_scene_count": parsed_scene_count} if parsed_scene_count is not None else None
+        super().__init__("ADAPTATION_VERIFICATION_FAILED", context=context)
+        self.reason = reason
+
+
+_SCENE_RESPONSE_FAILURES = {"scene_response_invalid", "scene_body_empty"}
+
+
+def _scene_structure_failure(
+    error: GeneratedSceneStructureError, scene_number: int, revision_count: int, max_retries: int,
+) -> NarrativeAdaptationError:
+    failure = NarrativeAdaptationError.scene_failure(error.reason, scene_number, revision_count, max_retries)
+    if failure.context is not None and error.context:
+        failure.context.update(error.context)
+    return failure
+
+
+def _restore_scene_heading_number(piece: str, plan: PlannedScene) -> str:
+    """Restore the planned number only when the single generated heading already matches."""
+    lines = piece.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        is_heading, number, heading = FountainParser.parse_scene_heading(line)
+        _, _, planned_heading = FountainParser.parse_scene_heading(plan.heading)
+        if not is_heading or heading != planned_heading or number == plan.scene_number:
+            return piece
+        try:
+            if FountainParser.parse(piece).scene_count() != 1:
+                return piece
+        except SpeechNotationError:
+            return piece
+        newline = line[len(line.rstrip("\r\n")):]
+        lines[index] = plan.heading.strip() + newline
+        return "".join(lines)
+    return piece
+
+
+_SCENE_FOUNTAIN_FENCE = re.compile(r"```(?:fountain)?[ \t]*\r?\n(.*?)\r?\n```", re.IGNORECASE | re.DOTALL)
+
+
+def _assemble_generated_scene(piece: str, plan: PlannedScene, *, body_only: bool = False) -> str:
+    """Supply the planned heading to a structured body or a legacy response that starts with a cue."""
+    fence = _SCENE_FOUNTAIN_FENCE.fullmatch(piece.strip())
+    if fence and not any(line.lstrip().startswith("```") for line in fence[1].splitlines()):
+        piece = fence[1]
+    body = piece.lstrip()
+    if body_only and not body:
+        raise GeneratedSceneStructureError("scene_body_empty")
+    if body_only and (
+        re.match(r"(?i)(?:title|題名)\s*[:：]", body)
+        or any(line.lstrip().startswith("```") for line in body.splitlines())
+    ):
+        raise GeneratedSceneStructureError("scene_response_invalid")
+    if body_only or body.startswith("@"):
+        return f"{plan.heading.strip()}\n\n{body}"
+    return _restore_scene_heading_number(piece, plan)
+
+
+def _validate_adapted_scene(piece: str, plan: PlannedScene, source_language: SourceLanguage) -> None:
+    if combined_speaker_passages(piece, plan.characters):
+        raise GeneratedSceneStructureError("combined_speaker_cue")
+    validate_generated_fountain_cues(
+        piece,
+        known_source_speakers=plan.characters,
+        strict_speaker_names=True,
+    )
+    parsed = FountainParser.parse(piece)
+    heading_valid, planned_number, clean_heading = FountainParser.parse_scene_heading(plan.heading)
+    if not heading_valid or planned_number != plan.scene_number or not clean_heading:
+        raise NarrativeAdaptationError.plan_failure("plan_scene_sequence", plan.scene_number)
+    if parsed.scene_count() != 1:
+        raise GeneratedSceneStructureError("scene_count_mismatch", parsed_scene_count=parsed.scene_count())
+    if parsed.scenes[0].scene_number != plan.scene_number:
+        raise GeneratedSceneStructureError("scene_number_mismatch")
+    if parsed.scenes[0].heading != clean_heading:
+        raise GeneratedSceneStructureError("scene_heading_mismatch")
+    known_speakers = {normalize_speaker_name(name) for name in plan.characters}
+    if any(normalize_speaker_name(name) not in known_speakers for name in parsed.dialogue_character_names()):
+        raise GeneratedFountainCueError("unknown_character_cue", scene_number=plan.scene_number)
+    utterance_text = "\n".join(item.text for item in parsed.all_utterances())
+    validate_text_language(utterance_text, source_language)
+
+
+_BLANK_LINE = re.compile(r"(?<=\n)[ \t\r]*\n")
+
+
+def _text_reader_ranges(text: str, max_chars: int, overlap: int, source_format: SourceFormat) -> list[tuple[int, int]]:
+    step = max_chars - overlap
+    if not 0 <= overlap < max_chars:
+        raise ValueError("invalid_text_reader_window")
+    boundaries = [match.end() for match in _BLANK_LINE.finditer(text)] if source_format == "fountain" else []
+    ranges = []
+    start = 0
+    while start < len(text):
+        end = min(start + max_chars, len(text))
+        minimum = start + step
+        if end == len(text):
+            ranges.append((start, end))
+            break
+        first = bisect_left(boundaries, minimum)
+        after_last = bisect_right(boundaries, end)
+        next_start = minimum
+        if first < after_last:
+            end = boundaries[after_last - 1]
+            next_start = boundaries[first]
+        ranges.append((start, end))
+        start = next_start
+    return ranges
+
+
+def _scene_source_size(
+    scene: SceneContext, source_context: SourceContext, parsed_source: ParsedScript | None
+) -> SceneSourceSize:
+    if source_context.source_text is None:
+        return SceneSourceSize(scene.scene_number, None, None)
+    anchors = source_context._merge_anchors([event.source_anchor for event in scene.retained_events])
+    if parsed_source is None:
+        counts = count_source_units(" ".join(str(source_context.resolve_anchor(anchor)) for anchor in anchors))
+    else:
+        # Use complete audible turns whose source lines can be attributed to the event spans.
+        # A fragment cutting through speech can bisect an inline reading or omit its context.
+        parts = []
+        for utterance in parsed_source.all_utterances():
+            if not utterance.source_spans:
+                continue
+            start = utterance.source_spans[0].source_start
+            end = utterance.source_spans[-1].source_end
+            if any(anchor.start <= start and end <= anchor.end for anchor in anchors):
+                notation = utterance.speech_notation or parse_speech_notation(utterance.text, utterance.listener)
+                parts.extend(text for _, text in spoken_turns(utterance.speaker, notation))
+            elif any(anchor.start < end and start < anchor.end for anchor in anchors):
+                return SceneSourceSize(scene.scene_number, None, None)
+        counts = count_source_units(" ".join(parts))
+    return SceneSourceSize(scene.scene_number, *(counts if counts is not None else (None, None)))
+
+
+def _check_adaptation_active(ensure_not_cancelled: Callable[[], None] | None, deadline: float | None) -> None:
+    if ensure_not_cancelled:
+        ensure_not_cancelled()
+    if deadline is not None and monotonic() >= deadline:
+        raise NarrativeAdaptationTimeout("adaptation_processing_timeout")
+
+
 class NarrativeGenerationClient(Protocol):
     """Protocol defining model generation stages for narrative adaptation."""
 
@@ -998,7 +1228,7 @@ class NarrativeGenerationClient(Protocol):
         *,
         on_progress: Callable[[int], None] | None = None,
         deadline: float | None = None,
-    ) -> SourceKind: ...
+    ) -> TextSourceClassification: ...
 
     def classify_pdf_window(
         self,
@@ -1016,6 +1246,7 @@ class NarrativeGenerationClient(Protocol):
         on_progress: Callable[[int], None] | None = None,
         deadline: float | None = None,
         source_language: SourceLanguage = "und",
+        source_format: SourceFormat = "prose",
     ) -> list[ReaderCandidateEvent] | None:
         """None は非本文と明示判定した窓。理由のない空一覧とは区別する。"""
         ...
@@ -1045,6 +1276,7 @@ class NarrativeGenerationClient(Protocol):
         on_progress: Callable[[int], None] | None = None,
         deadline: float | None = None,
         source_language: SourceLanguage = "und",
+        generation_policy: GenerationPolicy | None = None,
     ) -> NarrativePlan: ...
 
     def write_scene(
@@ -1067,6 +1299,7 @@ class NarrativeGenerationClient(Protocol):
         analysis_context: dict[str, object] | None = None,
         on_progress: Callable[[int], None] | None = None,
         deadline: float | None = None,
+        generation_policy: GenerationPolicy | None = None,
     ) -> list[QualityIssue]: ...
 
     def revise_scene(
@@ -1081,6 +1314,8 @@ class NarrativeGenerationClient(Protocol):
         on_progress: Callable[[int], None] | None = None,
         deadline: float | None = None,
         source_language: SourceLanguage = "und",
+        generation_policy: GenerationPolicy | None = None,
+        duration_feedback: SceneDurationFeedback | None = None,
     ) -> str: ...
 
     def repair_combined_speaker_cues(
@@ -1124,7 +1359,7 @@ class NarrativeAdaptationService:
         on_progress: Callable[[int], None] | None = None,
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
-    ) -> SourceKind:
+    ) -> TextSourceClassification:
         if ensure_not_cancelled:
             ensure_not_cancelled()
         return self.client.classify_text_source(
@@ -1168,32 +1403,72 @@ class NarrativeAdaptationService:
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
         source_language: SourceLanguage = "und",
+        generation_policy: GenerationPolicy | None = None,
+    ) -> AdaptationResult:
+        if source_language == "und":
+            source_language = infer_source_language(source_text)
+        return self._adapt_text_source(
+            source_text, on_progress, ensure_not_cancelled, deadline, source_language, generation_policy
+        )
+
+    def adapt_script(
+        self,
+        source_fountain: str,
+        *,
+        generation_policy: GenerationPolicy,
+        on_progress: Callable[[str, int], None] | None = None,
+        ensure_not_cancelled: Callable[[], None] | None = None,
+        deadline: float | None = None,
+        source_language: SourceLanguage = "und",
+    ) -> AdaptationResult:
+        _check_adaptation_active(ensure_not_cancelled, deadline)
+        try:
+            parsed = FountainParser.parse(source_fountain)
+        except SpeechNotationError:
+            raise NarrativeAdaptationError("INVALID_SCRIPT_STRUCTURE") from None
+        if parsed.scene_count() < 1 or parsed.utterance_count() < 1:
+            raise NarrativeAdaptationError("INVALID_SCRIPT_STRUCTURE")
+        if source_language == "und":
+            source_language = infer_audible_source_language(parsed)
+        return self._adapt_text_source(
+            source_fountain,
+            on_progress,
+            ensure_not_cancelled,
+            deadline,
+            source_language,
+            generation_policy,
+            parsed_source=parsed,
+        )
+
+    def _adapt_text_source(
+        self,
+        source_text: str,
+        on_progress: Callable[[str, int], None] | None,
+        ensure_not_cancelled: Callable[[], None] | None,
+        deadline: float | None,
+        source_language: SourceLanguage,
+        generation_policy: GenerationPolicy | None,
+        *,
+        parsed_source: ParsedScript | None = None,
     ) -> AdaptationResult:
         if ensure_not_cancelled:
             ensure_not_cancelled()
+        if generation_policy is not None:
+            _check_adaptation_active(None, deadline)
         if on_progress:
             on_progress("reading", 0)
 
-        if source_language == "und" and source_text:
-            source_language = infer_source_language(source_text)
-
-        max_chars = self.config.text_reader_source_unit_max_characters
-        overlap = self.config.text_reader_source_unit_overlap_characters
-        step = max_chars - overlap
-
-        text_len = len(source_text)
-        windows: list[tuple[int, int, str]] = []
-        start = 0
-        while start < text_len:
-            end = min(start + max_chars, text_len)
-            windows.append((start, end, source_text[start:end]))
-            if end >= text_len:
-                break
-            start += step
+        source_format: SourceFormat = "fountain" if parsed_source is not None else "prose"
+        windows = _text_reader_ranges(
+            source_text,
+            self.config.text_reader_source_unit_max_characters,
+            self.config.text_reader_source_unit_overlap_characters,
+            source_format,
+        )
 
         raw_events: list[ReaderCandidateEvent] = []
         source_units: list[SourceUnit] = []
-        for i, (w_start, w_end, w_text) in enumerate(windows):
+        for i, (w_start, w_end) in enumerate(windows):
             if ensure_not_cancelled:
                 ensure_not_cancelled()
             anchor = SourceAnchor.text(w_start, w_end)
@@ -1201,11 +1476,12 @@ class NarrativeAdaptationService:
             source_units.append(SourceUnit(unit_id=unit_id, source_anchor=anchor))
 
             events = self._read_text_with_refinement(
-                w_text,
+                source_text[w_start:w_end],
                 anchor,
                 ensure_not_cancelled=ensure_not_cancelled,
                 deadline=deadline,
                 source_language=source_language,
+                source_format=source_format,
             )
             raw_events.extend(events)
 
@@ -1214,6 +1490,7 @@ class NarrativeAdaptationService:
             raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
 
         events_by_key: dict[tuple[int, int, str, str], StoryEvent] = {}
+        fountain_evidence: dict[tuple[str, str], list[SourceAnchor]] = defaultdict(list)
         for candidate in raw_events:
             evidence_fingerprint = repr(
                 (
@@ -1225,12 +1502,14 @@ class NarrativeAdaptationService:
                     tuple(candidate.foreshadowing_candidates),
                 )
             )
-            key = (
-                candidate.source_anchor.start,
-                candidate.source_anchor.end,
-                normalize_event_summary_key(candidate.summary),
-                evidence_fingerprint,
-            )
+            summary = normalize_event_summary_key(candidate.summary)
+            anchor = candidate.source_anchor
+            if source_format == "fountain":
+                prior_anchors = fountain_evidence[summary, evidence_fingerprint]
+                if any(prior.start < anchor.end and anchor.start < prior.end for prior in prior_anchors):
+                    continue
+                prior_anchors.append(anchor)
+            key = (anchor.start, anchor.end, summary, evidence_fingerprint)
             if key not in events_by_key:
                 event_id = f"ev_{len(events_by_key) + 1:04d}"
                 events_by_key[key] = StoryEvent(
@@ -1253,6 +1532,8 @@ class NarrativeAdaptationService:
             ensure_not_cancelled,
             deadline,
             source_language=source_language,
+            generation_policy=generation_policy,
+            parsed_source=parsed_source,
         )
 
     def adapt_pdf(
@@ -1262,6 +1543,7 @@ class NarrativeAdaptationService:
         on_progress: Callable[[str, int], None] | None = None,
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
+        generation_policy: GenerationPolicy | None = None,
     ) -> AdaptationResult:
         if ensure_not_cancelled:
             ensure_not_cancelled()
@@ -1308,6 +1590,7 @@ class NarrativeAdaptationService:
             on_progress,
             ensure_not_cancelled,
             deadline,
+            generation_policy=generation_policy,
         )
 
     def _validate_scene_with_tag_fallback(
@@ -1368,6 +1651,9 @@ class NarrativeAdaptationService:
         allow_revision: bool = True,
     ) -> AdaptationResult:
         """初回分析を含む根拠付き照合を行い、必要な場面だけを上限内で改稿する。"""
+        policy_kwargs = (
+            {"generation_policy": adaptation.generation_policy} if adaptation.generation_policy is not None else {}
+        )
         planned_scenes = sorted(adaptation.planned_scenes, key=lambda item: item.scene_number)
         if not planned_scenes:
             return adaptation
@@ -1414,59 +1700,12 @@ class NarrativeAdaptationService:
             return context
 
         def validate_scene_piece(piece: str, plan: PlannedScene) -> None:
-            if combined_speaker_passages(piece, plan.characters):
-                raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
-            validate_generated_fountain_cues(
-                piece,
-                known_source_speakers=plan.characters,
-                strict_speaker_names=True,
-            )
-            parsed = FountainParser.parse(piece)
-            heading_valid, planned_number, clean_heading = FountainParser.parse_scene_heading(plan.heading)
-            if (
-                not heading_valid
-                or planned_number != plan.scene_number
-                or parsed.scene_count() != 1
-                or parsed.scenes[0].scene_number != plan.scene_number
-                or parsed.scenes[0].heading != clean_heading
-            ):
-                raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
-            utterance_text = "\n".join(item.text for item in parsed.all_utterances())
-            validate_text_language(utterance_text, adaptation.source_language)
+            _validate_adapted_scene(piece, plan, adaptation.source_language)
 
-        def validate_issues(
-            plan: PlannedScene,
-            context: SceneContext,
-            issues: list[QualityIssue],
+        def request_verification(
+            plan: PlannedScene, text: str, context: SceneContext, *,
+            stream_progress: Callable[[int], None] | None = None,
         ) -> list[QualityIssue]:
-            allowed_event_ids = set(plan.retained_event_ids) | set(plan.omitted_event_ids)
-            available_anchors = {
-                event.source_anchor.model_dump_json()
-                for event in adaptation.story_events
-                if event.event_id in allowed_event_ids
-            }
-            available_anchors.update(material.source_anchor.model_dump_json() for material in context.source_material)
-            for turning_point in adaptation.story_plan.turning_points:
-                if set(turning_point.event_ids) & allowed_event_ids:
-                    available_anchors.update(anchor.model_dump_json() for anchor in turning_point.evidence)
-            for issue in issues:
-                if (
-                    issue.scene_number != plan.scene_number
-                    or not set(issue.event_ids) <= allowed_event_ids
-                    or not {
-                        anchor.model_dump_json() for anchor in issue.source_anchors
-                    } <= available_anchors
-                ):
-                    raise NarrativeAdaptationError(
-                        "ADAPTATION_VERIFICATION_FAILED",
-                        context={"reason": "invalid_verification_reference", "scene_number": plan.scene_number},
-                    )
-            return issues
-
-        def verify_scene(plan: PlannedScene, text: str) -> list[QualityIssue]:
-            if ensure_not_cancelled:
-                ensure_not_cancelled()
-            context = scene_context_for(plan)
             issues = self.client.verify_scene(
                 plan,
                 text,
@@ -1474,8 +1713,50 @@ class NarrativeAdaptationService:
                 story_plan=adaptation.story_plan,
                 analysis_context=analysis_context,
                 deadline=deadline,
+                **policy_kwargs,
+                **({"on_progress": stream_progress} if stream_progress is not None else {}),
             )
-            return validate_issues(plan, context, issues)
+            return _validate_quality_issue_references(adaptation, plan, context, issues)
+
+        def verify_scene(plan: PlannedScene, text: str) -> list[QualityIssue]:
+            _check_adaptation_active(ensure_not_cancelled, deadline)
+            return request_verification(plan, text, scene_context_for(plan))
+
+        def verify_draft() -> Iterator[list[QualityIssue]]:
+            workers = min(self.config.parallel_verification_scenes, len(planned_scenes))
+            if workers == 1:
+                for plan in planned_scenes:
+                    yield verify_scene(plan, scene_fountains[plan.scene_number])
+                return
+
+            stopped = Event()
+            cancellation_lock = Lock()
+
+            def check_running() -> None:
+                with cancellation_lock:
+                    if stopped.is_set():
+                        raise CancelledError()
+                    _check_adaptation_active(ensure_not_cancelled, deadline)
+
+            def verify_snapshot(plan: PlannedScene, text: str, context: SceneContext) -> list[QualityIssue]:
+                check_running()
+                issues = request_verification(plan, text, context, stream_progress=lambda _: check_running())
+                check_running()
+                return issues
+
+            # Each request sees the same unrevised draft; only the caller builds contexts and applies results.
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scene-verification") as pool:
+                for batch in batched(planned_scenes, workers):
+                    check_running()
+                    snapshots = [(plan, scene_fountains[plan.scene_number], scene_context_for(plan)) for plan in batch]
+                    futures = [pool.submit(verify_snapshot, *snapshot) for snapshot in snapshots]
+                    done, _ = wait(futures, return_when=FIRST_EXCEPTION)
+                    for future in futures:
+                        if future in done and future.exception() is not None:
+                            stopped.set()
+                            future.result()
+                    check_running()
+                    yield from (future.result() for future in futures)
 
         def log_verification_decision(
             level: int, reason: str, scene_number: int, issues: Sequence[QualityIssue],
@@ -1496,8 +1777,7 @@ class NarrativeAdaptationService:
             )
 
         initial_issues: dict[int, list[QualityIssue]] = {}
-        for index, plan in enumerate(planned_scenes, start=1):
-            issues = verify_scene(plan, scene_fountains[plan.scene_number])
+        for index, (plan, issues) in enumerate(zip(planned_scenes, verify_draft(), strict=True), start=1):
             if issues:
                 initial_issues[plan.scene_number] = issues
             if on_progress:
@@ -1539,29 +1819,40 @@ class NarrativeAdaptationService:
                     ensure_not_cancelled()
                 reserve_revision(plan.scene_number, pending_issues)
                 context = scene_context_for(plan)
-                revised_text = self.client.revise_scene(
-                    plan,
-                    context,
-                    current_text,
-                    pending_issues,
-                    adaptation.story_plan,
-                    analysis_context=analysis_context,
-                    deadline=deadline,
-                    source_language=adaptation.source_language,
-                )
+                revised_text = current_text
                 try:
+                    revised_text = self.client.revise_scene(
+                        plan,
+                        context,
+                        current_text,
+                        pending_issues,
+                        adaptation.story_plan,
+                        analysis_context=analysis_context,
+                        deadline=deadline,
+                        source_language=adaptation.source_language,
+                        **policy_kwargs,
+                    )
+                    revised_text = _assemble_generated_scene(revised_text, plan)
                     revised_text = self._validate_scene_with_tag_fallback(
                         revised_text, plan, validate_scene_piece, revision_count[plan.scene_number],
                         ensure_not_cancelled,
                     )
-                except (GeneratedFountainCueError, NarrativeAdaptationError, ContentLanguageMismatch) as exc:
+                except (GeneratedFountainCueError, GeneratedSceneStructureError, ContentLanguageMismatch) as exc:
+                    if ensure_not_cancelled:
+                        ensure_not_cancelled()
                     if revision_count[plan.scene_number] >= self.config.scene_regeneration_max_retries:
-                        if isinstance(exc, NarrativeAdaptationError):
-                            raise NarrativeAdaptationError.scene_failure(
-                                "scene_structure_invalid", plan.scene_number, revision_count[plan.scene_number],
+                        if isinstance(exc, GeneratedSceneStructureError):
+                            raise _scene_structure_failure(
+                                exc, plan.scene_number, revision_count[plan.scene_number],
                                 self.config.scene_regeneration_max_retries,
                             ) from exc
                         raise
+                    if isinstance(exc, GeneratedSceneStructureError) and exc.reason in _SCENE_RESPONSE_FAILURES:
+                        logger.info(
+                            "Generated scene revision response invalid; scene_number=%d reason=%s revision_count=%d",
+                            plan.scene_number, exc.reason, revision_count[plan.scene_number],
+                        )
+                        continue
                     event_ids = plan.retained_event_ids[:1]
                     source_anchors = [item.source_anchor for item in context.source_material[:1]]
                     if not event_ids and not source_anchors:
@@ -1659,6 +1950,125 @@ class NarrativeAdaptationService:
             revision_count=dict(revision_count),
         )
 
+    def adjust_duration_after_verification(
+        self,
+        adaptation: AdaptationResult,
+        analysis_context: dict[str, object],
+        *,
+        on_progress: Callable[[str, int], None] | None = None,
+        ensure_not_cancelled: Callable[[], None] | None = None,
+        deadline: float | None = None,
+    ) -> AdaptationResult:
+        """Try one local shortening against the verified draft and the shared revision budget."""
+        _check_adaptation_active(ensure_not_cancelled, deadline)
+        policy = adaptation.generation_policy
+        if policy is None or adaptation.duration_revision_attempted or not adaptation.planned_scenes:
+            return adaptation
+        limit = policy.limit
+        estimate = estimate_duration(adaptation.fountain, limit.profile)
+        if estimate.total_ms is None or estimate.total_ms <= limit.max_seconds * 1000:
+            return adaptation
+
+        plans = {plan.scene_number: plan for plan in adaptation.planned_scenes}
+        if adaptation.story_plan is None or plans.keys() != adaptation.scene_fountains.keys():
+            raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
+        estimates = dict(estimate.scene_ms)
+        budgets = {}
+        for number in plans:
+            budget = adaptation.scene_contexts[number].duration_budget
+            if budget is None or number not in estimates:
+                raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
+            budgets[number] = budget
+        available = [
+            number
+            for number in plans
+            if adaptation.revision_count.get(number, 0) < self.config.scene_regeneration_max_retries
+        ]
+        _check_adaptation_active(ensure_not_cancelled, deadline)
+        if not available:
+            return replace(adaptation, duration_reason_codes=("revision_budget_unavailable",))
+
+        number = max(available, key=lambda n: (estimates[n] - budgets[n].max_seconds * 1000, -n))
+        plan = plans[number]
+        revision_count = dict(adaptation.revision_count)
+        revision_count[number] = revision_count.get(number, 0) + 1
+        attempted = replace(adaptation, revision_count=revision_count, duration_revision_attempted=True)
+        fountains = dict(adaptation.scene_fountains)
+        contexts = dict(adaptation.scene_contexts)
+        if on_progress:
+            on_progress("verifying", 0)
+        _check_adaptation_active(ensure_not_cancelled, deadline)
+        def reject_candidate() -> AdaptationResult:
+            _check_adaptation_active(ensure_not_cancelled, deadline)
+            return replace(attempted, duration_reason_codes=("no_safe_improvement",))
+
+        try:
+            candidate = self.client.revise_scene(
+                plan,
+                contexts[number],
+                fountains[number],
+                [],
+                adaptation.story_plan,
+                analysis_context=analysis_context,
+                deadline=deadline,
+                source_language=adaptation.source_language,
+                generation_policy=policy,
+                duration_feedback=SceneDurationFeedback(
+                    number,
+                    budgets[number].max_seconds,
+                    (estimates[number] + 999) // 1000,
+                    limit.max_seconds,
+                    (estimate.total_ms + 999) // 1000,
+                    "shorten",
+                ),
+            )
+            candidate = _assemble_generated_scene(candidate, plan)
+        except GeneratedSceneStructureError:
+            return reject_candidate()
+
+        _check_adaptation_active(ensure_not_cancelled, deadline)
+        try:
+            _validate_adapted_scene(candidate, plan, adaptation.source_language)
+            if not FountainParser.parse(candidate).all_utterances():
+                return reject_candidate()
+        except (GeneratedFountainCueError, ContentLanguageMismatch, NarrativeAdaptationError):
+            return reject_candidate()
+
+        fountains[number] = candidate
+        fountain = "\n".join(fountains[n].strip() for n in sorted(plans)) + "\n"
+        candidate_estimate = estimate_duration(fountain, limit.profile)
+        if candidate_estimate.total_ms is None or candidate_estimate.total_ms >= estimate.total_ms:
+            return reject_candidate()
+
+        affected = {number}
+        for scene_number, scene_plan in sorted(plans.items()):
+            if any(dependency in affected for dependency in scene_plan.dependency_scene_numbers):
+                affected.add(scene_number)
+            if scene_number not in affected:
+                continue
+            context = replace(
+                contexts[scene_number],
+                related_previous_scenes=tuple(
+                    (previous, fountains[previous]) for previous, _ in contexts[scene_number].related_previous_scenes
+                ),
+            )
+            contexts[scene_number] = context
+            _check_adaptation_active(ensure_not_cancelled, deadline)
+            issues = self.client.verify_scene(
+                scene_plan,
+                fountains[scene_number],
+                scene_context=context,
+                story_plan=adaptation.story_plan,
+                analysis_context=analysis_context,
+                deadline=deadline,
+                generation_policy=policy,
+            )
+            _check_adaptation_active(ensure_not_cancelled, deadline)
+            _validate_quality_issue_references(adaptation, scene_plan, context, issues)
+            if any(issue.severity == "major" for issue in issues):
+                return reject_candidate()
+        return replace(attempted, fountain=fountain, scene_fountains=fountains, scene_contexts=contexts)
+
     def _read_text_with_refinement(
         self,
         text_window: str,
@@ -1667,7 +2077,9 @@ class NarrativeAdaptationService:
         ensure_not_cancelled: Callable[[], None] | None,
         deadline: float | None,
         source_language: SourceLanguage = "und",
+        source_format: SourceFormat = "prose",
     ) -> list[ReaderCandidateEvent]:
+        format_kwargs = {"source_format": source_format} if source_format != "prose" else {}
         for attempt in range(1, self.config.reader_refinement_max_attempts + 1):
             if ensure_not_cancelled:
                 ensure_not_cancelled()
@@ -1676,6 +2088,7 @@ class NarrativeAdaptationService:
                 source_anchor,
                 deadline=deadline,
                 source_language=source_language,
+                **format_kwargs,
             )
             if events is None:
                 logger.info(
@@ -1724,6 +2137,8 @@ class NarrativeAdaptationService:
         deadline: float | None,
         *,
         source_language: SourceLanguage = "und",
+        generation_policy: GenerationPolicy | None = None,
+        parsed_source: ParsedScript | None = None,
     ) -> AdaptationResult:
         # 2. Causal Plot Graph
         if ensure_not_cancelled:
@@ -1747,6 +2162,7 @@ class NarrativeAdaptationService:
             if on_progress:
                 on_progress("planning", received)
 
+        policy_kwargs = {"generation_policy": generation_policy} if generation_policy is not None else {}
         narrative_plan = self.client.plan_scenes(
             dag,
             source_context,
@@ -1754,6 +2170,7 @@ class NarrativeAdaptationService:
             on_progress=report_plan_progress,
             deadline=deadline,
             source_language=source_language,
+            **policy_kwargs,
         )
         _validate_narrative_plan(narrative_plan, source_context, story_events, source_character_knowledge)
         planned_scenes = sorted(narrative_plan.planned_scenes, key=lambda scene: scene.scene_number)
@@ -1815,6 +2232,20 @@ class NarrativeAdaptationService:
                 unresolved_foreshadowings=unresolved_foreshadowings,
             )
 
+        if generation_policy is not None:
+            budgets = build_scene_duration_budgets(
+                planned_scenes,
+                generation_policy.limit,
+                source_language,
+                source_sizes=[
+                    _scene_source_size(context, source_context, parsed_source) for context in scene_contexts.values()
+                ],
+            )
+            for budget in budgets:
+                scene_contexts[budget.scene_number] = replace(
+                    scene_contexts[budget.scene_number], generation_policy=generation_policy, duration_budget=budget
+                )
+
         # 4. Writing
         if ensure_not_cancelled:
             ensure_not_cancelled()
@@ -1822,23 +2253,7 @@ class NarrativeAdaptationService:
             on_progress("writing", 0)
 
         def _validate_scene_piece(piece: str, plan: PlannedScene) -> None:
-            validate_generated_fountain_cues(
-                piece,
-                known_source_speakers=plan.characters,
-                strict_speaker_names=True,
-            )
-            parsed = FountainParser.parse(piece)
-            heading_valid, planned_number, clean_heading = FountainParser.parse_scene_heading(plan.heading)
-            if (
-                not heading_valid
-                or planned_number != plan.scene_number
-                or parsed.scene_count() != 1
-                or parsed.scenes[0].scene_number != plan.scene_number
-                or parsed.scenes[0].heading != clean_heading
-            ):
-                raise NarrativeAdaptationError("ADAPTATION_VERIFICATION_FAILED")
-            utterance_text = "\n".join(item.text for item in parsed.all_utterances())
-            validate_text_language(utterance_text, source_language)
+            _validate_adapted_scene(piece, plan, source_language)
 
         regeneration_attempts: defaultdict[int, int] = defaultdict(int)
         scene_plan_by_number = {plan.scene_number: plan for plan in planned_scenes}
@@ -1887,36 +2302,36 @@ class NarrativeAdaptationService:
                 if ensure_not_cancelled:
                     ensure_not_cancelled()
                 context = _scene_context_for(plan)
-                if repair_issues:
-                    piece = self.client.revise_scene(
-                        plan,
-                        context,
-                        piece,
-                        repair_issues,
-                        narrative_plan.story_plan,
-                        deadline=deadline,
-                        source_language=source_language,
-                    )
-                else:
-                    piece = self.client.write_scene(
-                        plan,
-                        context,
-                        deadline=deadline,
-                        source_language=source_language,
-                    )
-                if combined_speaker_passages(piece, plan.characters):
-                    if ensure_not_cancelled:
-                        ensure_not_cancelled()
-                    _reserve_regeneration(plan.scene_number)
-                    piece = self.client.repair_combined_speaker_cues(
-                        plan, context, piece, deadline=deadline, source_language=source_language,
-                    )
-                    if combined_speaker_passages(piece, plan.characters):
-                        raise NarrativeAdaptationError.scene_failure(
-                            "scene_structure_invalid", plan.scene_number, regeneration_attempts[plan.scene_number],
-                            self.config.scene_regeneration_max_retries,
-                        )
                 try:
+                    if repair_issues:
+                        piece = self.client.revise_scene(
+                            plan,
+                            context,
+                            piece,
+                            repair_issues,
+                            narrative_plan.story_plan,
+                            deadline=deadline,
+                            source_language=source_language,
+                            **policy_kwargs,
+                        )
+                    else:
+                        piece = self.client.write_scene(
+                            plan,
+                            context,
+                            deadline=deadline,
+                            source_language=source_language,
+                        )
+                    piece = _assemble_generated_scene(piece, plan)
+                    if not repair_issues and combined_speaker_passages(piece, plan.characters):
+                        if ensure_not_cancelled:
+                            ensure_not_cancelled()
+                        _reserve_regeneration(plan.scene_number)
+                        try:
+                            piece = self.client.repair_combined_speaker_cues(
+                                plan, context, piece, deadline=deadline, source_language=source_language,
+                            )
+                        except ValueError:
+                            logger.info("Generated speaker passage repair invalid; scene_number=%d", plan.scene_number)
                     return self._validate_scene_with_tag_fallback(
                         piece, plan, _validate_scene_piece, regeneration_attempts[plan.scene_number],
                         ensure_not_cancelled,
@@ -1937,7 +2352,10 @@ class NarrativeAdaptationService:
                     if exhausted:
                         raise
                     _reserve_regeneration(plan.scene_number)
-                    if exc.reason in ("missing_speech", "unknown_tag", "cue_without_speech"):
+                    if (
+                        exc.reason in ("missing_speech", "unknown_tag", "cue_without_speech")
+                        or regeneration_attempts[plan.scene_number] > 1
+                    ):
                         event_ids = plan.retained_event_ids[:1]
                         source_anchors = [material.source_anchor for material in context.source_material[:1]]
                         if not event_ids and not source_anchors:
@@ -1969,7 +2387,7 @@ class NarrativeAdaptationService:
                                 "listener reactions, and their order. The repaired scene must retain at least one "
                                 "source-grounded spoken or narrated utterance; never return a heading-only scene."
                             )
-                        else:
+                        elif exc.reason == "missing_speech":
                             description = (
                                 "Generated Fountain contains missing_speech: missing text or a tag-only utterance."
                             )
@@ -1977,6 +2395,16 @@ class NarrativeAdaptationService:
                                 "Repair only the invalid utterance. Keep all valid dialogue. "
                                 "Narrate nonverbal behavior or attach a vocal tag to an existing spoken turn; "
                                 "every retained cue must have source-grounded spoken text."
+                            )
+                        else:
+                            description = (
+                                f"Generated Fountain contains {exc.reason} at line_number={exc.line_number}."
+                            )
+                            revision_direction = (
+                                "Repair the reported speaker or speech notation at its location. Use only standalone "
+                                "cues for listed speakers or the permitted narrator. Keep valid dialogue, speaker "
+                                "identities, and their order. Rebuild the affected passage from source evidence "
+                                "wherever the latest rejected scene cannot be repaired in place."
                             )
                         repair_issues = [
                             QualityIssue(
@@ -1992,26 +2420,73 @@ class NarrativeAdaptationService:
                                 revision_direction=revision_direction,
                             )
                         ]
-                except (NarrativeAdaptationError, ContentLanguageMismatch) as exc:
+                except (GeneratedSceneStructureError, ContentLanguageMismatch) as exc:
+                    if ensure_not_cancelled:
+                        ensure_not_cancelled()
                     exhausted = regeneration_attempts[plan.scene_number] >= self.config.scene_regeneration_max_retries
+                    reason = exc.reason if isinstance(exc, GeneratedSceneStructureError) else type(exc).__name__
+                    parsed_scene_count = (
+                        (exc.context or {}).get("parsed_scene_count")
+                        if isinstance(exc, GeneratedSceneStructureError) else None
+                    )
                     logger.log(
                         logging.WARNING if exhausted else logging.INFO,
-                        "Generated scene validation failed; %s scene_number=%d validation_error=%s "
-                        "attempt_count=%d max_attempts=%d",
+                        "Generated scene validation failed; %s scene_number=%d reason=%s "
+                        "attempt_count=%d max_attempts=%d parsed_scene_count=%s",
                         "attempts exhausted" if exhausted else "regenerating",
                         plan.scene_number,
-                        type(exc).__name__,
+                        reason,
                         regeneration_attempts[plan.scene_number] + 1,
                         self.config.scene_regeneration_max_attempts,
+                        parsed_scene_count,
                     )
                     if exhausted:
-                        if isinstance(exc, NarrativeAdaptationError):
-                            raise NarrativeAdaptationError.scene_failure(
-                                "scene_structure_invalid", plan.scene_number,
-                                regeneration_attempts[plan.scene_number], self.config.scene_regeneration_max_retries,
+                        if isinstance(exc, GeneratedSceneStructureError):
+                            raise _scene_structure_failure(
+                                exc, plan.scene_number, regeneration_attempts[plan.scene_number],
+                                self.config.scene_regeneration_max_retries,
                             ) from exc
                         raise
                     _reserve_regeneration(plan.scene_number)
+                    if isinstance(exc, GeneratedSceneStructureError):
+                        description = f"Generated Fountain failed structural validation: {reason}."
+                        if parsed_scene_count is not None:
+                            description += f" Parsed scene count: {parsed_scene_count}."
+                        direction = (
+                            "Return only the Fountain body belonging to planned_scene. Start with a standalone "
+                            "@speaker cue and omit all scene headings and numbers. Keep source-grounded dialogue "
+                            "and narration belonging to this scene in their original order."
+                        )
+                        if reason == "combined_speaker_cue":
+                            direction += (
+                                " Use one listed character per cue. Separate merged turns using source "
+                                "evidence. For shared speech, use source-grounded narrator attribution."
+                            )
+                        if reason in _SCENE_RESPONSE_FAILURES:
+                            piece = ""
+                            direction += (
+                                " The previous response had no usable Fountain body. Rebuild from the adopted "
+                                "scene plan and source evidence, and fill the fountain_body JSON field."
+                            )
+                        if regeneration_attempts[plan.scene_number] > 1:
+                            direction += (
+                                " The earlier repair failed. Rebuild the scene from its adopted plan and source "
+                                "evidence wherever the latest rejected scene cannot be repaired in place."
+                            )
+                        repair_issues = [
+                            QualityIssue(
+                                scene_number=plan.scene_number,
+                                issue_type="fountain_invalid",
+                                severity="major",
+                                event_ids=plan.retained_event_ids[:1],
+                                source_anchors=[material.source_anchor for material in context.source_material[:1]],
+                                preservation_condition=(
+                                    "Keep source-grounded events and valid speech for the planned scene."
+                                ),
+                                description=description,
+                                revision_direction=direction,
+                            )
+                        ]
 
         for plan in planned_scenes:
             if ensure_not_cancelled:
@@ -2030,4 +2505,6 @@ class NarrativeAdaptationService:
             scene_fountains=dict(scene_fountains),
             revision_count={plan.scene_number: regeneration_attempts[plan.scene_number] for plan in planned_scenes},
             source_language=source_language,
+            generation_policy=generation_policy,
+            generation_notes=tuple(narrative_plan.generation_notes),
         )

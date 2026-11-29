@@ -1,12 +1,26 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiClientError } from '@/api/client'
-import { discardImportDraft, importDocument } from '@/api/documents'
+import { discardImportDraft, getImportGenerationOptions, importDocument, shortenDocument } from '@/api/documents'
 import { cancelTask, streamTaskProgress, type TaskProgressCursor } from '@/api/tasks'
 import { createImportSession, isImportTerminal, reduceImportSession, type ImportSession, type ImportSessionAction, type ImportSessionActions } from './import-session'
+
+import { ImportDialog } from './ImportDialog'
+import { ShorteningDialog } from './ShorteningDialog'
+import {
+  generationInstructionsValid, importFileProblem, isJsonImportFile, normalizeShorteningTitle, parseDurationMinutes,
+  shorteningSourceProblem,
+  type GenerationComposer, type GenerationOperation,
+} from './generation-input'
 
 const ImportContext = createContext<{ session: ImportSession; actions: ImportSessionActions } | undefined>(undefined)
 export function ImportSessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState(createImportSession)
+  const [composer, setComposerState] = useState<GenerationComposer>()
+  const composerRef = useRef<GenerationComposer | undefined>(undefined)
+  const setComposer = useCallback((input: GenerationComposer | undefined) => {
+    composerRef.current = input
+    setComposerState(input)
+  }, [])
   // 同じイベント内の開始・consumeも直列化する。本文の編集ストアは持たない。
   const state = useRef(session)
   const generation = useRef(0)
@@ -49,24 +63,107 @@ export function ImportSessionProvider({ children }: { children: ReactNode }) {
       if (!(error instanceof ApiClientError && error.status === 409)) dispatch({ type: 'cancelRejected', operationId })
     } finally { cancelInFlight.current.delete(operationId) }
   }, [dispatch])
+  const begin = useCallback(async (
+    request: () => Promise<{ task_id: string }>, operation: GenerationOperation, limitMinutes?: number,
+  ) => {
+    if (state.current.phase !== 'idle' || composerRef.current) return
+    const operationId = crypto.randomUUID()
+    dispatch({ type: 'start', operationId, startedAt: Date.now(), operation, limitMinutes })
+    cursor.current = { deliveredEventIds: new Set() }
+    try {
+      const accepted = await request()
+      if (!mounted.current || state.current.operationId !== operationId) return
+      dispatch({ type: 'accepted', operationId, taskId: accepted.task_id })
+      void subscribe(operationId, accepted.task_id)
+      if (state.current.cancelIntent) await sendCancel(operationId, accepted.task_id)
+    } catch (error) {
+      const knownRejected = error instanceof ApiClientError && error.status >= 400 && error.status < 500
+      const failure = { kind: 'start' as const, code: error instanceof ApiClientError ? error.code : 'IMPORT_FAILED' }
+      if (knownRejected) dispatch({ type: 'taskFailed', operationId, failure, finishedAt: Date.now() })
+      else dispatch({ type: 'disconnected', operationId, failure })
+    }
+  }, [dispatch, sendCancel, subscribe])
+
+  const loadOptions = useCallback(async (id: string) => {
+    try {
+      const options = await getImportGenerationOptions()
+      const current = composerRef.current
+      if (!mounted.current || current?.id !== id) return
+      setComposer({
+        ...current,
+        defaults: { status: 'ready', options },
+        limitText: current.kind === 'import' && !current.limitEdited
+          ? String(options.default_max_duration_minutes) : current.limitText,
+      })
+    } catch {
+      const current = composerRef.current
+      if (mounted.current && current?.id === id) setComposer({ ...current, defaults: { status: 'error' } })
+    }
+  }, [setComposer])
+
   const actions = useMemo<ImportSessionActions>(() => ({
-    async start(file) {
-      if (state.current.phase !== 'idle') return
-      const operationId = crypto.randomUUID()
-      dispatch({ type: 'start', operationId, startedAt: Date.now() })
-      cursor.current = { deliveredEventIds: new Set() }
-      try {
-        const accepted = await importDocument(file)
-        if (!mounted.current || state.current.operationId !== operationId) return
-        dispatch({ type: 'accepted', operationId, taskId: accepted.task_id })
-        void subscribe(operationId, accepted.task_id)
-        if (state.current.cancelIntent) await sendCancel(operationId, accepted.task_id)
-      } catch (error) {
-        const knownRejected = error instanceof ApiClientError && error.status >= 400 && error.status < 500
-        const failure = { kind: 'start' as const, code: error instanceof ApiClientError ? error.code : 'IMPORT_FAILED' }
-        if (knownRejected) dispatch({ type: 'taskFailed', operationId, failure, finishedAt: Date.now() })
-        else dispatch({ type: 'disconnected', operationId, failure })
+    start: (file) => begin(() => importDocument(file), 'import'),
+    openImport() {
+      if (state.current.phase !== 'idle') { dispatch({ type: 'show' }); return }
+      if (composerRef.current) return
+      const id = crypto.randomUUID()
+      setComposer({ kind: 'import', id, limitText: '', instructions: '', limitEdited: false, defaults: { status: 'loading' } })
+      void loadOptions(id)
+    },
+    openShortening(snapshot) {
+      if (state.current.phase !== 'idle') { dispatch({ type: 'show' }); return }
+      if (composerRef.current) return
+      const id = crypto.randomUUID()
+      setComposer({ kind: 'shorten', id, snapshot: { ...snapshot }, limitText: '', instructions: '', defaults: { status: 'loading' } })
+      void loadOptions(id)
+    },
+    updateComposer(id, patch) {
+      const current = composerRef.current
+      if (current?.id !== id) return
+      if (current.kind === 'import' && patch.kind === 'import') {
+        setComposer({ ...current, ...patch, limitEdited: current.limitEdited || patch.limitText !== undefined })
+      } else if (current.kind === 'shorten' && patch.kind === 'shorten') {
+        setComposer({ ...current, ...patch })
       }
+    },
+    closeComposer(id) {
+      if (composerRef.current?.id === id) setComposer(undefined)
+    },
+    async retryComposerOptions(id) {
+      const current = composerRef.current
+      if (current?.id !== id || current.defaults.status !== 'error') return
+      setComposer({ ...current, defaults: { status: 'loading' } })
+      await loadOptions(id)
+    },
+    async submitComposer(id) {
+      const current = composerRef.current
+      if (state.current.phase !== 'idle' || current?.id !== id || current.defaults.status !== 'ready') return
+      const options = current.defaults.options
+      const minutes = parseDurationMinutes(current.limitText, options.min_duration_minutes, options.max_duration_minutes)
+      if (current.kind === 'import') {
+        const file = current.file
+        if (!file || importFileProblem(file, options.max_upload_bytes)) return
+        const isJson = isJsonImportFile(file)
+        const instructions = isJson ? '' : current.instructions
+        if (!isJson && (minutes === undefined
+          || !generationInstructionsValid(instructions, options.max_instructions_characters))) return
+        const maxDurationMinutes = isJson ? undefined : minutes
+        const requestOptions = instructions.trim() ? { maxDurationMinutes, instructions } : { maxDurationMinutes }
+        setComposer(undefined)
+        await begin(() => importDocument(file, undefined, requestOptions), 'import', maxDurationMinutes)
+        return
+      }
+      if (minutes === undefined) return
+      const { snapshot, instructions } = current
+      const title = normalizeShorteningTitle(snapshot.title)
+      if (!title || shorteningSourceProblem(snapshot.sourceFountain, options)
+        || !generationInstructionsValid(instructions, options.max_instructions_characters)) return
+      setComposer(undefined)
+      await begin(
+        () => shortenDocument({ ...snapshot, title }, { targetDurationMinutes: minutes, instructions }),
+        'shorten',
+        minutes,
+      )
     },
     show: () => dispatch({ type: 'show' }),
     hide: () => dispatch({ type: 'hide' }),
@@ -102,8 +199,14 @@ export function ImportSessionProvider({ children }: { children: ReactNode }) {
       return succeeded
     },
     acknowledgeTerminal() { if (state.current.operationId) dispatch({ type: 'acknowledge', operationId: state.current.operationId }) },
-  }), [dispatch, sendCancel, subscribe])
-  return <ImportContext.Provider value={{ session, actions }}>{children}</ImportContext.Provider>
+  }), [begin, dispatch, loadOptions, sendCancel, setComposer, subscribe])
+  return (
+    <ImportContext.Provider value={{ session, actions }}>
+      {children}
+      {composer?.kind === 'import' && <ImportDialog key={composer.id} composer={composer} actions={actions} />}
+      {composer?.kind === 'shorten' && <ShorteningDialog key={composer.id} composer={composer} actions={actions} />}
+    </ImportContext.Provider>
+  )
 }
 // oxlint-disable-next-line react/only-export-components -- Providerとhookの公開場所はSpecの内部契約。
 export function useImportSession() {

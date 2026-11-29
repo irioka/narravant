@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
+
 from narravant.core.fountain import FountainParser
 from narravant.db.database import DatabaseManager, DocumentRepository, TaskRepository
+from narravant.domain.import_duration import GenerationDefaults
+from narravant.services.import_duration import make_duration_profile
 from narravant.services.ingestion import (
     ImportDraftStore,
     ImportService,
     validate_import,
 )
-from narravant.services.narrative_adaptation import SourceKind
+from narravant.services.narrative_adaptation import SourceKind, TextSourceClassification
 from narravant.services.tasks import EphemeralTaskEvents, TaskManager
 from narravant.services.vertex_analysis import (
     CONVERSION_PROMPT,
@@ -42,8 +46,8 @@ class StubEmptyAnalyzer:
 
 
 class StubAdapter:
-    def classify_text(self, *_args, **_kwargs) -> SourceKind:
-        return SourceKind.SCREENPLAY
+    def classify_text(self, *_args, **_kwargs) -> TextSourceClassification:
+        return TextSourceClassification(source_type=SourceKind.SCREENPLAY)
 
     def classify_pdf(self, *_args, **_kwargs) -> SourceKind:
         return SourceKind.SCREENPLAY
@@ -63,6 +67,15 @@ def _create_service(analyzer: object) -> tuple[ImportService, TaskManager]:
         ImportDraftStore(3600),
         analyzer,  # type: ignore[arg-type]
         StubAdapter(),  # type: ignore[arg-type]
+        generation_defaults=GenerationDefaults(
+            150,
+            make_duration_profile(
+                scene_pause_ms=3000,
+                speaker_change_pause_ms=1000,
+                narrator_sentence_pause_ms=1000,
+            ),
+        ),
+        shortening_max_source_characters=1_000_000,
         processing_timeout_seconds=60,
         max_size_bytes=1024 * 1024,
         pdf_max_pages=100,
@@ -207,7 +220,7 @@ def test_scene_reviser_receives_draft_source_and_all_quality_issues() -> None:
     analyzer.scene_writing_max_output_tokens = 1000
     requests = []
     analyzer._collect_stream_text = lambda **kwargs: (
-        requests.append(kwargs) or CollectedStream("INT. ROOM - DAY #1#\\n\\n@MAYA\\nI keep the key.", 30, ("STOP",))
+        requests.append(kwargs) or CollectedStream('{"fountain_body":"I keep the key."}', 40, ("STOP",))
     )
     plan = PlannedScene(
         scene_number=1,
@@ -270,7 +283,7 @@ def test_scene_reviser_receives_draft_source_and_all_quality_issues() -> None:
     assert "Keep the reason explicit." in prompt
     assert "Parentheticals are optional" in prompt
     assert "Use only the exact names in planned_scene.characters for character cues" in prompt
-    assert "Use planned_scene.heading verbatim" in prompt
+    assert "The application supplies the heading and number from the plan." in prompt
 
 
 def test_conversion_prompt_replaces_only_plot_irrelevant_minor_roles_with_narration() -> None:
@@ -359,35 +372,15 @@ def test_conversion_normalization_preserves_fullwidth_narrator_direction() -> No
     assert "（自然な語り口で）" not in canonical
 
 
-def test_sanity_check_rejects_script_with_zero_scenes() -> None:
-    """A generated script with 0 scenes must fail sanity check safely."""
-    empty_fountain = "Title: Only Title\n\nJust some raw outline text without scenes.\n"
-    service, tasks = _create_service(StubEmptyAnalyzer(empty_fountain))
-    content = b"Some source content"
-    imported = validate_import(
-        "test.fountain",
-        content,
-        1024 * 1024,
-        pdf_max_pages=10,
-        fdx_max_depth=10,
-        txt_minimum_confidence=0.7,
-    )
-    task_id = service.start("owner-1", imported)
-
-    service.run(task_id, content)
-
-    draft = service.drafts.get(task_id)
-    assert draft is None
-    events = tasks.events_after(task_id, 0)
-    error_event = next((e for e in events if e.event_type == "error"), None)
-    assert error_event is not None
-    assert error_event.payload["code"] == "INVALID_SCRIPT_STRUCTURE"
-
-
-def test_sanity_check_rejects_script_with_zero_utterances() -> None:
-    """A generated script with scene headings but no action/dialogue must fail sanity check."""
-    heading_only_fountain = "Title: Headings Only\n\nINT. ROOM - DAY #1#\n\nEXT. PARK - NIGHT #2#\n"
-    service, tasks = _create_service(StubEmptyAnalyzer(heading_only_fountain))
+@pytest.mark.parametrize(
+    "generated",
+    [
+        pytest.param("Title: Only Title\n\nJust some raw outline text without scenes.\n", id="no-scenes"),
+        pytest.param("Title: Headings Only\n\nINT. ROOM - DAY #1#\n\nEXT. PARK - NIGHT #2#\n", id="no-utterances"),
+    ],
+)
+def test_sanity_check_rejects_scripts_without_scenes_or_utterances(generated: str) -> None:
+    service, tasks = _create_service(StubEmptyAnalyzer(generated))
     content = b"Some source content"
     imported = validate_import(
         "test.fountain",

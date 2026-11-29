@@ -32,8 +32,15 @@ const stopReasons = {
   major_issues_after_revision: 'adaptation.reasons.majorIssuesAfterRevision',
   major_issues_in_final_verification: 'adaptation.reasons.majorIssuesInFinalVerification',
   scene_structure_invalid: 'adaptation.reasons.sceneStructureInvalid',
+  scene_response_invalid: 'adaptation.reasons.sceneResponseInvalid',
+  scene_body_empty: 'adaptation.reasons.sceneBodyEmpty',
+  scene_count_mismatch: 'adaptation.reasons.sceneCountMismatch',
+  scene_number_mismatch: 'adaptation.reasons.sceneNumberMismatch',
+  scene_heading_mismatch: 'adaptation.reasons.sceneHeadingMismatch',
+  combined_speaker_cue: 'adaptation.reasons.combinedSpeakerCue',
   invalid_verification_response: 'adaptation.reasons.invalidVerificationResponse',
   invalid_verification_reference: 'adaptation.reasons.invalidVerificationReference',
+  verification_output_limit: 'adaptation.reasons.verificationOutputLimit',
   output_language_mismatch: 'adaptation.reasons.outputLanguageMismatch',
 } as const
 
@@ -56,13 +63,20 @@ function nonnegativeInteger(value: unknown): value is number {
 export function importTaskRuntimeError(
   t: TFunction<'errors'>,
   error: { code: string; message: string; retryable: boolean; context?: Readonly<Record<string, unknown>> | null },
+  messageOverride?: string,
 ): ImportRuntimeError {
-  const localized = localizeUiError(t, { ...error, context: error.context ?? undefined })
+  const localized = messageOverride
+    ? { title: messageOverride, message: messageOverride }
+    : localizeUiError(t, { ...error, context: error.context ?? undefined })
   const context = error.context
   const reason = context?.reason
   if (typeof reason !== 'string' || !Object.hasOwn(stopReasons, reason)) return localized
 
-  const details = [localized.message, t(stopReasons[reason as keyof typeof stopReasons])]
+  const parsedSceneCount = context?.parsed_scene_count
+  const reasonMessage = reason === 'scene_count_mismatch' && nonnegativeInteger(parsedSceneCount) && parsedSceneCount !== 1
+    ? t(parsedSceneCount === 0 ? 'adaptation.reasons.sceneMissing' : 'adaptation.reasons.extraScenes', { sceneCount: parsedSceneCount })
+    : t(stopReasons[reason as keyof typeof stopReasons])
+  const details = reason === 'verification_output_limit' ? [reasonMessage] : [localized.message, reasonMessage]
   if (nonnegativeInteger(context?.scene_number) && context.scene_number > 0) {
     details.push(t('adaptation.scene', { sceneNumber: context.scene_number }))
   }

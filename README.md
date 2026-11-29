@@ -4,7 +4,7 @@
 
 [日本語](README.ja.md)
 
-Version: **0.8.1** — see [CHANGELOG.md](CHANGELOG.md).
+Version: **0.9.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 NARRAVANT is a lightweight, local-first application that uses AI to turn novels and screenplays into [Fountain](https://fountain.io/) audiobook scripts with **narration, character dialogue, and acting directions**, then reads them aloud with Gemini TTS.
 
@@ -30,7 +30,8 @@ https://github.com/user-attachments/assets/857be910-ec02-4969-8bbf-928e0b68de57
 
 ## Features
 
-- **Audiobook scripts** — Import a novel or screenplay (`.txt`, `.pdf`, `.fountain`, or `.fdx`) to prepare narration, dialogue, and acting directions in Fountain format. Re-import Native JSON to restore a work. Novel adaptation uses source events, character states, foreshadowing, and related scenes.
+- **Audiobook scripts** — Set an estimated playback limit when importing a novel or screenplay (`.txt`, `.pdf`, `.fountain`, or `.fdx`). Optional instructions can guide what the adaptation emphasizes, keeps, or omits. Novel adaptation uses source events, character states, foreshadowing, and related scenes to prepare narration, dialogue, and acting directions in Fountain format. Native JSON restores the saved script with the limit and instructions disabled.
+- **Shortened editions** — Set an estimated playback limit and optionally specify what to keep or omit when generating a shortened edition. The completion dialog shows the estimated duration or explains when it cannot be estimated.
 - **Context-aware performance review** — After import and analysis, review the completed script against the full story context and add short acting directions or inline tags where useful. Preserve spoken text, speakers, and scene order. Playback sends sustained directions through `speechMetadata.style`, supports delivery changes within a turn, and retains all 40 recommended inline tag spellings.
 - **Narrator delivery** — Enter a temporary narrator delivery beside Scene number, then start playback. Local scene directions take precedence. The setting is not saved, and its input and Clear button are disabled during playback. Character dialogue keeps its own delivery.
 - **Lightweight local setup** — One Gemini Developer API key, a local Python service, and a browser UI. SQLite stores your work locally.

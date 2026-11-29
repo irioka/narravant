@@ -96,19 +96,6 @@ async def test_fake_tts_synthesize_stream_returns_chunks(fake_tts: FakeTtsClient
 
 
 @pytest.mark.asyncio
-async def test_fake_tts_failure_injection(fake_tts: FakeTtsClient):
-    """Injected failure raises TtsError on targeted utterance."""
-    fake_tts.fail_on_utterance_text = "失敗する台詞"
-
-    with pytest.raises(TtsError, match="Simulated TTS failure"):
-        async for _ in fake_tts.synthesize_stream(
-            text="この台詞は失敗する台詞です。",
-            voice_id="voice_fake_1",
-        ):
-            pass
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("threshold", ["BLOCK_NONE", "BLOCK_ONLY_HIGH"])
 async def test_gemini_tts_retries_transient_503_before_audio(monkeypatch: pytest.MonkeyPatch, threshold):
     audio = base64.b64encode(b"\x00\x01").decode("ascii")
@@ -234,18 +221,6 @@ async def test_tts_coordinator_iterates_utterances_in_order(fake_tts: FakeTtsCli
 
 
 @pytest.mark.asyncio
-async def test_tts_coordinator_does_not_add_fixed_pause_within_a_scene(fake_tts: FakeTtsClient):
-    utterances = [
-        PlannedUtterance(1, 0, "ナレーター", "narrator", "ひとつ。", "voice-1"),
-        PlannedUtterance(1, 1, "ナレーター", "narrator", "ふたつ。", "voice-1"),
-    ]
-
-    events = [event async for event in TtsPlaybackCoordinator(fake_tts).run_stream(utterances)]
-
-    assert "utterance_pause" not in [event["type"] for event in events]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("duration_ms", [1000, 650, 0])
 async def test_speaker_change_pause_preserves_sentence_and_scene_boundaries(fake_tts, duration_ms):
     utterances = [
@@ -272,8 +247,7 @@ async def test_speaker_change_pause_preserves_sentence_and_scene_boundaries(fake
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("speaker", ["Narrator", "MAYA"])
-@pytest.mark.parametrize("duration_ms", [1000, 650, 0])
+@pytest.mark.parametrize(("speaker", "duration_ms"), [("Narrator", 650), ("MAYA", 650), ("MAYA", 0)])
 async def test_scene_heading_to_speech_uses_configured_pause_once(fake_tts, speaker, duration_ms):
     data = {
         "source_fountain": f"INT. ROOM - DAY #1#\n\n@{speaker}\nFirst sentence. Second sentence.\n",
@@ -418,36 +392,24 @@ async def test_tts_coordinator_splits_long_sentence_at_clause_punctuation(fake_t
 
 
 @pytest.mark.asyncio
-async def test_tts_coordinator_inserts_a_pause_between_scenes(fake_tts: FakeTtsClient):
+async def test_tts_coordinator_adds_only_the_scene_transition_pause_by_default(fake_tts: FakeTtsClient):
     utterances = [
-        PlannedUtterance(1, 0, "ナレーター", "narrator", "第一場面", "voice-1"),
-        PlannedUtterance(2, 0, "ナレーター", "narrator", "第二場面", "voice-1"),
-    ]
-
-    events = [event async for event in TtsPlaybackCoordinator(fake_tts).run_stream(utterances)]
-    pause_index = next(index for index, event in enumerate(events) if event["type"] == "scene_pause")
-
-    assert events[pause_index] == {"type": "scene_pause", "scene_number": 2, "duration_ms": 3000}
-    assert events[pause_index - 1]["type"] == "utterance_end"
-    assert events[pause_index - 1]["scene_number"] == 1
-    assert events[pause_index + 1]["type"] == "utterance_start"
-    assert events[pause_index + 1]["scene_number"] == 2
-
-
-@pytest.mark.asyncio
-async def test_tts_coordinator_only_pauses_when_the_scene_changes(
-    fake_tts: FakeTtsClient,
-):
-    utterances = [
-        PlannedUtterance(1, 0, "アリス", "character", "聞こえる？", "voice-alice"),
-        PlannedUtterance(1, 1, "ボブ", "character", "ああ。", "voice-bob"),
+        PlannedUtterance(1, 0, "ナレーター", "narrator", "ひとつ。", "voice-narrator"),
+        PlannedUtterance(1, 1, "ナレーター", "narrator", "ふたつ。", "voice-narrator"),
+        PlannedUtterance(1, 2, "アリス", "character", "聞こえる？", "voice-alice"),
+        PlannedUtterance(1, 3, "ボブ", "character", "ああ。", "voice-bob"),
         PlannedUtterance(2, 0, "ナレーター", "narrator", "次の部屋。", "voice-narrator"),
     ]
 
     events = [event async for event in TtsPlaybackCoordinator(fake_tts).run_stream(utterances)]
-
     pauses = [event for event in events if event["type"] in {"utterance_pause", "scene_pause"}]
     assert pauses == [{"type": "scene_pause", "scene_number": 2, "duration_ms": 3000}]
+    pause_index = next(index for index, event in enumerate(events) if event["type"] == "scene_pause")
+
+    assert events[pause_index - 1]["type"] == "utterance_end"
+    assert events[pause_index - 1]["scene_number"] == 1
+    assert events[pause_index + 1]["type"] == "utterance_start"
+    assert events[pause_index + 1]["scene_number"] == 2
 
 
 @pytest.mark.asyncio

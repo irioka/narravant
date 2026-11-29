@@ -9,9 +9,11 @@ import {
   discardImportDraft,
   getDocument,
   getVersions,
+  getImportGenerationOptions,
   importDocument,
   reanalyzeImportDraftEmotionArc,
   saveImportDraft,
+  shortenDocument,
   updateDocument,
 } from '@/api/documents'
 import { streamTaskProgress } from '@/api/tasks'
@@ -22,10 +24,11 @@ import { createLocaleRuntime, LocaleProvider } from '@/i18n/LocaleProvider'
 import { AnalysisPage } from './AnalysisPage'
 import { ImportSessionProvider } from './ImportSessionProvider'
 
+import { durationAssumptions, startImportFromDialog, testImportOptions } from './import-test-helpers'
 vi.mock('@/api/documents', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/documents')>(),
   deleteDocument: vi.fn(), discardImportDraft: vi.fn(), getDocument: vi.fn(), getVersions: vi.fn(),
-  importDocument: vi.fn(), reanalyzeImportDraftEmotionArc: vi.fn(), saveImportDraft: vi.fn(), updateDocument: vi.fn(),
+  getImportGenerationOptions: vi.fn(), importDocument: vi.fn(), reanalyzeImportDraftEmotionArc: vi.fn(), saveImportDraft: vi.fn(), shortenDocument: vi.fn(), updateDocument: vi.fn(),
 }))
 vi.mock('@/api/tasks', () => ({ streamTaskProgress: vi.fn(), cancelTask: vi.fn() }))
 vi.mock('./DocumentList', async () => {
@@ -127,17 +130,17 @@ beforeEach(() => {
   vi.mocked(saveImportDraft).mockResolvedValue({ document_id: 'second-import', version_id: 1, expected_version: 1 })
 })
 
+beforeEach(() => vi.mocked(getImportGenerationOptions).mockResolvedValue(testImportOptions))
+
 describe('Import後、Save前の操作', () => {
   it('Import完了が表示中の未保存編集を上書きしない', async () => {
     let complete!: NonNullable<TaskStreamCallbacks['onCompleted']>
     vi.mocked(streamTaskProgress).mockImplementation((_id, callbacks) => new Promise<void>((resolve) => {
       complete = (event) => { callbacks.onCompleted?.(event); resolve() }
     }))
-    const { container, client } = renderPage('/analysis/existing-document')
+    const { client } = renderPage('/analysis/existing-document')
     await screen.findByRole('textbox', { name: '脚本本文' })
-    fireEvent.change(container.querySelector('input[type="file"]')!, {
-      target: { files: [new File(['synthetic input'], 'synthetic.fountain')] },
-    })
+    await startImportFromDialog(new File(['synthetic input'], 'synthetic.fountain'))
     await waitFor(() => expect(complete).toBeTypeOf('function'))
     fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
     const edited = savedDocument.source_fountain + '\n手元の合成編集。'
@@ -153,12 +156,10 @@ describe('Import後、Save前の操作', () => {
     vi.mocked(streamTaskProgress).mockImplementation(async (_taskId, callbacks) => {
       await callbacks.onCompleted?.({ import_draft: nativeDraft } as never)
     })
-    const { container, client } = renderPage('/analysis/existing-document')
+    const { client } = renderPage('/analysis/existing-document')
 
     await screen.findByRole('textbox', { name: '脚本本文' })
-    fireEvent.change(container.querySelector('#analysis-document-import')!, {
-      target: { files: [new File(['synthetic native'], 'synthetic.native.json', { type: 'application/json' })] },
-    })
+    await startImportFromDialog(new File(['synthetic native'], 'synthetic.native.json', { type: 'application/json' }))
 
     fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
     await waitFor(() => expect(screen.getByRole('textbox', { name: '脚本本文' })).toHaveValue(nativeDraft.source_fountain))
@@ -187,18 +188,14 @@ describe('Import後、Save前の操作', () => {
         document_id: 'second-import', version_id: 1, reanalysis: { emotion_arc: updatedArc },
       } as never)
     })
-    const { container, client } = renderPage('/analysis/new')
+    const { client } = renderPage('/analysis/new')
 
-    fireEvent.change(container.querySelector('input[type="file"]')!, {
-      target: { files: [new File(['first synthetic'], 'first.fountain')] },
-    })
+    await startImportFromDialog(new File(['first synthetic'], 'first.fountain'))
     fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
     await waitFor(() => expect(screen.getByRole('textbox', { name: '脚本本文' })).toHaveValue(firstDraft.source_fountain))
     expect(screen.getByRole('button', { name: '文書の取り込み' })).toBeEnabled()
 
-    fireEvent.change(container.querySelector('#analysis-document-import')!, {
-      target: { files: [new File(['second synthetic'], 'second.fountain')] },
-    })
+    await startImportFromDialog(new File(['second synthetic'], 'second.fountain'))
     fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
     fireEvent.click(await screen.findByRole('button', { name: '破棄して結果を開く' }))
     await waitFor(() => expect(screen.getByRole('textbox', { name: '脚本本文' })).toHaveValue(secondDraft.source_fountain))
@@ -268,4 +265,86 @@ describe('Import後、Save前の操作', () => {
     expect(screen.getByTestId('document-list-sort')).toHaveAttribute('data-sort', 'title:asc')
     client.clear()
   })
+})
+
+it('keeps the unsaved source until the shortened result is opened and saves only the new draft', async () => {
+  const source = importedDraft('original-draft', 'Original', 'Title: Original\n\n.灯台 #1#\n\n@ALICE\nThe box reads ١.')
+  const shortened = {
+    ...importedDraft('shortened-draft', 'Shortened', 'Title: Shortened\n\n灯台 #1#\n\n@ALICE\nThe box reads ١.'),
+    generation_report: {
+      operation: 'shorten', status: 'unavailable', limit_seconds: 180, estimated_seconds: null,
+      profile_id: 'reading-v1', reason_codes: ['estimate_unavailable'], notes: [], assumptions: durationAssumptions,
+    },
+  }
+  vi.mocked(importDocument).mockResolvedValue({ task_id: 'source-task', task_type: 'document_import', status: 'queued' })
+  vi.mocked(shortenDocument).mockResolvedValue({ task_id: 'short-task', task_type: 'document_shortening', status: 'queued' })
+  vi.mocked(streamTaskProgress).mockImplementation(async (taskId, cb) => {
+    cb.onCompleted?.({ import_draft: taskId === 'source-task' ? source : shortened } as never)
+  })
+  vi.mocked(discardImportDraft).mockResolvedValue(undefined)
+  vi.mocked(saveImportDraft).mockResolvedValue({ document_id: 'shortened-draft', version_id: 1, expected_version: 1 })
+  vi.mocked(getDocument).mockResolvedValue({
+    ...savedDocument,
+    ...importedDraft('shortened-draft', 'Shortened', shortened.source_fountain),
+    expected_version: 1,
+  })
+  const { client } = renderPage('/analysis/new')
+
+  await startImportFromDialog(new File(['synthetic'], 'original.fountain'))
+  fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
+  const editor = await screen.findByRole('textbox', { name: '脚本本文' })
+  const edited = source.source_fountain + '\nAn unsaved edit.'
+  fireEvent.change(editor, { target: { value: edited } })
+  fireEvent.click(screen.getByRole('button', { name: '短縮版を生成' }))
+  fireEvent.change(await screen.findByRole('textbox', { name: '目標時間（分）' }), { target: { value: '3' } })
+  await waitFor(() => expect(screen.getByRole('button', { name: '生成' })).toBeEnabled())
+  fireEvent.click(screen.getByRole('button', { name: '生成' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('再生時間を推定できません。')
+  expect(screen.getByText('推定器で計算できない発話が脚本に含まれています。')).toBeVisible()
+  expect(shortenDocument).toHaveBeenCalledWith(
+    { sourceKey: 'source-task', title: 'Original', sourceFountain: edited },
+    { targetDurationMinutes: 3, instructions: '' },
+  )
+  expect(editor).toHaveValue(edited)
+  expect(discardImportDraft).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: '結果を開く' }))
+  expect(await screen.findByText(/現在の未保存ドキュメントは破棄されます/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '編集に戻る' }))
+  expect(discardImportDraft).not.toHaveBeenCalled()
+  expect(editor).toHaveValue(edited)
+  fireEvent.click(screen.getByRole('button', { name: '短縮版を生成: 完了' }))
+  fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
+  fireEvent.click(await screen.findByRole('button', { name: '破棄して結果を開く' }))
+  await waitFor(() => expect(screen.getByRole('textbox', { name: '脚本本文' })).toHaveValue(shortened.source_fountain))
+  expect(discardImportDraft).toHaveBeenCalledExactlyOnceWith('source-task')
+  expect(saveImportDraft).not.toHaveBeenCalled()
+
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  expect(await screen.findByRole('textbox', { name: 'ドキュメントのタイトル' })).toHaveValue('Shortened')
+  fireEvent.click(screen.getAllByRole('button', { name: '保存' }).at(-1)!)
+  await waitFor(() => expect(saveImportDraft).toHaveBeenCalledTimes(1))
+  expect(saveImportDraft).toHaveBeenCalledWith('short-task', expect.objectContaining({ title: 'Shortened' }))
+  expect(vi.mocked(saveImportDraft).mock.calls[0][1]).not.toHaveProperty('generation_report')
+  expect(updateDocument).not.toHaveBeenCalled()
+  await waitFor(() => expect(getDocument).toHaveBeenCalledWith('shortened-draft'))
+  const createObjectURL = vi.fn((_blob: Blob) => 'blob:shortened-export')
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = createObjectURL
+    static revokeObjectURL = vi.fn()
+  })
+  const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+  try {
+    fireEvent.click(await screen.findByRole('button', { name: '書き出し' }))
+    const native = await screen.findByRole('button', { name: /Native JSON/ })
+    expect(native).toBeEnabled()
+    fireEvent.click(native)
+    expect(createObjectURL).toHaveBeenCalledTimes(1)
+    const exported = await createObjectURL.mock.calls[0][0].text()
+    expect(exported).toContain('١')
+    expect(exported).not.toContain('generation_report')
+  } finally {
+    anchorClick.mockRestore()
+    vi.unstubAllGlobals()
+  }
+  client.clear()
 })

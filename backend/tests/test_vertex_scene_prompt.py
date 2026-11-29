@@ -10,6 +10,7 @@ from narravant.core.content_language import source_language_instruction
 from narravant.services.narrative_adaptation import (
     CharacterKnowledge,
     ForeshadowingPlan,
+    GeneratedSceneStructureError,
     PlannedScene,
     ResolvedSourceMaterial,
     SceneContext,
@@ -17,6 +18,88 @@ from narravant.services.narrative_adaptation import (
     StoryEvent,
 )
 from narravant.services.vertex_analysis import CollectedStream, VertexDocumentAnalyzer
+
+
+@pytest.mark.parametrize("instructions", ["", "Keep Maya's line."])
+def test_import_model_requests_keep_baseline_or_carry_the_adopted_plan(monkeypatch, instructions):
+    from pathlib import Path
+
+    from narravant.core.settings import Settings
+    from narravant.domain.import_duration import GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit, make_duration_profile
+    from narravant.services.narrative_adaptation import CausalPlotGraph, SourceContext, SourceUnit
+
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("SQLITE_DB_PATH", "runtime/test.sqlite3")
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    settings = Settings.load(Path(__file__).resolve().parents[1])
+    analyzer = VertexDocumentAnalyzer(settings)
+    profile = make_duration_profile(
+        scene_pause_ms=settings.playback_scene_pause_duration_ms,
+        speaker_change_pause_ms=settings.playback_speaker_change_pause_duration_ms,
+        narrator_sentence_pause_ms=settings.playback_narrator_sentence_pause_duration_ms,
+    )
+    limit = make_duration_limit(settings.file_import_default_max_duration_minutes, profile)
+    policy = GenerationPolicy("import", limit, instructions)
+    source = "Maya found the key."
+    anchor = SourceAnchor.text(0, len(source))
+    unit = SourceUnit(unit_id="unit1", source_anchor=anchor)
+    event = StoryEvent(event_id="event1", summary=source, source_anchor=anchor)
+    plan = PlannedScene(
+        scene_number=1, heading="INT. ROOM #1#", source_unit_ids=["unit1"], retained_event_ids=["event1"],
+        purpose="Find the key.", characters=["MAYA"], causal_notes="Maya can now open the door.",
+    )
+    context = SceneContext(
+        scene_number=1, source_unit_ids=("unit1",), retained_events=(event,),
+        source_material=(ResolvedSourceMaterial(anchor, source),), generation_policy=policy,
+    )
+    scene = f"{plan.heading}\n\n@MAYA\nI found the key."
+    captured = []
+    prompts = {}
+
+    class RequestCaptured(Exception):
+        pass
+
+    def capture(**kwargs):
+        operation = kwargs["operation"]
+        prompts[operation] = kwargs["contents"]
+        config = analyzer._request_config(kwargs.get("config"), kwargs["max_output_tokens"], operation=operation)
+        captured.append((
+            operation,
+            settings.resolve_gemini_operation(operation).model,
+            config["thinking_config"]["thinking_level"],
+            config["max_output_tokens"],
+        ))
+        raise RequestCaptured
+
+    analyzer._collect_stream_text = capture
+    with pytest.raises(RequestCaptured):
+        analyzer.plan_scenes(
+            CausalPlotGraph(events=[event], edges=[]), SourceContext.from_text(source, [unit]), (),
+            source_language="en", generation_policy=policy,
+        )
+    with pytest.raises(RequestCaptured):
+        analyzer.write_scene(plan, context, source_language="en")
+    with pytest.raises(RequestCaptured):
+        analyzer.verify_scene(plan, scene, scene_context=context, generation_policy=policy)
+    with pytest.raises(RequestCaptured):
+        analyzer.revise_scene(plan, context, scene, [], source_language="en", generation_policy=policy)
+
+    assert captured == [
+        ("plan_scenes", "gemini-3.8-flash", "HIGH", 65536),
+        ("write_scene", "gemini-3.8-flash", "MEDIUM", 16384),
+        ("verify_scene", "gemini-3.8-flash", "MEDIUM", 65536),
+        ("revise_scene", "gemini-3.8-flash", "MEDIUM", 16384),
+    ]
+    if instructions:
+        assert all(instructions in prompt for prompt in prompts.values())
+        assert "trade-offs established by the adopted plan" in prompts["plan_scenes"]
+        for operation in ("write_scene", "verify_scene", "revise_scene"):
+            assert "exact wording and speaker" in prompts[operation]
+        return
+
+    assert "Return generation_notes as an empty array." in prompts["plan_scenes"]
+    assert all('"content_requests": ""' in prompt for prompt in prompts.values())
 
 
 @pytest.mark.parametrize(
@@ -86,7 +169,7 @@ def test_scene_writer_requests_adaptation_in_fresh_wording(language):
 
     def collect(**kwargs):
         requests.append(kwargs)
-        return CollectedStream("INT. ROOM - DAY #1#\\n\\n@MAYA\\nWe can leave now.", 50, ("STOP",))
+        return CollectedStream('{"fountain_body":"We can leave now."}', 40, ("STOP",))
 
     analyzer._collect_stream_text = collect
     plan = PlannedScene(
@@ -116,7 +199,7 @@ def test_scene_writer_requests_adaptation_in_fresh_wording(language):
     assert source_language_instruction(language) in prompt
     assert "Never append dialogue, action, or a description to a cue line" in prompt
     assert "Use only the exact names in planned_scene.characters for character cues" in prompt
-    assert "Use planned_scene.heading verbatim" in prompt
+    assert "The application supplies the heading and number from the plan." in prompt
     assert "Parentheticals are optional" in prompt
     assert "Never output an utterance made only of tags" in prompt
     assert "Do not add the same direction to every turn" in prompt
@@ -130,14 +213,50 @@ def test_scene_writer_requests_adaptation_in_fresh_wording(language):
     assert "Preserve who said what and the meaning of their shared words" in prompt
     assert "Preserve any existing listener note or pipe reaction" in prompt
     assert requests[0]["processing_deadline"] == 123.0
-    assert result.startswith("INT.")
+    assert requests[0]["config"]["response_mime_type"] == "application/json"
+    assert requests[0]["config"]["response_json_schema"]["required"] == ["fountain_body"]
+    assert result == "INT. ROOM - DAY #1#\n\nWe can leave now."
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ('{"fountain_body":"```fountain\\n@MAYA\\nWe can leave now.\\n```"}', "@MAYA\nWe can leave now."),
+        ('{"fountain_body":"Title: Synthetic\\n@MAYA\\nWe can leave now."}', "scene_response_invalid"),
+        ('{"fountain_body":"  \\n "}', "scene_body_empty"),
+        ("Synthetic private invalid response", "scene_response_invalid"),
+    ],
+)
+def test_scene_revision_reads_structured_body_or_reports_safe_reason(response, expected):
+    analyzer = object.__new__(VertexDocumentAnalyzer)
+    analyzer.scene_writing_max_output_tokens = 1000
+    requests = []
+    analyzer._collect_stream_text = lambda **kwargs: (
+        requests.append(kwargs) or CollectedStream(response, len(response), ("STOP",))
+    )
+    plan = PlannedScene(
+        scene_number=1, heading="INT. ROOM #1#", source_unit_ids=["unit1"],
+        retained_event_ids=["event1"], purpose="Leave", characters=["MAYA"], causal_notes="The room is unsafe.",
+    )
+    context = SceneContext(1, ("unit1",), (), ())
+
+    if expected.startswith("scene_"):
+        with pytest.raises(GeneratedSceneStructureError) as caught:
+            analyzer.revise_scene(plan, context, "", [])
+        assert caught.value.reason == expected and response not in str(caught.value)
+    else:
+        assert analyzer.revise_scene(plan, context, "", []) == f"{plan.heading}\n\n{expected}"
+    assert len(requests) == 1
+    assert requests[0]["config"]["response_mime_type"] == "application/json"
 
 
 def test_scene_writer_includes_resolved_original_source_material():
     analyzer = object.__new__(VertexDocumentAnalyzer)
     analyzer.scene_writing_max_output_tokens = 1000
     requests = []
-    analyzer._collect_stream_text = lambda **kwargs: (requests.append(kwargs) or CollectedStream("scene", 5, ("STOP",)))
+    analyzer._collect_stream_text = lambda **kwargs: (
+        requests.append(kwargs) or CollectedStream('{"fountain_body":"Synthetic narration."}', 40, ("STOP",))
+    )
     source_text = "合成原文: ミナは青い鍵を古い歌集の後ろに隠した。"
     anchor = SourceAnchor.text(0, len(source_text))
     retained_event = StoryEvent(
@@ -190,7 +309,9 @@ def test_scene_writer_keeps_long_distance_preceding_context():
     analyzer = object.__new__(VertexDocumentAnalyzer)
     analyzer.scene_writing_max_output_tokens = 1000
     requests = []
-    analyzer._collect_stream_text = lambda **kwargs: (requests.append(kwargs) or CollectedStream("scene", 5, ("STOP",)))
+    analyzer._collect_stream_text = lambda **kwargs: (
+        requests.append(kwargs) or CollectedStream('{"fountain_body":"Synthetic narration."}', 40, ("STOP",))
+    )
     scene_context = SceneContext(
         scene_number=5,
         source_unit_ids=("unit1",),
@@ -222,7 +343,9 @@ def test_scene_writer_attaches_original_pdf_pages_as_untrusted_parts():
     analyzer = object.__new__(VertexDocumentAnalyzer)
     analyzer.scene_writing_max_output_tokens = 1000
     requests = []
-    analyzer._collect_stream_text = lambda **kwargs: (requests.append(kwargs) or CollectedStream("scene", 5, ("STOP",)))
+    analyzer._collect_stream_text = lambda **kwargs: (
+        requests.append(kwargs) or CollectedStream('{"fountain_body":"Synthetic narration."}', 40, ("STOP",))
+    )
     pdf_bytes = b"%PDF-synthetic-scene-source"
     context = SceneContext(
         scene_number=1,

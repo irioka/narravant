@@ -6,6 +6,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from io import BytesIO
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -18,10 +19,12 @@ from narravant.services.narrative_adaptation import (
     CausalEdge,
     CausalPlotGraph,
     CharacterKnowledge,
+    GeneratedSceneStructureError,
     MergedPdfReaderData,
     NarrativeAdaptationConfig,
     NarrativeAdaptationError,
     NarrativeAdaptationService,
+    NarrativeAdaptationTimeout,
     NarrativePlan,
     PdfPageWindow,
     PdfWindowClassification,
@@ -38,6 +41,7 @@ from narravant.services.narrative_adaptation import (
     SourceUnit,
     StoryEvent,
     StoryPlan,
+    TextSourceClassification,
     aggregate_pdf_classifications,
     build_causal_dag,
     merge_pdf_reader_candidates,
@@ -195,15 +199,20 @@ class FakeNarrativeClient:
         self.verified_scenes: list[int] = []
         self.verified_analysis_contexts: list[dict[str, object]] = []
         self.read_languages: list[str] = []
+        self.read_windows = []
+        self.plan_policies = []
+        self.verification_policies = []
+        self.revision_policies = []
+        self.duration_feedback = []
         self.plan_languages: list[str] = []
         self.write_languages: list[str] = []
         self.written_contexts: dict[int, object] = {}
         self.invalid_source_unit_reference = False
 
-    def classify_text_source(self, text: str, on_progress=None, deadline=None) -> SourceKind:
+    def classify_text_source(self, text: str, on_progress=None, deadline=None) -> TextSourceClassification:
         if on_progress:
             on_progress(42)
-        return SourceKind.NARRATIVE_PROSE
+        return TextSourceClassification(source_type=SourceKind.NARRATIVE_PROSE, source_title="合成題名")
 
     def classify_pdf_window(self, window: PdfPageWindow, on_progress=None, deadline=None) -> PdfWindowClassification:
         if on_progress:
@@ -218,7 +227,9 @@ class FakeNarrativeClient:
         deadline=None,
         *,
         source_language="und",
+        source_format="prose",
     ) -> list[ReaderCandidateEvent]:
+        self.read_windows.append((text_window, source_anchor, source_format))
         self.read_languages.append(source_language)
         start = source_anchor.start
         end = source_anchor.end
@@ -284,7 +295,9 @@ class FakeNarrativeClient:
         deadline=None,
         *,
         source_language="und",
+        generation_policy=None,
     ) -> NarrativePlan:
+        self.plan_policies.append(generation_policy)
         self.plan_languages.append(source_language)
         first_event = dag.events[0]
         turning_points = [
@@ -409,7 +422,9 @@ class FakeNarrativeClient:
         analysis_context: dict[str, object] | None = None,
         on_progress=None,
         deadline=None,
+        generation_policy=None,
     ) -> list[QualityIssue]:
+        self.verification_policies.append(generation_policy)
         self.verified_scenes.append(scene_plan.scene_number)
         self.verified_analysis_contexts.append(analysis_context or {})
         batches = self.issue_batches.get(scene_plan.scene_number)
@@ -438,7 +453,11 @@ class FakeNarrativeClient:
         on_progress=None,
         deadline=None,
         source_language="und",
+        generation_policy=None,
+        duration_feedback=None,
     ) -> str:
+        self.revision_policies.append(generation_policy)
+        self.duration_feedback.append(duration_feedback)
         self.verified_analysis_contexts.append(analysis_context or {})
         self.revision_requests.append(
             (scene_plan.scene_number, scene_text, tuple(issues), scene_context, story_plan)
@@ -482,6 +501,84 @@ def _verify_adaptation(service: NarrativeAdaptationService, result: AdaptationRe
         {"metadata": {"title": "Synthetic analysis"}},
         ensure_not_cancelled=lambda: None,
     )
+
+
+@pytest.mark.parametrize("allow_revision", [True, False])
+def test_scene_verification_overlaps_requests_and_applies_results_in_scene_order(allow_revision):
+    client = FakeNarrativeClient()
+    config = _make_test_config().model_copy(update={"parallel_verification_scenes": 2})
+    service = NarrativeAdaptationService(client, config)
+    adaptation = service.adapt_text("合成小説")
+    verify = client.verify_scene
+    second_finished = Event()
+    progress = []
+
+    def verify_out_of_order(plan, text, **kwargs):
+        previous = kwargs["scene_context"].related_previous_scenes
+        assert all(adaptation.scene_fountains[number] == draft for number, draft in previous)
+        if plan.scene_number == 1:
+            assert second_finished.wait(2), "Scene 2 did not run concurrently with scene 1"
+        if plan.scene_number == 3:
+            assert client.verified_scenes == [2, 1]
+        result = verify(plan, text, **kwargs)
+        if plan.scene_number == 2:
+            second_finished.set()
+        return result
+
+    client.verify_scene = verify_out_of_order
+    result = service.verify_after_analysis(
+        adaptation, {}, on_progress=lambda *args: progress.append(args), allow_revision=allow_revision,
+    )
+
+    assert client.verified_scenes == [2, 1, 3]
+    assert progress == [("verifying", 33), ("verifying", 66), ("verifying", 100)]
+    assert result.fountain == adaptation.fountain
+
+
+@pytest.mark.parametrize("error", [RuntimeError("cancelled"), ConnectionError("synthetic network failure")])
+def test_parallel_verification_stops_before_the_next_batch(error):
+    client = FakeNarrativeClient()
+    config = _make_test_config().model_copy(update={"parallel_verification_scenes": 2})
+    service = NarrativeAdaptationService(client, config)
+    adaptation = service.adapt_text("合成小説")
+    cancelled = Event()
+    progress = []
+
+    def ensure_not_cancelled():
+        if cancelled.is_set():
+            raise error
+
+    def verify(plan, text, *, on_progress=None, **kwargs):
+        assert plan.scene_number in (1, 2)
+        if plan.scene_number == 2:
+            if isinstance(error, ConnectionError):
+                raise error
+            cancelled.set()
+            if on_progress:
+                on_progress(1)
+        return []
+
+    client.verify_scene = verify
+    with pytest.raises(type(error)) as caught:
+        service.verify_after_analysis(
+            adaptation, {}, ensure_not_cancelled=ensure_not_cancelled,
+            on_progress=lambda *args: progress.append(args),
+        )
+    assert caught.value is error
+    assert progress == []
+    assert client.revision_requests == []
+
+
+def test_parallel_verification_does_not_start_after_the_processing_deadline():
+    client = FakeNarrativeClient()
+    config = _make_test_config().model_copy(update={"parallel_verification_scenes": 2})
+    service = NarrativeAdaptationService(client, config)
+    adaptation = service.adapt_text("合成小説")
+
+    with pytest.raises(NarrativeAdaptationTimeout):
+        service.verify_after_analysis(adaptation, {}, deadline=0.0)
+
+    assert client.verified_scenes == []
 
 
 def test_text_reader_skips_explicit_non_story_window_but_preserves_story() -> None:
@@ -1022,8 +1119,9 @@ def test_narrative_adaptation_service_classify_text_and_pdf_passes_progress() ->
     def on_progress(received: int) -> None:
         progress_calls.append(received)
 
-    kind_text = service.classify_text("テストテキスト", on_progress=on_progress)
-    assert kind_text == SourceKind.NARRATIVE_PROSE
+    text_classification = service.classify_text("テストテキスト", on_progress=on_progress)
+    assert text_classification.source_type == SourceKind.NARRATIVE_PROSE
+    assert text_classification.source_title == "合成題名"
     assert progress_calls == [42]
 
     progress_calls.clear()
@@ -1102,22 +1200,228 @@ def test_narrative_adaptation_rejects_speech_language_mismatch_before_verify() -
     assert len(client.verified_scenes) == 0
 
 
-def test_invalid_scene_heading_is_regenerated_before_verify() -> None:
+@pytest.mark.parametrize(
+    ("invalid_heading", "reason", "repair_succeeds"),
+    [
+        ("INT. WRONG PLACE - DAY #1#", "scene_heading_mismatch", True),
+        ("INT. WRONG PLACE - DAY #99#", "scene_number_mismatch", True),
+        ("Synthetic preamble", "scene_count_mismatch", True),
+        ("INT. WRONG PLACE - DAY #1#", "scene_heading_mismatch", False),
+    ],
+)
+def test_invalid_scene_structure_is_repaired_with_reason_before_verify(
+    invalid_heading, reason, repair_succeeds, caplog,
+) -> None:
     client = FakeNarrativeClient()
     write = client.write_scene
+    repairs = []
+    speech = "@アリス\n合成の台詞です。\n"
 
     def generate(plan, context, **kwargs):
         valid = write(plan, context, **kwargs)
-        if plan.scene_number == 1 and client.write_counts[1] == 1:
-            return f"INT. WRONG PLACE - DAY #{plan.scene_number}#\n\n@アリス\n合成の台詞です。\n"
+        if plan.scene_number == 1:
+            return f"{invalid_heading}\n\n{speech}" if invalid_heading else speech
         return valid
+
+    def repair(plan, context, initial_scene, issues, story_plan, **kwargs):
+        repairs.append((initial_scene, issues[0], context, kwargs))
+        return speech if repair_succeeds else initial_scene
+
+    client.write_scene = generate
+    client.revise_scene = repair
+    service = NarrativeAdaptationService(client, _make_test_config())
+    with caplog.at_level(logging.INFO):
+        if repair_succeeds:
+            result = service.adapt_text("合成小説")
+            assert result.revision_count[1] == 1
+            assert result.scene_fountains[1] == f"{result.planned_scenes[0].heading}\n\n{speech}"
+        else:
+            with pytest.raises(NarrativeAdaptationError) as caught:
+                service.adapt_text("合成小説")
+            assert caught.value.context["reason"] == reason
+            assert caught.value.context["revision_count"] == caught.value.context["max_retries"] == 1
+            assert not client.verified_scenes
+
+    assert client.write_counts[1] == 1
+    assert len(repairs) == 1
+    initial, issue, context, _ = repairs[0]
+    assert speech in initial and context.scene_number == 1
+    assert issue.issue_type == "fountain_invalid" and reason in issue.description
+    assert issue.source_anchors or issue.event_ids
+    assert f"reason={reason}" in caplog.text
+    assert speech.strip() not in caplog.text
+
+
+def test_matching_scene_heading_number_is_corrected_without_a_provider_retry():
+    client = FakeNarrativeClient()
+    write = client.write_scene
+    speech = "@アリス\n合成の台詞です。\n"
+
+    def generate(plan, context, **kwargs):
+        text = write(plan, context, **kwargs)
+        if plan.scene_number == 1:
+            return f"{plan.heading.removesuffix('#1#')}#99#\r\n\r\n{speech}"
+        return text
 
     client.write_scene = generate
     result = NarrativeAdaptationService(client, _make_test_config()).adapt_text("合成小説")
+    assert client.write_counts[1] == 1
+    assert result.revision_count[1] == 0
+    assert result.scene_fountains[1] == f"{result.planned_scenes[0].heading}\r\n\r\n{speech}"
 
-    assert client.write_counts[1] == 2
-    assert result.revision_count[1] == 1
-    assert result.planned_scenes[0].heading in result.scene_fountains[1]
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_body_only_generation_gets_planned_heading_without_retry(fenced):
+    client = FakeNarrativeClient()
+    write = client.write_scene
+    speech = "@アリス\n合成の台詞です。"
+
+    def generate(plan, context, **kwargs):
+        original = write(plan, context, **kwargs)
+        if plan.scene_number != 1:
+            return original
+        return f"```fountain\n{speech}\n```" if fenced else speech
+
+    client.write_scene = generate
+    config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 1})
+    result = NarrativeAdaptationService(client, config).adapt_text("合成小説")
+    assert client.write_counts[1] == 1 and result.revision_count[1] == 0
+    assert result.scene_fountains[1] == f"{result.planned_scenes[0].heading}\n\n{speech}"
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_scene_response_format_errors_use_existing_repair_budget(recovery, caplog):
+    client = FakeNarrativeClient()
+    write = client.write_scene
+    repairs = []
+
+    def generate(plan, context, **kwargs):
+        if plan.scene_number == 1:
+            raise GeneratedSceneStructureError("scene_response_invalid")
+        return write(plan, context, **kwargs)
+
+    def revise(plan, context, initial, issues, story_plan, **kwargs):
+        repairs.append((initial, issues[0]))
+        if not recovery:
+            raise GeneratedSceneStructureError("scene_body_empty")
+        return f"{plan.heading}\n\n@アリス\n合成の台詞です。"
+
+    client.write_scene = generate
+    client.revise_scene = revise
+    service = NarrativeAdaptationService(client, _make_test_config())
+    if recovery:
+        assert service.adapt_text("合成小説").revision_count[1] == 1
+    else:
+        with pytest.raises(NarrativeAdaptationError) as caught:
+            service.adapt_text("合成小説")
+        assert caught.value.context["reason"] == "scene_body_empty"
+        assert caught.value.context["revision_count"] == caught.value.context["max_retries"] == 1
+        assert "reason=scene_body_empty" in caplog.text
+    assert len(repairs) == 1
+    assert repairs[0][0] == "" and "fountain_body" in repairs[0][1].revision_direction
+
+
+def test_scene_generation_rejects_unlisted_implicit_speaker():
+    client = FakeNarrativeClient()
+    client.write_scene = lambda plan, *_args, **_kwargs: f"{plan.heading}\n\nALICE\nA synthetic line."
+    config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 1})
+    with pytest.raises(GeneratedFountainCueError, match="unknown_character_cue"):
+        NarrativeAdaptationService(client, config).adapt_text("合成小説")
+    assert not client.verified_scenes
+
+
+def test_cancel_wins_when_the_last_scene_response_is_invalid():
+    client = FakeNarrativeClient()
+    cancelled = False
+
+    def generate(*_args, **_kwargs):
+        nonlocal cancelled
+        cancelled = True
+        raise GeneratedSceneStructureError("scene_response_invalid")
+
+    def ensure_not_cancelled():
+        if cancelled:
+            raise RuntimeError("synthetic cancellation")
+
+    client.write_scene = generate
+    config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 1})
+    with pytest.raises(RuntimeError, match="synthetic cancellation"):
+        NarrativeAdaptationService(client, config).adapt_text("合成小説", ensure_not_cancelled=ensure_not_cancelled)
+    assert not client.revision_requests
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_count"),
+    [
+        ("Synthetic preamble with no scene.", 0),
+        ("@アリス\n合成の台詞。\n\nINT. EXTRA - DAY #99#\n\n@アリス\n別の台詞。", 2),
+    ],
+)
+def test_terminal_scene_structure_error_records_parsed_count_without_logging_text(response, expected_count, caplog):
+    client = FakeNarrativeClient()
+    client.write_scene = lambda *args, **kwargs: response
+    config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 1})
+    with pytest.raises(NarrativeAdaptationError) as caught:
+        NarrativeAdaptationService(client, config).adapt_text("合成小説")
+    assert caught.value.context["reason"] == "scene_count_mismatch"
+    assert caught.value.context["parsed_scene_count"] == expected_count
+    assert f"parsed_scene_count={expected_count}" in caplog.text
+    assert response.splitlines()[-1] not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("first_repair", "reason"),
+    [
+        ("Synthetic preamble\n\n{speech}", "scene_count_mismatch"),
+        ("{heading}\n\n@UNKNOWN\n合成の台詞です。\n", "unknown_character_cue"),
+    ],
+)
+def test_second_structure_repair_uses_latest_rejected_scene_and_reason(first_repair, reason):
+    client = FakeNarrativeClient()
+    write = client.write_scene
+    speech = "@アリス\n合成の台詞です。\n"
+    wrong_heading = f"INT. WRONG ROOM - DAY #1#\n\n{speech}"
+    repairs = []
+    rejected_repairs = []
+
+    def generate(plan, context, **kwargs):
+        text = write(plan, context, **kwargs)
+        return wrong_heading if plan.scene_number == 1 else text
+
+    def repair(plan, context, scene, issues, story_plan, **kwargs):
+        repairs.append((scene, issues[0]))
+        if len(repairs) == 1:
+            rejected = first_repair.format(heading=plan.heading, speech=speech)
+            rejected_repairs.append(rejected)
+            return rejected
+        return f"{plan.heading}\n\n{speech}"
+
+    client.write_scene = generate
+    client.revise_scene = repair
+    config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 3})
+    result = NarrativeAdaptationService(client, config).adapt_text("合成小説")
+    assert [scene for scene, _ in repairs] == [wrong_heading, *rejected_repairs]
+    assert "scene_heading_mismatch" in repairs[0][1].description
+    assert reason in repairs[1][1].description
+    assert "Rebuild" in repairs[1][1].revision_direction
+    assert client.write_counts[1] == 1
+    assert result.revision_count[1] == 2
+
+
+def test_invalid_planned_heading_stops_before_writing() -> None:
+    client = FakeNarrativeClient()
+    original_plan = client.plan_scenes
+
+    def plan_without_number(*args, **kwargs):
+        plan = original_plan(*args, **kwargs)
+        plan.planned_scenes[0].heading = "INT. 合成の部屋 - 夜"
+        return plan
+
+    client.plan_scenes = plan_without_number
+    with pytest.raises(NarrativeAdaptationError) as caught:
+        NarrativeAdaptationService(client, _make_test_config()).adapt_text("合成小説")
+    assert caught.value.context == {"reason": "plan_scene_sequence", "phase": "planning", "scene_number": 1}
+    assert not client.write_counts
 
 
 def test_tag_only_scene_is_repaired_with_original_and_failure_reason_in_shared_budget() -> None:
@@ -1280,7 +1584,7 @@ def test_unknown_scene_tag_fallback_rechecks_planned_heading() -> None:
     config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 1})
     with pytest.raises(NarrativeAdaptationError) as caught:
         NarrativeAdaptationService(client, config).adapt_text("合成小説")
-    assert caught.value.context["reason"] == "scene_structure_invalid"
+    assert caught.value.context["reason"] == "scene_heading_mismatch"
     assert client.verified_scenes == []
 
 
@@ -1425,6 +1729,33 @@ def test_combined_cue_repair_uses_one_shared_revision_before_analysis(remains_in
     assert repairs[0][1].source_material
     assert repairs[0][2]["deadline"] == 123.0
     assert client.write_counts[1] == 1
+
+
+def test_invalid_combined_speaker_repair_uses_remaining_revision_with_concrete_feedback():
+    client = FakeNarrativeClient()
+    write = client.write_scene
+    revisions = []
+
+    def generate(plan, context, **kwargs):
+        text = write(plan, context, **kwargs)
+        return f"{plan.heading}\n\n@アリスとウサギ\n合成の返答。\n" if plan.scene_number == 1 else text
+
+    def reject_repair(*_args, **_kwargs):
+        raise ValueError("Invalid speaker passage repair")
+
+    def revise(plan, context, scene, issues, story_plan, **kwargs):
+        revisions.append(issues[0])
+        return scene.replace("@アリスとウサギ", "@ナレーター")
+
+    client.write_scene = generate
+    client.repair_combined_speaker_cues = reject_repair
+    client.revise_scene = revise
+    config = _make_test_config().model_copy(update={"scene_regeneration_max_attempts": 3})
+    result = NarrativeAdaptationService(client, config).adapt_text("合成小説")
+    assert len(revisions) == 1 and "combined_speaker_cue" in revisions[0].description
+    assert result.revision_count[1] == 2
+    assert "合成の返答。" in result.scene_fountains[1]
+    assert "@アリスとウサギ" not in result.scene_fountains[1]
 
 
 def test_empty_cue_is_regenerated_before_verify_with_same_context(caplog) -> None:
@@ -1696,3 +2027,453 @@ def test_cancel_between_cue_failure_and_regeneration_prevents_next_write(speech)
     assert client.write_counts[1] == 1
     assert client.revision_requests == []
     assert client.verified_scenes == []
+
+
+@pytest.mark.parametrize("operation", ["import", "shorten"])
+def test_generation_policy_reaches_planning_writing_and_verification(operation):
+    from narravant.domain.import_duration import GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit, make_duration_profile
+
+    profile = make_duration_profile(scene_pause_ms=3000, speaker_change_pause_ms=0, narrator_sentence_pause_ms=0)
+    policy = GenerationPolicy(operation, make_duration_limit(10, profile), "Keep the chase. Omit idle travel.")
+    client = FakeNarrativeClient()
+    client.verify_results = {1: [(False, "Synthetic omission"), (True, None)]}
+    service = NarrativeAdaptationService(client, _make_test_config())
+    result = service.adapt_text("鐘が鳴り、二人が走った。" * 25, generation_policy=policy)
+    assert result.generation_policy == policy
+    assert client.plan_policies == [policy]
+    assert all(context.generation_policy == policy for context in result.scene_contexts.values())
+    assert sum(context.duration_budget.max_seconds for context in result.scene_contexts.values()) == 600
+    service.verify_after_analysis(result, {})
+    assert client.verification_policies and all(p == policy for p in client.verification_policies)
+    assert client.revision_policies == [policy]
+
+
+def _duration_policy(minutes=1, instructions=""):
+    from narravant.domain.import_duration import GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit, make_duration_profile
+
+    profile = make_duration_profile(scene_pause_ms=3000, speaker_change_pause_ms=0, narrator_sentence_pause_ms=0)
+    return GenerationPolicy("shorten", make_duration_limit(minutes, profile), instructions)
+
+
+def _overlong_generated_draft(client):
+    def write(plan, context, **kwargs):
+        return f"{plan.heading}\n\n@アリス\n" + "扉まで走った。" * (150 if plan.scene_number == 1 else 10)
+
+    client.write_scene = write
+    service = NarrativeAdaptationService(client, _make_test_config())
+    result = service.adapt_text("鐘が鳴り、二人が走った。" * 25, generation_policy=_duration_policy())
+    result = service.verify_after_analysis(result, {})
+    client.verified_scenes.clear()
+    return service, result
+
+
+@pytest.mark.parametrize("rejection", [None, "unchanged", "structure", "response_schema", "major", "minor"])
+def test_one_local_duration_revision_uses_shared_budget_and_verifies_dependents(rejection):
+    client = FakeNarrativeClient()
+    service, baseline = _overlong_generated_draft(client)
+    calls = []
+
+    def revise(plan, _, text, issues, story_plan, **kwargs):
+        calls.append(kwargs["duration_feedback"])
+        assert plan.scene_number == 1
+        assert issues == []
+        if rejection == "structure":
+            return "not a screenplay"
+        if rejection == "response_schema":
+            raise GeneratedSceneStructureError("scene_response_invalid")
+        if rejection == "unchanged":
+            return text
+        return f"{plan.heading}\n\n@アリス\n扉まで走った。"
+
+    if rejection in {"major", "minor"}:
+        client.verify_results[3] = [(False, "Synthetic omission")]
+    if rejection == "minor":
+        verify = client.verify_scene
+
+        def verify_with_minor(*args, **kwargs):
+            return [issue.model_copy(update={"severity": "minor"}) for issue in verify(*args, **kwargs)]
+
+        client.verify_scene = verify_with_minor
+    client.revise_scene = revise
+    result = service.adjust_duration_after_verification(baseline, {})
+    assert result.revision_count == {1: 1, 2: 0, 3: 0}
+    assert baseline.revision_count == {1: 0, 2: 0, 3: 0}
+    assert result.duration_revision_attempted
+    if rejection in {"unchanged", "structure", "response_schema", "major"}:
+        assert result.fountain == baseline.fountain
+        assert result.duration_reason_codes == ("no_safe_improvement",)
+    else:
+        assert len(result.fountain) < len(baseline.fountain)
+        assert result.scene_fountains[2] == baseline.scene_fountains[2]
+        assert result.scene_fountains[3] == baseline.scene_fountains[3]
+        assert result.duration_reason_codes == ()
+    assert client.verified_scenes == ([] if rejection in {"unchanged", "structure", "response_schema"} else [1, 2, 3])
+    assert service.adjust_duration_after_verification(result, {}) is result
+    assert len(calls) == 1
+
+
+def test_duration_revision_stops_on_verification_reference_error():
+    client = FakeNarrativeClient()
+    service, baseline = _overlong_generated_draft(client)
+    client.revise_scene = lambda plan, *args, **kw: f"{plan.heading}\n\n@アリス\n扉まで走った。"
+    client.invalid_verification_reference = True
+    client.verify_results[1] = [(False, "Synthetic omission")]
+    with pytest.raises(NarrativeAdaptationError) as error:
+        service.adjust_duration_after_verification(baseline, {})
+    assert error.value.context["reason"] == "invalid_verification_reference"
+
+
+def test_duration_revision_checks_deadline_at_candidate_and_never_spends_exhausted_budget(monkeypatch):
+    from dataclasses import replace
+
+    from narravant.services import narrative_adaptation
+
+    client = FakeNarrativeClient()
+    service, baseline = _overlong_generated_draft(client)
+    now = 99.0
+
+    def revise(*args, **kwargs):
+        nonlocal now
+        now = 100.0
+        return "invalid candidate"
+
+    monkeypatch.setattr(narrative_adaptation, "monotonic", lambda: now)
+    client.revise_scene = revise
+    exhausted = replace(baseline, revision_count={1: 1, 2: 1, 3: 1})
+    result = service.adjust_duration_after_verification(exhausted, {}, deadline=100.0)
+    assert result.duration_reason_codes == ("revision_budget_unavailable",)
+    assert not result.duration_revision_attempted
+    assert now == 99.0
+    with pytest.raises(narrative_adaptation.NarrativeAdaptationTimeout):
+        service.adjust_duration_after_verification(baseline, {}, deadline=100.0)
+
+
+def test_fountain_reader_windows_cover_large_blocks_without_exceeding_request_budget():
+    from math import ceil
+
+    from narravant.services.narrative_adaptation import _text_reader_ranges
+
+    source = "INT. ROOM #1#\n\n@Speaker\nBrief text.\n\n@Speaker\n" + "x" * 1000000
+    ranges = _text_reader_ranges(source, 24000, 3000, "fountain")
+    assert ranges[0][0] == 0 and ranges[-1][1] == len(source)
+    assert len(ranges) <= 1 + ceil((len(source) - 24000) / 21000) == 48
+    assert len(ranges) * 2 <= 96
+    assert all(end - start <= 24000 for start, end in ranges)
+    assert all(
+        start + 21000 <= following <= end for (start, end), (following, _) in zip(ranges, ranges[1:], strict=False)
+    )
+
+
+def test_shortening_reader_receives_fountain_and_source_offsets():
+    client = FakeNarrativeClient()
+    service = NarrativeAdaptationService(client, _make_test_config())
+    source = "EXT. 庭 #1#\n\n@アリス\n誰かが走った。\n\n@ウサギ\n門を閉めた。\n"
+    result = service.adapt_script(source, generation_policy=_duration_policy(150))
+    assert client.read_windows == [(source, SourceAnchor.text(0, len(source)), "fountain")]
+    assert result.source_context.source_text == source
+    assert all(context.duration_budget.ja_characters_hint is None for context in result.scene_contexts.values())
+
+
+@pytest.mark.parametrize(
+    ("stage", "failure_reason", "analysis_calls"),
+    [
+        ("validate", "invalid_structure", 0),
+        ("validate", "cue", 0),
+        ("validate", "language", 0),
+        ("analyze", "analysis", 1),
+        ("verify", "major", 1),
+        ("verify", "reference", 1),
+        ("verify", "connection", 1),
+        ("verify", "deadline", 1),
+        ("verify", "cancel", 1),
+    ],
+)
+def test_candidate_final_verification_reverts_only_output_failures(monkeypatch, stage, failure_reason, analysis_calls):
+    from narravant.core.fountain import FountainParser
+    from narravant.services import ingestion, narrative_adaptation
+    from narravant.services.vertex_analysis import CanonicalAnalysis, VertexAnalysisValidationError
+
+    client = FakeNarrativeClient()
+    service, baseline = _overlong_generated_draft(client)
+    client.revise_scene = lambda plan, *args, **kwargs: f"{plan.heading}\n\n@アリス\n扉まで走った。"
+
+    analysis = CanonicalAnalysis({"title": "Baseline"}, {}, [], [])
+    candidate_analysis = CanonicalAnalysis({"title": "Candidate"}, {}, [], [])
+    parsed = FountainParser.parse(baseline.fountain)
+    calls = []
+    now = 99.0
+    cancelled = False
+    errors = {
+        "invalid_structure": ingestion.ImportValidationError("INVALID_SCRIPT_STRUCTURE", "invalid"),
+        "cue": GeneratedFountainCueError("missing_speech"),
+        "language": ContentLanguageMismatch(),
+        "analysis": VertexAnalysisValidationError("invalid_title", 1, 1, 3),
+        "major": NarrativeAdaptationError(
+            "ADAPTATION_VERIFICATION_FAILED", context={"reason": "major_issues_in_final_verification"}
+        ),
+        "reference": NarrativeAdaptationError(
+            "ADAPTATION_VERIFICATION_FAILED", context={"reason": "invalid_verification_reference"}
+        ),
+        "connection": ConnectionError(),
+        "deadline": NarrativeAdaptationError(
+            "ADAPTATION_VERIFICATION_FAILED", context={"reason": "major_issues_in_final_verification"}
+        ),
+        "cancel": NarrativeAdaptationError(
+            "ADAPTATION_VERIFICATION_FAILED", context={"reason": "major_issues_in_final_verification"}
+        ),
+    }
+
+    def fail_at(point):
+        nonlocal now, cancelled
+        if stage == point:
+            if failure_reason == "deadline":
+                now = 100.0
+            if failure_reason == "cancel":
+                cancelled = True
+            raise errors[failure_reason]
+
+    def validate(fountain):
+        fail_at("validate")
+        return FountainParser.parse(fountain)
+
+    def analyze(candidate):
+        calls.append(candidate.fountain)
+        fail_at("analyze")
+        return candidate_analysis
+
+    def verify(adaptation, analysis_context, **kwargs):
+        assert kwargs["allow_revision"] is False
+        assert analysis_context["metadata"]["title"] == "Candidate"
+        fail_at("verify")
+        return adaptation
+
+    class Cancelled(Exception):
+        pass
+
+    def ensure_active():
+        if cancelled:
+            raise Cancelled
+
+    monkeypatch.setattr(ingestion, "monotonic", lambda: now)
+    monkeypatch.setattr(narrative_adaptation, "monotonic", lambda: now)
+    service.verify_after_analysis = verify
+
+    def adjust():
+        return ingestion._adjust_verified_generation_duration(
+            service,
+            baseline,
+            analysis,
+            parsed,
+            validate_candidate=validate,
+            analyze_candidate=analyze,
+            ensure_not_cancelled=ensure_active,
+            deadline=100.0,
+        )
+
+    if failure_reason in {"reference", "connection", "deadline", "cancel"}:
+        expected = {
+            "reference": NarrativeAdaptationError,
+            "connection": ConnectionError,
+            "deadline": narrative_adaptation.NarrativeAdaptationTimeout,
+            "cancel": Cancelled,
+        }
+        with pytest.raises(expected[failure_reason]):
+            adjust()
+    else:
+        result, chosen_analysis, chosen_parsed = adjust()
+        assert result.duration_revision_attempted and result.revision_count[1] == 1
+        assert result.fountain == baseline.fountain
+        assert chosen_analysis is analysis and chosen_parsed is parsed
+        assert result.duration_reason_codes == ("no_safe_improvement",)
+    assert len(calls) == analysis_calls
+
+
+def _duration_case_fixture():
+    import json
+    from pathlib import Path
+
+    return json.loads((Path(__file__).parent / "fixtures/import_duration_cases.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("case_id", "notes"),
+    [
+        ("ja-cause", []),
+        ("en-quiet", ["The conflicting requests were resolved by preserving the scene's outcome."]),
+        ("en-short", []),
+    ],
+)
+def test_policy_allows_planned_omissions_and_excludes_cards_for_omitted_speakers(case_id, notes):
+    case = next(case for case in _duration_case_fixture() if case["id"] == case_id)
+    client = FakeNarrativeClient()
+    original_plan = client.plan_scenes
+
+    def plan(dag, *args, **kwargs):
+        result = original_plan(dag, *args, **kwargs)
+        retained, omitted = dag.events
+        result.story_plan.important_event_ids = [retained.event_id]
+        scene = result.planned_scenes[0]
+        scene.omitted_event_ids = [omitted.event_id]
+        scene.omitted_event_reasons = {omitted.event_id: "The concise edition follows the first thread."}
+        result.planned_scenes = [scene]
+        result.generation_notes = notes
+        return result
+
+    def write(scene, context, **kwargs):
+        return f"{scene.heading}\n\n@アリス\n{case['passages'][0]}"
+
+    client.plan_scenes = plan
+    client.write_scene = write
+    source = "\n\n".join(case["passages"])
+    policy = _duration_policy(case["minutes"], case["instructions"])
+    service = NarrativeAdaptationService(client, _make_test_config())
+    result = service.adapt_text(source, generation_policy=policy, source_language=case["language"])
+    verified = service.verify_after_analysis(result, {})
+    assert client.verified_scenes == [1]
+    assert client.revision_requests == []
+    assert verified.story_plan.important_event_ids == ["ev_0001"]
+    assert verified.planned_scenes[0].omitted_event_ids == ["ev_0002"]
+    assert [c.character_name for c in verified.source_character_cards] == ["アリス"]
+    assert verified.generation_notes == tuple(notes)
+
+
+def test_fountain_windows_end_at_empty_lines_when_the_boundary_fits():
+    from narravant.services.narrative_adaptation import _text_reader_ranges
+
+    assert _text_reader_ranges("abc\n\n@A\nspeech.\n\nrest", 10, 5, "fountain") == [
+        (0, 5),
+        (5, 15),
+        (10, 17),
+        (17, 21),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("minutes", "lengths", "has_hint"),
+    [(150, (600, 600, 550), False), (10, (2000, 2000, 2000), True)],
+)
+def test_generated_scene_hints_reflect_ceiling_only_when_source_would_exceed_it(minutes, lengths, has_hint):
+    client = FakeNarrativeClient()
+
+    def read(text, anchor, **kwargs):
+        return [
+            ReaderCandidateEvent(
+                summary=f"合成場面 {n}",
+                source_anchor=SourceAnchor.text(start, start + size),
+                character_states={"アリス": "立っている", "ウサギ": "待っている"},
+            )
+            for n, (start, size) in enumerate(zip((0, lengths[0], sum(lengths[:2])), lengths, strict=True))
+        ]
+
+    original_plan = client.plan_scenes
+
+    def plan(dag, *args, **kwargs):
+        result = original_plan(dag, *args, **kwargs)
+        for index, scene in enumerate(result.planned_scenes):
+            scene.retained_event_ids = [dag.events[index].event_id]
+        return result
+
+    client.read_text_window = read
+    client.plan_scenes = plan
+    config = _make_test_config().model_copy(update={"text_reader_source_unit_max_characters": 9000})
+    service = NarrativeAdaptationService(client, config)
+    result = service.adapt_text("あ" * sum(lengths), generation_policy=_duration_policy(minutes))
+    hints = [context.duration_budget.ja_characters_hint for context in result.scene_contexts.values()]
+    assert all((hint is not None) == has_hint for hint in hints)
+
+
+def test_giant_fountain_block_keeps_reader_offsets_and_collapses_overlap():
+    client = FakeNarrativeClient()
+    read = client.read_text_window
+    captured = []
+
+    def read_overlap(text, anchor, **kwargs):
+        captured.append((text, anchor, kwargs["source_format"]))
+        if len(captured) == 1:
+            events = read(text, anchor, **kwargs)
+            duplicates.append(events[1])
+            return events
+        if len(captured) == 2:
+            return [
+                duplicates[0].model_copy(update={"source_anchor": SourceAnchor.text(anchor.start, anchor.start + 1)})
+            ]
+        return None
+
+    duplicates = []
+    client.read_text_window = read_overlap
+    config = _make_test_config().model_copy(
+        update={
+            "text_reader_source_unit_max_characters": 200,
+            "text_reader_source_unit_overlap_characters": 50,
+        }
+    )
+    service = NarrativeAdaptationService(client, config)
+    source = "INT. 倉庫 #1#\n\n@アリス\n" + "扉を調べていました。" * 100
+    result = service.adapt_script(source, generation_policy=_duration_policy(10))
+    assert len(result.story_events) == 2
+    assert all(text == source[anchor.start : anchor.end] and fmt == "fountain" for text, anchor, fmt in captured)
+    assert captured[-1][1].end == len(source)
+    assert result.story_events[1].source_anchor == duplicates[0].source_anchor
+
+
+def test_fountain_budget_counts_only_complete_spoken_turns_within_the_anchor():
+    from narravant.core.fountain import FountainParser
+    from narravant.domain.import_duration import SceneSourceSize
+    from narravant.services.narrative_adaptation import _scene_source_size
+
+    text = "Title: Ignore me\n\nINT. ROOM #1#\n\n@ALICE\n(quietly)\nHello there.\n\n[[silent notes]]\n"
+    parsed = FountainParser.parse(text)
+    source = SourceContext.from_text(text, ())
+
+    def context(start, end):
+        event = StoryEvent(event_id="a", summary="Greeting", source_anchor=SourceAnchor.text(start, end))
+        return SceneContext(1, (), (event,), ())
+
+    assert _scene_source_size(context(0, len(text)), source, parsed) == SceneSourceSize(1, 0, 2)
+    assert _scene_source_size(context(text.index("there"), len(text)), source, parsed) == SceneSourceSize(1, None, None)
+
+
+def test_duration_candidate_uses_at_most_eight_top_level_calls_for_three_scenes():
+    from time import monotonic
+
+    from narravant.core.fountain import FountainParser
+    from narravant.services.ingestion import _adjust_verified_generation_duration
+    from narravant.services.vertex_analysis import CanonicalAnalysis
+
+    client = FakeNarrativeClient()
+    service, baseline = _overlong_generated_draft(client)
+    calls = []
+    candidate_analysis = CanonicalAnalysis({"title": "Candidate"}, {}, [], [])
+    verify_scene = client.verify_scene
+
+    def verify(*args, **kwargs):
+        calls.append("verify")
+        return verify_scene(*args, **kwargs)
+
+    def revise(plan, *args, **kwargs):
+        calls.append("revise")
+        return f"{plan.heading}\n\n@アリス\n扉まで走った。"
+
+    def analyze(_):
+        calls.append("analyze")
+        return candidate_analysis
+
+    client.verify_scene = verify
+    client.revise_scene = revise
+    candidate, analysis, parsed = _adjust_verified_generation_duration(
+        service,
+        baseline,
+        CanonicalAnalysis({"title": "Baseline"}, {}, [], []),
+        FountainParser.parse(baseline.fountain),
+        validate_candidate=FountainParser.parse,
+        analyze_candidate=analyze,
+        ensure_not_cancelled=lambda: None,
+        deadline=monotonic() + 10,
+    )
+    assert len(candidate.fountain) < len(baseline.fountain)
+    assert candidate.duration_revision_attempted and candidate.revision_count[1] == 1
+    assert candidate.duration_reason_codes == ()
+    assert analysis is candidate_analysis and parsed.source_fountain == candidate.fountain.strip()
+    assert calls == ["revise", "verify", "verify", "verify", "analyze", "verify", "verify", "verify"]

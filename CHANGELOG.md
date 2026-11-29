@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-29
+
+### Added
+
+- Set an estimated playback limit before importing a novel or screenplay. The Import dialog accepts a single dropped file, and Native JSON restores the existing work without rewriting it.
+- Give optional Import instructions to emphasize, retain, omit, or adapt source material. Edit the resulting draft before saving.
+- Generate a shortened edition with an estimated playback limit and optional instructions.
+- Show the estimated playback time and any reasons the limit could not be met or assessed in the completed generation dialog.
+
+### Changed
+
+- When an Import has instructions, performance review can use consecutive lines preserved from the source to interpret a character's delivery.
+- Run independent scene consistency checks and performance reviews concurrently in pairs. Use a lighter first analysis for qualifying short scripts with the configured model.
+- Configure operation-specific settings under `gemini.operation_settings` and shared limits under `gemini.shared_limits` in `backend/config.yaml`.
+
 ## [0.8.1] - 2026-11-16
 
 ### Added

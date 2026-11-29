@@ -147,3 +147,34 @@ describe('turningPointSchema contracts', () => {
     expect(result.success).toBe(true)
   })
 })
+
+describe('generation contract', () => {
+  it('reads server defaults and supports optional completion reports', async () => {
+    const { GetImportGenerationOptionsApiV1DocumentsImportOptionsGetResponse: options } =
+      await import('./generated/contracts')
+    const { taskCompletedEventSchema } = await import('./generated/task-events')
+    expect(options.parse({
+      default_max_duration_minutes: 125,
+      min_duration_minutes: 1,
+      max_duration_minutes: 1440,
+      max_instructions_characters: 4000,
+      max_source_characters: 1_000_000,
+      max_upload_bytes: 52_428_800,
+    }).default_max_duration_minutes).toBe(125)
+
+    const report = taskCompletedEventSchema.shape.import_draft.unwrap().unwrap().shape.generation_report
+    const unavailable = {
+      operation: 'shorten', limit_seconds: 60, estimated_seconds: null,
+      status: 'unavailable', profile_id: 'reading-v1',
+      reason_codes: ['estimate_unavailable'], notes: ['A synthetic explanation'],
+      assumptions: {
+        ja_characters_per_minute: 350, en_words_per_minute: 160,
+        scene_pause_ms: 3000, speaker_change_pause_ms: 1000, narrator_sentence_pause_ms: 1000,
+        short_pause_ms: 300, long_pause_ms: 1000,
+      },
+    }
+    expect(report.parse(unavailable)).toEqual(unavailable)
+    expect(report.parse(undefined)).toBeUndefined()
+    expect(report.safeParse({ ...unavailable, reason_codes: ['unknown'] }).success).toBe(false)
+  })
+})

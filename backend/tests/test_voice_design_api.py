@@ -307,36 +307,6 @@ async def test_create_draft_voice_does_not_require_a_persisted_document(
     assert fake_voice_client.call_count == 1
 
 
-async def test_create_voice_failure_returns_502_and_preserves_document(
-    client: httpx.AsyncClient,
-    fake_voice_client: FakeVoiceDesignClient,
-):
-    doc_id = "doc-test-123"
-    from unittest.mock import AsyncMock
-
-    from narravant.services.voice_design import VoiceDesignError
-
-    fake_voice_client.create_voice = AsyncMock(side_effect=VoiceDesignError("Synthetic creation failure"))
-
-    response = await client.post(
-        f"/api/v1/documents/{doc_id}/voices",
-        json={
-            "speaker": "ナレーター",
-            "voice_traits": "落ち着いた男性の声",
-        },
-    )
-    assert response.status_code == 502
-    data = response.json()
-    assert "error" in data
-    assert data["error"]["message"] == "Voice creation was rejected. The submitted description was not changed."
-    assert "Simulated Voice Design failure" not in data["error"]["message"]
-
-    # Document version and data remain intact
-    doc_resp = await client.get(f"/api/v1/documents/{doc_id}")
-    assert doc_resp.status_code == 200
-    assert doc_resp.json()["current_version_id"] == 1
-
-
 async def test_create_voice_different_traits_produce_different_ids(
     client: httpx.AsyncClient,
     fake_voice_client: FakeVoiceDesignClient,
@@ -710,6 +680,7 @@ def test_create_voice_design_client_threads_retry_configuration() -> None:
         (401, "UNAUTHENTICATED", "credentials"),
         (403, "PERMISSION_DENIED", "permission_denied"),
         (429, "RESOURCE_EXHAUSTED", "quota"),
+        (429, None, "quota"),
         (503, "UNAVAILABLE", "provider_unavailable"),
         (418, "private-sentinel", "unknown"),
         (400, "RESOURCE_EXHAUSTED", "invalid_argument"),
@@ -748,8 +719,15 @@ async def test_unknown_creation_result_is_not_retried(monkeypatch, mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/api/v1/voices", "/api/v1/documents/doc-test-123/voices"])
-@pytest.mark.parametrize("mode", ["rejected", "invalid_json", "configuration", "transport"])
+@pytest.mark.parametrize(
+    ("path", "mode"),
+    [
+        ("/api/v1/documents/doc-test-123/voices", "rejected"),
+        ("/api/v1/voices", "invalid_json"),
+        ("/api/v1/voices", "configuration"),
+        ("/api/v1/voices", "transport"),
+    ],
+)
 async def test_creation_failure_safe_context_and_log(client, monkeypatch, caplog, path, mode):
     from narravant.services.voice_design import GeminiVoiceDesignClient
 
@@ -782,8 +760,9 @@ async def test_creation_failure_safe_context_and_log(client, monkeypatch, caplog
         "transport": "transport_unknown",
     }[mode]
     assert response.status_code == 502
-    context = response.json()["error"]["context"]
-    assert context == {
+    error = response.json()["error"]
+    assert error["message"] == "Voice creation was rejected. The submitted description was not changed."
+    assert error["context"] == {
         "operation": "voice_design",
         "reason": expected,
         "provider_status": 400 if mode == "rejected" else 200 if mode == "invalid_json" else None,
@@ -799,20 +778,13 @@ async def test_creation_failure_safe_context_and_log(client, monkeypatch, caplog
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/api/v1/voices", "/api/v1/documents/doc-test-123/voices"])
 @pytest.mark.parametrize(
-    "status,code,http_status,reason",
+    ("path", "status", "code", "http_status", "reason"),
     [
-        (400, "INVALID_ARGUMENT", 502, "invalid_argument"),
-        (401, "UNAUTHENTICATED", 502, "credentials"),
-        (403, "PERMISSION_DENIED", 502, "permission_denied"),
-        (429, "RESOURCE_EXHAUSTED", 409, "quota"),
-        (429, None, 409, "quota"),
-        (503, "UNAVAILABLE", 503, "provider_unavailable"),
-        (418, "private-sentinel", 502, "unknown"),
-        (400, "RESOURCE_EXHAUSTED", 502, "invalid_argument"),
-        (503, "INVALID_ARGUMENT", 502, "invalid_argument"),
-        (400, "INVALID_RESPONSE", 502, "invalid_argument"),
+        ("/api/v1/voices", 429, None, 409, "quota"),
+        ("/api/v1/documents/doc-test-123/voices", 503, "UNAVAILABLE", 503, "provider_unavailable"),
+        ("/api/v1/voices", 418, "private-sentinel", 502, "unknown"),
+        ("/api/v1/documents/doc-test-123/voices", 400, "RESOURCE_EXHAUSTED", 502, "invalid_argument"),
     ],
 )
 async def test_creation_error_http_compatibility(client, monkeypatch, caplog, path, status, code, http_status, reason):

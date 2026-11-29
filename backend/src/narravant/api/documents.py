@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from copy import deepcopy
 from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import (
@@ -12,6 +13,7 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     UploadFile,
@@ -47,6 +49,7 @@ from narravant.api.schemas import (
     DocumentVersionListResponse,
     EmotionArcSchema,
     ImportDraftSaveRequest,
+    ImportGenerationOptionsResponse,
     ImportSaveResponse,
     NarratorSchema,
     SceneSchema,
@@ -59,7 +62,15 @@ from narravant.core.fountain import FountainParser
 from narravant.core.settings import Settings
 from narravant.core.valence_vector import ValenceVectorizer, default_valence_vectorizer
 from narravant.db.database import DocumentRepository, OptimisticLockError
+from narravant.domain.import_duration import (
+    MAX_DURATION_MINUTES,
+    MAX_GENERATION_INSTRUCTIONS_CHARACTERS,
+    MIN_DURATION_MINUTES,
+    GenerationOptions,
+    GenerationPolicy,
+)
 from narravant.domain.pronunciation import read_pronunciation_dictionary
+from narravant.services.import_duration import make_duration_limit, make_generation_defaults, parse_duration_minutes
 from narravant.services.ingestion import (
     DocumentAnalyzer,
     ImportDraftExpiredError,
@@ -67,7 +78,11 @@ from narravant.services.ingestion import (
     ImportService,
     ImportValidationError,
     NarrativeAdapter,
+    ValidatedImport,
+    validate_generation_instructions,
     validate_import,
+    validate_shortening_import,
+    validate_shortening_title,
 )
 from narravant.services.tasks import TaskManager
 from narravant.storage.gcs import (
@@ -99,6 +114,8 @@ def _import_service(
         drafts,
         analyzer,
         adapter,
+        generation_defaults=make_generation_defaults(settings),
+        shortening_max_source_characters=settings.file_import_shortening_max_source_characters,
         processing_timeout_seconds=getattr(
             settings,
             "gemini_processing_timeout_seconds",
@@ -114,6 +131,7 @@ def _import_service(
             PerformanceReviewConfig(
                 max_attempts=settings.gemini_performance_review_max_attempts,
                 window_max_characters=settings.gemini_performance_context_window_max_characters,
+                parallel_scenes=2,
             ),
         ),
     )
@@ -143,6 +161,59 @@ async def reject_retired_import_route(doc_id: str | None = None) -> None:
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
+@router.get("/import/options", response_model=ImportGenerationOptionsResponse)
+async def get_import_generation_options(
+    _user: Annotated[CurrentUser, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ImportGenerationOptionsResponse:
+    return ImportGenerationOptionsResponse(
+        default_max_duration_minutes=settings.file_import_default_max_duration_minutes,
+        min_duration_minutes=MIN_DURATION_MINUTES,
+        max_duration_minutes=MAX_DURATION_MINUTES,
+        max_instructions_characters=MAX_GENERATION_INSTRUCTIONS_CHARACTERS,
+        max_source_characters=settings.file_import_shortening_max_source_characters,
+        max_upload_bytes=settings.file_import_max_size_mb * MEBIBYTE_BYTES,
+    )
+
+
+async def _read_import_upload(
+    file: UploadFile,
+    settings: Settings,
+    *,
+    shortening: bool = False,
+) -> tuple[ValidatedImport, bytes]:
+    max_size_bytes = settings.file_import_max_size_mb * MEBIBYTE_BYTES
+    content = await file.read(max_size_bytes + 1)
+
+    def validate() -> ValidatedImport:
+        filename = file.filename or ""
+        if shortening and Path(filename).suffix.lower() != ".fountain":
+            raise ImportValidationError("UNSUPPORTED_MEDIA_TYPE", "短縮版の生成にはFountainの脚本が必要です。")
+        imported = validate_import(
+            filename,
+            content,
+            max_size_bytes,
+            pdf_max_pages=settings.file_import_pdf_max_pages,
+            fdx_max_depth=settings.file_import_fdx_max_depth,
+            txt_minimum_confidence=settings.file_import_txt_minimum_confidence,
+        )
+        if shortening:
+            return validate_shortening_import(imported, settings.file_import_shortening_max_source_characters)
+        return imported
+
+    try:
+        return await run_in_threadpool(validate), content
+    except ImportValidationError as exc:
+        raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
+
+
+def _duration_form_value(raw: str) -> int:
+    try:
+        return parse_duration_minutes(raw)
+    except ValueError:
+        raise ApiError(422, ApiErrorCode.VALIDATION_ERROR, "時間は1〜1440の整数で入力してください。") from None
+
+
 @router.post("/import", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
 async def import_document(
     file: Annotated[
@@ -164,30 +235,61 @@ async def import_document(
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
     analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
     adapter: Annotated[NarrativeAdapter, Depends(get_narrative_adaptation_service)],
+    max_duration_minutes: Annotated[str | None, Form()] = None,
+    instructions: Annotated[str, Form(description="Optional story preferences for non-Native imports.")] = "",
 ) -> TaskAcceptedResponse:
     """Start an import that returns an ephemeral draft over SSE after the 202 response."""
-    max_size_bytes = settings.file_import_max_size_mb * MEBIBYTE_BYTES
-    content = await file.read(max_size_bytes + 1)
+    minutes = (
+        _duration_form_value(max_duration_minutes)
+        if max_duration_minutes not in {None, ""}
+        else settings.file_import_default_max_duration_minutes
+    )
     try:
-        imported = await run_in_threadpool(
-            validate_import,
-            file.filename or "",
-            content,
-            max_size_bytes,
-            pdf_max_pages=settings.file_import_pdf_max_pages,
-            fdx_max_depth=settings.file_import_fdx_max_depth,
-            txt_minimum_confidence=settings.file_import_txt_minimum_confidence,
+        instructions = validate_generation_instructions(
+            instructions, operation="import", extension=Path(file.filename or "").suffix.lower()
         )
     except ImportValidationError as exc:
-        raise ApiError(
-            exc.status_code,
-            ApiErrorCode(exc.code),
-            str(exc),
-        ) from exc
+        raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
+    imported, content = await _read_import_upload(file, settings)
     service = _import_service(repo, storage, manager, drafts, analyzer, adapter, settings)
+    policy = GenerationPolicy("import", make_duration_limit(minutes, service.generation_defaults.profile), instructions)
     task_id = service.start(user.user_id, imported)
-    background_tasks.add_task(service.run, task_id, content)
+    background_tasks.add_task(service.run, task_id, content, options=GenerationOptions(policy))
     return TaskAcceptedResponse(task_id=task_id, task_type="document_import")
+
+
+@router.post("/shorten", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
+async def shorten_document(
+    file: Annotated[UploadFile, File(description="Current script as UTF-8 Fountain.")],
+    source_title: Annotated[str, Form()],
+    target_duration_minutes: Annotated[str, Form()],
+    background_tasks: BackgroundTasks,
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[DocumentRepository, Depends(get_document_repo)],
+    storage: Annotated[ScriptStorageClient, Depends(get_storage_client)],
+    manager: Annotated[TaskManager, Depends(get_task_manager)],
+    drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
+    analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
+    adapter: Annotated[NarrativeAdapter, Depends(get_narrative_adaptation_service)],
+    instructions: Annotated[str, Form()] = "",
+) -> TaskAcceptedResponse:
+    minutes = _duration_form_value(target_duration_minutes)
+    try:
+        title = validate_shortening_title(source_title)
+        instructions = validate_generation_instructions(instructions, operation="shorten")
+    except ImportValidationError as exc:
+        raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
+    imported, content = await _read_import_upload(file, settings, shortening=True)
+    service = _import_service(repo, storage, manager, drafts, analyzer, adapter, settings)
+    policy = GenerationPolicy(
+        "shorten",
+        make_duration_limit(minutes, service.generation_defaults.profile),
+        instructions,
+    )
+    task_id = service.start(user.user_id, imported, operation="shorten")
+    background_tasks.add_task(service.run, task_id, content, options=GenerationOptions(policy, title))
+    return TaskAcceptedResponse(task_id=task_id, task_type="document_shortening")
 
 
 @router.post("/import/{task_id}/save", response_model=ImportSaveResponse)

@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from narravant.domain.import_duration import GenerationOperation, GenerationReason
 from narravant.domain.pronunciation import PronunciationDictionary
 from narravant.services.pronunciation_generation import PronunciationGenerationResult
 
@@ -403,6 +404,67 @@ class NativeExchangeEnvelopeV2(NativeExchangeModel):
     document: NativeDocumentSchemaV2
 
 
+class ImportGenerationOptionsResponse(BaseModel):
+    default_max_duration_minutes: int
+    min_duration_minutes: int
+    max_duration_minutes: int
+    max_instructions_characters: int
+    max_source_characters: int
+    max_upload_bytes: int
+
+
+class DurationAssumptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ja_characters_per_minute: int = Field(gt=0)
+    en_words_per_minute: int = Field(gt=0)
+    scene_pause_ms: int = Field(ge=0)
+    speaker_change_pause_ms: int = Field(ge=0)
+    narrator_sentence_pause_ms: int = Field(ge=0)
+    short_pause_ms: int = Field(ge=0)
+    long_pause_ms: int = Field(ge=0)
+
+
+class DraftGenerationReport(BaseModel):
+    """Transient estimated duration and the decisions made during generation."""
+
+    model_config = ConfigDict(extra="forbid")
+    operation: GenerationOperation
+    limit_seconds: int = Field(gt=0, strict=True)
+    estimated_seconds: int | None = Field(ge=0, strict=True)
+    status: Literal["within_limit", "above_limit", "unavailable"]
+    profile_id: Literal["reading-v1"]
+    assumptions: DurationAssumptions
+    reason_codes: list[GenerationReason] = Field(max_length=6)
+    notes: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(max_length=8)
+
+    @model_validator(mode="after")
+    def validate_status_and_reasons(self) -> DraftGenerationReport:
+        reasons = set(self.reason_codes)
+        if len(reasons) != len(self.reason_codes):
+            raise ValueError("duplicate_generation_reason")
+        if self.estimated_seconds is None:
+            valid = self.status == "unavailable" and reasons == {"estimate_unavailable"}
+        elif self.estimated_seconds > self.limit_seconds:
+            valid = (
+                self.status == "above_limit"
+                and "time_limit_not_met" in reasons
+                and reasons
+                <= {
+                    "time_limit_not_met",
+                    "revision_budget_unavailable",
+                    "no_safe_improvement",
+                    "known_pause_floor",
+                }
+            )
+        else:
+            valid = self.status == "within_limit" and (
+                not reasons or (self.operation == "shorten" and reasons == {"already_within_limit"})
+            )
+        if not valid:
+            raise ValueError("invalid_generation_report")
+        return self
+
+
 class ImportDraftResponse(BaseModel):
     """Ephemeral completed-import payload. It is never written to task_events."""
 
@@ -418,6 +480,7 @@ class ImportDraftResponse(BaseModel):
     narrator: NarratorSchema = Field(default_factory=NarratorSchema)
     voice_assignments: list[VoiceAssignmentSchema] = Field(default_factory=list)
     pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
+    generation_report: DraftGenerationReport | None = Field(default_factory=lambda: None)
 
 
 class ImportSaveResponse(BaseModel):

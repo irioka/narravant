@@ -2,8 +2,9 @@ import type { DocumentDetail } from '@/api/contracts'
 import type { ImportDraftPayload } from './import-session'
 export interface AnalysisDraftState { base: DocumentDetail; value: DocumentDetail; pendingCurrentVersionId?: number; importTaskId?: string }
 export function createImportedDraftState(payload: ImportDraftPayload, taskId: string, titleFallback: string, now: string): AnalysisDraftState {
+  const { generation_report: _report, ...draft } = payload
   const value: DocumentDetail = {
-    ...payload,
+    ...draft,
     title: payload.title.trim() || titleFallback,
     analysis: { ...payload.analysis, characters: payload.analysis.characters.map((character) => ({
       ...character, external_goal: character.external_goal ?? null, internal_need: character.internal_need ?? null,

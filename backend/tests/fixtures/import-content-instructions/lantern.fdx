@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FinalDraft DocumentType="Script" Template="No" Version="1">
+  <Content>
+    <Paragraph Type="Scene Heading"><Text>INT. SIGNAL ROOM - NIGHT</Text></Paragraph>
+    <Paragraph Type="Action"><Text>The lantern is dark. Inez opens the side shutter so that its light will face the river.</Text></Paragraph>
+    <Paragraph Type="Character"><Text>INEZ</Text></Paragraph>
+    <Paragraph Type="Dialogue"><Text>Three flashes mean the crossing is clear.</Text></Paragraph>
+    <Paragraph Type="Character"><Text>OMAR</Text></Paragraph>
+    <Paragraph Type="Dialogue"><Text>Then wait until the rope is tied.</Text></Paragraph>
+    <Paragraph Type="Scene Heading"><Text>EXT. RIVER LANDING - NIGHT</Text></Paragraph>
+    <Paragraph Type="Action"><Text>Omar ties the rope and raises one hand. Inez sends three flashes only after she sees his hand.</Text></Paragraph>
+    <Paragraph Type="Character"><Text>OMAR</Text></Paragraph>
+    <Paragraph Type="Dialogue"><Text>They saw us. The boat is turning in.</Text></Paragraph>
+  </Content>
+</FinalDraft>

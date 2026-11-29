@@ -1,12 +1,15 @@
 """Synthetic validation tests for the restructured Vertex analysis contract."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from narravant.core.fountain import FountainParser
+from narravant.core.settings import Settings
 from narravant.core.valence_vector import default_valence_vectorizer
 from narravant.services.narrative_adaptation import (
     CausalEdge,
@@ -772,59 +775,25 @@ def test_analysis_retries_wrong_language_within_existing_budget(monkeypatch):
     assert calls[0]["processing_deadline"] == calls[1]["processing_deadline"]
 
 
-def test_analysis_fails_when_all_attempts_wrong_language(monkeypatch):
-    analyzer, calls = _fake_analysis_analyzer(
-        monkeypatch, [_language_payload(JA), _language_payload(JA)]
-    )
-    source = "Title: Synthetic storm\n\n" + "\n\n".join(
-        f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
-    )
-    with pytest.raises(
-        ValueError,
-        match="Vertex returned incomplete structured analysis after configured attempts",
-    ):
-        analyzer.analyze(source, lambda _: None, source_language="en")
-    assert len(calls) == 2
-
-
-def test_analysis_rejects_single_field_language_mismatch_synopsis(monkeypatch):
+@pytest.mark.parametrize(
+    ("section", "field", "wrong_text"),
+    [
+        ("metadata", "synopsis", JA),
+        ("characters", "voice_traits", JA),
+        ("turning_points", "change", JA),
+        ("characters", "external_goal", "家に戻りたい。"),
+    ],
+    ids=["synopsis", "voice-traits", "turning-point", "short-character-goal"],
+)
+def test_analysis_rejects_single_field_language_mismatch(monkeypatch, section, field, wrong_text):
     payload = _language_payload(EN)
-    payload["metadata"]["synopsis"] = JA
-    analyzer, calls = _fake_analysis_analyzer(
-        monkeypatch, [payload, _language_payload(EN)]
-    )
-    source = "Title: Synthetic storm\n\n" + "\n\n".join(
-        f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
-    )
-    result = analyzer.analyze(source, lambda _: None, source_language="en")
+    target = payload[section]
+    (target[0] if isinstance(target, list) else target)[field] = wrong_text
+    analyzer, calls = _fake_analysis_analyzer(monkeypatch, [payload, _language_payload(EN)])
+    result = analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
     assert result.metadata["synopsis"] == EN
     assert len(calls) == 2
-
-
-def test_analysis_rejects_single_field_language_mismatch_character(monkeypatch):
-    payload = _language_payload(EN)
-    payload["characters"][0]["voice_traits"] = JA
-    analyzer, calls = _fake_analysis_analyzer(
-        monkeypatch, [payload, _language_payload(EN)]
-    )
-    source = "Title: Synthetic storm\n\n" + "\n\n".join(
-        f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
-    )
-    analyzer.analyze(source, lambda _: None, source_language="en")
-    assert len(calls) == 2
-
-
-def test_analysis_rejects_single_field_language_mismatch_turning_point(monkeypatch):
-    payload = _language_payload(EN)
-    payload["turning_points"][0]["change"] = JA
-    analyzer, calls = _fake_analysis_analyzer(
-        monkeypatch, [payload, _language_payload(EN)]
-    )
-    source = "Title: Synthetic storm\n\n" + "\n\n".join(
-        f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
-    )
-    analyzer.analyze(source, lambda _: None, source_language="en")
-    assert len(calls) == 2
+    assert "output_language" in calls[1]["contents"]
 
 
 def test_analysis_accepts_english_with_japanese_character_and_work_name(monkeypatch):
@@ -843,24 +812,6 @@ def test_analysis_accepts_english_with_japanese_character_and_work_name(monkeypa
     assert len(calls) == 1
 
 
-def test_analysis_rejects_short_japanese_field_for_english_source(monkeypatch):
-    """Short Japanese sentences (even under 10 kana) must be rejected for English source."""
-    payload_short_jp = _language_payload(EN)
-    payload_short_jp["metadata"]["synopsis"] = "川の水が増水し、少女は小屋へ逃げ込んだ。"
-    payload_short_jp["characters"][0]["external_goal"] = "家に戻りたい。"
-
-    analyzer, calls = _fake_analysis_analyzer(
-        monkeypatch, [payload_short_jp, _language_payload(EN)]
-    )
-    source = "Title: Synthetic storm\n\n" + "\n\n".join(
-        f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
-    )
-    result = analyzer.analyze(source, lambda _: None, source_language="en")
-    assert result.metadata["synopsis"] == EN
-    assert len(calls) == 2
-    assert "output_language" in calls[1]["contents"]
-
-
 def _recovery_source() -> str:
     return "Title: Synthetic storm\n\n" + "\n\n".join(
         f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
@@ -875,6 +826,63 @@ def test_analysis_requests_json_from_first_attempt_without_schema_negotiation(mo
     assert calls[0]["config"] == {"response_mime_type": "application/json"}
     assert "OUTPUT JSON SCHEMA:" in calls[0]["contents"]
     assert "emotion_arc" in calls[0]["contents"] and "turning_points" in calls[0]["contents"]
+
+
+def test_short_import_analysis_uses_configured_thinking_before_retrying_with_the_normal_level(monkeypatch, tmp_path):
+    bad = _language_payload(EN)
+    bad["valence"] = [4]
+    analyzer, calls = _fake_analysis_analyzer(monkeypatch, [bad, _language_payload(EN)])
+    analyzer.model = "gemini-3.8-flash"
+    analyzer.thinking_level = "HIGH"
+    analyzer.safety_threshold = "BLOCK_NONE"
+    analyzer.max_output_tokens = 65536
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("SQLITE_DB_PATH", "runtime/test.sqlite3")
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    config_path = Path(__file__).resolve().parents[1] / "config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    analysis = config["gemini"]["operation_settings"]["screenplay_analysis"]
+    analysis["thinking_level"] = "XHIGH"
+    analysis["short_script"].update(
+        thinking_level="LOW", max_scenes=3, max_characters=len(_recovery_source()),
+    )
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    analyzer._settings = Settings.load(tmp_path)
+
+    result = analyzer.analyze(_recovery_source(), lambda _: None, source_language="en", prefer_fast_analysis=True)
+
+    assert result.metadata["synopsis"] == EN
+    requests = [analyzer._request_config(call["config"], operation=call["operation"]) for call in calls]
+    assert [request["thinking_config"]["thinking_level"] for request in requests] == ["LOW", "XHIGH"]
+    assert all(request["max_output_tokens"] == 65536 for request in requests)
+    assert calls[0]["processing_deadline"] == calls[1]["processing_deadline"]
+
+
+@pytest.mark.parametrize(
+    "case", [
+        "normal_analysis", "scene_limit", "character_limit", "different_model", "lower_default_level",
+        "no_retry_budget", "disabled",
+    ],
+)
+def test_fast_analysis_preserves_the_default_thinking_level_outside_short_imports(monkeypatch, case):
+    analyzer, calls = _fake_analysis_analyzer(monkeypatch, [_language_payload(EN)])
+    analyzer.model = "gemini-4-hydrogen" if case == "different_model" else "gemini-3.8-flash"
+    analyzer.thinking_level = "LOW" if case == "lower_default_level" else "HIGH"
+    if case == "no_retry_budget":
+        analyzer.analysis_max_attempts = 1
+    source = _recovery_source()
+    profile = SimpleNamespace(
+        model="gemini-3.8-flash", thinking_level="MEDIUM",
+        max_scenes=2 if case == "scene_limit" else 3,
+        max_characters=len(source) - (case == "character_limit"),
+    )
+    analyzer._settings = SimpleNamespace(gemini_operation_settings={
+        "screenplay_analysis": SimpleNamespace(short_script=None if case == "disabled" else profile),
+    })
+
+    analyzer.analyze(source, lambda _: None, source_language="en", prefer_fast_analysis=case != "normal_analysis")
+
+    assert calls[0]["config"] == {"response_mime_type": "application/json"}
 
 
 def test_analysis_json_mode_uses_two_attempts_to_correct_invalid_content(monkeypatch, caplog):
@@ -895,17 +903,20 @@ def test_analysis_json_mode_uses_two_attempts_to_correct_invalid_content(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("code", "status", "received", "max_attempts"),
-    [(403, "PERMISSION_DENIED", 0, 2), (400, "OTHER_STATUS", 0, 2),
-     (400, "INVALID_ARGUMENT", 5, 2), (400, "INVALID_ARGUMENT", 0, 1)],
+    ("code", "status", "received"),
+    [
+        (403, "PERMISSION_DENIED", 0),
+        (400, "OTHER_STATUS", 0),
+        (400, "INVALID_ARGUMENT", 5),
+        (400, "INVALID_ARGUMENT", 0),
+    ],
 )
 def test_analysis_json_request_does_not_retry_provider_rejections(
-    monkeypatch, code, status, received, max_attempts,
+    monkeypatch, code, status, received,
 ):
     from google.genai.errors import ClientError
 
     analyzer, calls = _fake_analysis_analyzer(monkeypatch, [])
-    analyzer.analysis_max_attempts = max_attempts
     error = ClientError(code, {"error": {"status": status, "message": "PRIVATE_SENTINEL"}})
 
     def collect(**kwargs):
@@ -931,7 +942,9 @@ def test_analysis_json_mode_still_rejects_invalid_output(monkeypatch, invalid):
     elif invalid == "turning_points":
         payload["turning_points"] = []
     analyzer, calls = _fake_analysis_analyzer(monkeypatch, [payload, payload])
-    with pytest.raises(ValueError, match="incomplete structured analysis") as caught:
+    with pytest.raises(
+        ValueError, match="Vertex returned incomplete structured analysis after configured attempts"
+    ) as caught:
         analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
     assert len(calls) == 2
     assert all("response_json_schema" not in call["config"] for call in calls)
@@ -940,16 +953,6 @@ def test_analysis_json_mode_still_rejects_invalid_output(monkeypatch, invalid):
     assert caught.value.context["max_attempts"] == 2
     assert caught.value.context["expected_scene_count"] == 3
     assert caught.value.context["reason"].startswith("analysis_")
-
-
-def test_analysis_json_request_never_reissues_a_400(monkeypatch):
-    from google.genai.errors import ClientError
-
-    error = ClientError(400, {"error": {"status": "INVALID_ARGUMENT"}})
-    analyzer, calls = _fake_analysis_analyzer(monkeypatch, [error])
-    with pytest.raises(ClientError):
-        analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
-    assert len(calls) == 1
 
 
 def test_analysis_cancelled_during_content_retry_wait_does_not_send_again(monkeypatch):
@@ -1046,6 +1049,27 @@ def _planning_analyzer(monkeypatch, responses, max_attempts=2):
 
     monkeypatch.setattr(analyzer, "_collect_stream_text", collect)
     return analyzer, calls
+
+
+def test_txt_classification_identifies_the_source_title_in_the_same_request(monkeypatch):
+    title = "架空の灯台の手紙"
+    source = f"創作ノート\n第一稿\n『{title}』　野村美香\n\n無線が鳴った。"
+    analyzer, calls = _planning_analyzer(monkeypatch, [
+        {"source_type": "NARRATIVE_PROSE", "source_title": title, "source_author": "野村美香"},
+    ])
+    analyzer.classification_max_output_tokens = 2048
+
+    classification = analyzer.classify_text_source(source)
+
+    assert classification.source_type == "NARRATIVE_PROSE"
+    assert classification.source_title == title
+    assert classification.source_author == "野村美香"
+    call, = calls
+    assert call["operation"] == "classify_text_source"
+    assert "Copy the work title" in call["contents"]
+    assert "Copy the credited author" in call["contents"]
+    assert "return null" in call["contents"]
+    assert call["contents"].endswith(source)
 
 
 @pytest.mark.parametrize(
@@ -1153,3 +1177,87 @@ def test_plan_retry_stops_before_next_request_on_cancel_or_deadline(monkeypatch,
         analyzer.plan_scenes(dag, context, characters, deadline=11.0 if stop == "deadline" else 70.0,
                              on_progress=progress)
     assert len(calls) == 1
+
+
+def test_policy_prompt_selects_important_events_for_this_edition_and_preserves_notes(monkeypatch):
+    from narravant.domain.import_duration import GenerationPolicy
+    from narravant.services.import_duration import make_duration_limit, make_duration_profile
+
+    dag, source, characters, output = _planning_input()
+    output["story_plan"]["important_event_ids"] = ["ev_1"]
+    scene = output["scenes"][0]
+    scene["retained_event_ids"] = ["ev_1"]
+    scene["omitted_event_ids"] = ["ev_2"]
+    scene["omitted_event_reasons"] = {"ev_2": "Condensed repetition"}
+    output["generation_notes"] = ["Retained the ending in narration."]
+    analyzer, calls = _planning_analyzer(monkeypatch, [output])
+    profile = make_duration_profile(scene_pause_ms=0, speaker_change_pause_ms=0, narrator_sentence_pause_ms=0)
+    policy = GenerationPolicy("shorten", make_duration_limit(10, profile), "Keep the ending but omit its dialogue.")
+    result = analyzer.plan_scenes(dag, source, characters, generation_policy=policy)
+    prompt = calls[0]["contents"]
+    assert '"estimated_playback_ceiling_seconds": 600' in prompt
+    assert '"content_requests": "Keep the ending but omit its dialogue."' in prompt
+    assert "Never add events or explanation to fill unused time" in prompt
+    assert "Every important event must be retained" not in prompt
+    assert "scene_japanese_character_ceiling_hint" not in prompt
+    assert result.generation_notes == ["Retained the ending in narration."]
+
+
+def test_fountain_reader_prompt_treats_fragments_as_data(monkeypatch):
+    analyzer, calls = _planning_analyzer(monkeypatch, [{"no_story_content": True, "events": []}])
+    analyzer.reader_max_output_tokens = 1024
+    text = "Dialogue continuing from the previous page."
+    analyzer.read_text_window(text, SourceAnchor.text(12, 12 + len(text)), source_format="fountain")
+    prompt = calls[0]["contents"]
+    assert "This window is a Fountain script" in prompt
+    assert "Do not infer missing" in prompt
+    assert prompt.endswith(text)
+
+
+def test_scene_prompts_carry_the_policy_and_only_actual_numeric_hints(monkeypatch):
+    from dataclasses import replace
+
+    from narravant.domain.import_duration import GenerationPolicy, SceneDurationBudget, SceneDurationFeedback
+    from narravant.services.import_duration import make_duration_limit, make_duration_profile
+    from narravant.services.narrative_adaptation import PlannedScene, SceneContext
+
+    body = {"fountain_body": "@MAYA\nI found the key."}
+    analyzer, calls = _planning_analyzer(monkeypatch, [body, body, {"issues": []}, body])
+    analyzer.scene_writing_max_output_tokens = 2048
+    analyzer.verification_max_attempts = 1
+    analyzer.verification_max_output_tokens = 1024
+    profile = make_duration_profile(scene_pause_ms=3000, speaker_change_pause_ms=1000, narrator_sentence_pause_ms=1000)
+    policy = GenerationPolicy("shorten", make_duration_limit(10, profile), "Keep the final exchange.")
+    budget = SceneDurationBudget(1, 60, 3000, 57000, None, 152)
+    scene = PlannedScene(
+        scene_number=1,
+        heading="INT. ROOM #1#",
+        source_unit_ids=["su_1"],
+        retained_event_ids=["ev_1"],
+        omitted_event_ids=["ev_2"],
+        omitted_event_reasons={"ev_2": "Repetition"},
+        purpose="Arrival",
+        characters=["MAYA"],
+        causal_notes="She finds the key.",
+    )
+    context = SceneContext(1, ("su_1",), (), (), generation_policy=policy, duration_budget=budget)
+    analyzer.write_scene(scene, context)
+    analyzer.write_scene(scene, replace(context, duration_budget=replace(budget, en_words_hint=None)))
+    analyzer.verify_scene(scene, "Scene.", scene_context=context, generation_policy=policy)
+    analyzer.revise_scene(
+        scene,
+        context,
+        "Scene.",
+        [],
+        generation_policy=policy,
+        duration_feedback=SceneDurationFeedback(1, 60, 75, 600, 622, "shorten"),
+    )
+    prompts = [call["contents"] for call in calls]
+    for prompt in prompts:
+        assert '"content_requests": "Keep the final exchange."' in prompt
+        assert "Never add events or explanation to fill unused time" in prompt
+    assert '"scene_english_word_ceiling_hint": 152' in prompts[0]
+    assert "scene_english_word_ceiling_hint" not in prompts[1]
+    assert "scene_japanese_character_ceiling_hint" not in prompts[0]
+    assert "An omission or merger approved in that plan is allowed." in prompts[2]
+    assert '"direction": "shorten"' in prompts[3]

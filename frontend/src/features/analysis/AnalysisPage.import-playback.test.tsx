@@ -4,9 +4,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-import { getDocument, getVersions, importDocument, saveImportDraft, updateDocument } from '@/api/documents'
+import { getDocument, getVersions, getImportGenerationOptions, importDocument, saveImportDraft, updateDocument } from '@/api/documents'
 import { streamTaskProgress } from '@/api/tasks'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { createVoice } from '@/api/voices'
@@ -15,9 +15,10 @@ import { AnalysisPage } from './AnalysisPage'
 import { ImportSessionProvider } from './ImportSessionProvider'
 import * as scriptScroll from './script-scroll'
 
+import { startImportFromDialog, testImportOptions } from './import-test-helpers'
 vi.mock('@/api/documents', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/documents')>(),
-  importDocument: vi.fn(), getDocument: vi.fn(), getVersions: vi.fn(),
+  getImportGenerationOptions: vi.fn(), importDocument: vi.fn(), getDocument: vi.fn(), getVersions: vi.fn(),
   saveImportDraft: vi.fn(), updateDocument: vi.fn(),
 }))
 vi.mock('@/api/tasks', () => ({ streamTaskProgress: vi.fn(), cancelTask: vi.fn() }))
@@ -50,6 +51,7 @@ class DraftWebSocket {
   close() { this.readyState = 3 }
 }
 
+beforeEach(() => vi.mocked(getImportGenerationOptions).mockResolvedValue(testImportOptions))
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals() })
 
 it('Import失敗のdialogに対象場面・停止理由・リトライ回数を表示する', async () => {
@@ -64,7 +66,7 @@ it('Import失敗のdialogに対象場面・停止理由・リトライ回数を�
     })
   })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const { container } = render(
+  render(
     <QueryClientProvider client={client}>
       <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider>
         <MemoryRouter initialEntries={['/analysis/new']}>
@@ -73,9 +75,7 @@ it('Import失敗のdialogに対象場面・停止理由・リトライ回数を�
       </VoiceLibraryProvider></LocaleProvider>
     </QueryClientProvider>,
   )
-  fireEvent.change(container.querySelector('input[type="file"]')!, {
-    target: { files: [new File(['合成小説'], 'synthetic.txt')] },
-  })
+  await startImportFromDialog(new File(['合成小説'], 'synthetic.txt'))
   const dialog = await screen.findByRole('dialog')
   expect(dialog).toHaveTextContent('場面2')
   expect(dialog).toHaveTextContent('2/2回')
@@ -114,7 +114,7 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
     callbacks.onCompleted?.({ import_draft: draft })
   })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const { container } = render(
+  render(
     <QueryClientProvider client={client}>
       <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider>
         <MemoryRouter initialEntries={['/analysis/new']}>
@@ -123,9 +123,7 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
       </VoiceLibraryProvider></LocaleProvider>
     </QueryClientProvider>,
   )
-  fireEvent.change(container.querySelector('input[type="file"]')!, {
-    target: { files: [new File([source], 'synthetic.fountain')] },
-  })
+  await startImportFromDialog(new File([source], 'synthetic.fountain'))
   fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
   const editor = await screen.findByRole('textbox', { name: '脚本本文' }) as HTMLTextAreaElement
   Object.defineProperty(editor, 'clientWidth', { value: 500 })
@@ -210,7 +208,7 @@ it.each([
   }
   const route = savedDocument ? `/analysis/${draft.document_id}` : '/analysis/new'
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const { container } = render(
+  render(
     <QueryClientProvider client={client}>
       <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider>
         <MemoryRouter initialEntries={[route]}>
@@ -219,9 +217,7 @@ it.each([
       </VoiceLibraryProvider></LocaleProvider>
     </QueryClientProvider>,
   )
-  if (!savedDocument) fireEvent.change(container.querySelector('input[type="file"]')!, {
-    target: { files: [new File([draft.source_fountain], 'synthetic.fountain')] },
-  })
+  if (!savedDocument) await startImportFromDialog(new File([draft.source_fountain], 'synthetic.fountain'))
   if (!savedDocument) fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
   const sceneInput = await screen.findByRole('spinbutton', { name: '再生開始シーン番号' })
   expect(sceneInput).toBeEnabled()
@@ -288,7 +284,7 @@ it('発音辞書と本文記法を一組の未保存ドラフトへ反映する'
   vi.mocked(importDocument).mockResolvedValue({ task_id: 'synthetic-import', status: 'queued', task_type: 'import_document' })
   vi.mocked(streamTaskProgress).mockImplementation(async (_id, callbacks) => { callbacks.onCompleted?.({ import_draft: draft }) })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const { container } = render(
+  render(
     <QueryClientProvider client={client}>
       <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider>
         <MemoryRouter initialEntries={['/analysis/new']}>
@@ -297,7 +293,7 @@ it('発音辞書と本文記法を一組の未保存ドラフトへ反映する'
       </VoiceLibraryProvider></LocaleProvider>
     </QueryClientProvider>,
   )
-  fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File([source], 'synthetic.fountain')] } })
+  await startImportFromDialog(new File([source], 'synthetic.fountain'))
   fireEvent.click(await screen.findByRole('button', { name: '結果を開く' }))
   const editor = await screen.findByRole('textbox', { name: '脚本本文' }) as HTMLTextAreaElement
   const annotated = source.replace('東海林', '{{東海林|しょうじ}}')

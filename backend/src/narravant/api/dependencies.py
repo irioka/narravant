@@ -122,6 +122,7 @@ def get_narrative_adaptation_service(
         planning_max_output_tokens=settings.gemini_planning_max_output_tokens,
         scene_writing_max_output_tokens=settings.gemini_scene_writing_max_output_tokens,
         verification_max_output_tokens=settings.gemini_verification_max_output_tokens,
+        parallel_verification_scenes=2,
     )
     return NarrativeAdaptationService(analyzer, config)
 

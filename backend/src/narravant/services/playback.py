@@ -109,12 +109,9 @@ def build_playback_plan(
         language_code = {"en": "en-US", "ja": "ja-JP"}.get(source_language)
     dictionary = read_pronunciation_dictionary(document_data.get("pronunciation_dictionary", {}))
     dictionary_language = reading_language(parsed)
-    raw_utterances = _playback_utterances(parsed)
-    spoken_heading_scenes = {
-        scene.scene_number for scene in parsed.scenes if FountainParser.spoken_scene_heading(scene.heading)
-    }
-
-    if not raw_utterances:
+    text_items = playback_text_items(parsed)
+    spoken_heading_scenes = {item.utterance.scene_number for item in text_items if item.is_scene_heading}
+    if not text_items:
         raise PlaybackPlanError(
             code="NO_UTTERANCES",
             message="No utterances found in screenplay source",
@@ -147,7 +144,11 @@ def build_playback_plan(
         if type(start_source_offset) is not int or not 0 <= start_source_offset < len(source_fountain):
             raise PlaybackPlanError("INVALID_PLAYBACK_REQUEST", "invalid source offset")
         target = next(
-            (u for u in raw_utterances if (u.scene_number, u.utterance_index) == (start_scene, start_utterance_index)),
+            (
+                item.utterance
+                for item in text_items
+                if (item.utterance.scene_number, item.utterance.utterance_index) == (start_scene, start_utterance_index)
+            ),
             None,
         )
         if (
@@ -159,7 +160,8 @@ def build_playback_plan(
 
     # Validate all utterances and resolve voices
     all_planned: list[PlannedUtterance] = []
-    for u in raw_utterances:
+    for item in text_items:
+        u = item.utterance
         speaker = (u.speaker or "").strip()
         if not speaker:
             raise PlaybackPlanError(
@@ -256,7 +258,7 @@ def build_playback_plan(
                 reading_hints=resolution.hints,
                 reading_diagnostics=resolution.diagnostics,
                 listener_voice=listener_voice,
-                is_scene_heading=u.utterance_index == 0 and u.scene_number in spoken_heading_scenes,
+                is_scene_heading=item.is_scene_heading,
             )
         )
 
@@ -290,7 +292,13 @@ def build_playback_plan(
     )
 
 
-def _playback_utterances(parsed: ParsedScript) -> list[UtteranceItem]:
+@dataclass(frozen=True)
+class PlaybackTextItem:
+    utterance: UtteranceItem
+    is_scene_heading: bool
+
+
+def playback_text_items(parsed: ParsedScript) -> tuple[PlaybackTextItem, ...]:
     """Add speakable scene-heading content to the playback-only utterance list."""
     existing_utterances = parsed.all_utterances()
     narrator_speaker = next(
@@ -304,20 +312,28 @@ def _playback_utterances(parsed: ParsedScript) -> list[UtteranceItem]:
         )
         narrator_speaker = "ナレーター" if has_japanese else "Narrator"
 
-    result: list[UtteranceItem] = []
+    result: list[PlaybackTextItem] = []
     for scene in parsed.scenes:
         spoken_heading = FountainParser.spoken_scene_heading(scene.heading)
         heading_offset = 0
         if spoken_heading:
             result.append(
-                UtteranceItem(
-                    scene_number=scene.scene_number,
-                    utterance_index=0,
-                    speaker=narrator_speaker,
-                    target_type="narrator",
-                    text=spoken_heading,
+                PlaybackTextItem(
+                    UtteranceItem(
+                        scene_number=scene.scene_number,
+                        utterance_index=0,
+                        speaker=narrator_speaker,
+                        target_type="narrator",
+                        text=spoken_heading,
+                    ),
+                    is_scene_heading=True,
                 )
             )
             heading_offset = 1
-        result.extend(replace(item, utterance_index=item.utterance_index + heading_offset) for item in scene.utterances)
-    return result
+        result.extend(
+            PlaybackTextItem(
+                replace(item, utterance_index=item.utterance_index + heading_offset), is_scene_heading=False
+            )
+            for item in scene.utterances
+        )
+    return tuple(result)

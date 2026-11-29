@@ -47,19 +47,6 @@ def database() -> DatabaseManager:
     return db
 
 
-def test_voice_registry_deduplicates_and_updates_latest_provider_metadata(database: DatabaseManager) -> None:
-    repository = VoiceRegistryRepository(database)
-
-    repository.upsert(_record("owner-a"))
-    repository.upsert(_record("owner-a", traits=None, expire_time=None))
-
-    records = repository.list("owner-a")
-    assert len(records) == 1
-    assert records[0].voice_traits == "warm narrator"
-    assert records[0].expire_time is None
-    assert records[0].availability == "available"
-
-
 def test_voice_registry_is_scoped_by_owner_and_requires_an_owner(database: DatabaseManager) -> None:
     repository = VoiceRegistryRepository(database)
     repository.upsert(_record("owner-a", traits="A traits"))
@@ -137,7 +124,7 @@ def test_init_schema_still_rejects_stale_database_sharing_table(database: Databa
         database.init_schema()
 
 
-def test_registry_persists_after_database_manager_restart(tmp_path) -> None:
+def test_registry_retains_one_updated_record_after_database_manager_restart(tmp_path) -> None:
     db_path = str(tmp_path / "narravant.sqlite3")
     first_manager = DatabaseManager(db_path)
     first_manager.init_schema()
@@ -145,12 +132,14 @@ def test_registry_persists_after_database_manager_restart(tmp_path) -> None:
     from dataclasses import replace
 
     record = replace(_record("owner-a"), display_name="Warm Velvet")
-    VoiceRegistryRepository(first_manager).upsert(record)
+    registry = VoiceRegistryRepository(first_manager)
+    registry.upsert(record)
+    registry.upsert(replace(record, voice_traits=None, expire_time=None))
 
     restarted_manager = DatabaseManager(db_path)
     restarted_manager.init_schema()
 
-    assert VoiceRegistryRepository(restarted_manager).get("owner-a", "voice_shared_1") == record
+    assert VoiceRegistryRepository(restarted_manager).list("owner-a") == [replace(record, expire_time=None)]
 
 
 def test_registry_name_cache_tracks_provider_without_preserving_a_local_alias(database):

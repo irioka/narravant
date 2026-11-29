@@ -1,6 +1,8 @@
 """場面検証の不正な根拠参照を、本文を漏らさず有限回取り直す。"""
 
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -107,6 +109,36 @@ def test_unexpected_transport_error_does_not_consume_semantic_retries(verificati
     with pytest.raises(RuntimeError):
         analyzer.verify_scene(plan, "PRIVATE_GENERATED_TEXT", scene_context=context)
     assert len(calls) == 1
+    assert "PRIVATE_" not in caplog.text
+
+
+@pytest.mark.parametrize("response_text", ['{"issues": []}', ""])
+def test_verification_output_limit_reports_the_scene_without_accepting_partial_output(
+    verification, caplog, response_text,
+):
+    analyzer, plan, context, _issue = verification
+    analyzer.generation_max_attempts = 2
+    analyzer.retry_backoff_seconds = 0
+    analyzer.model = "gemini-3.8-flash"
+    analyzer.thinking_level = "MEDIUM"
+    analyzer.processing_timeout_seconds = 60
+    analyzer._request_config = lambda _, **kwargs: {"max_output_tokens": kwargs["max_output_tokens"]}
+
+    async def response():
+        yield SimpleNamespace(text=response_text, candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")])
+
+    generate = AsyncMock(side_effect=lambda **_: response())
+    analyzer._create_client = lambda: SimpleNamespace(aio=SimpleNamespace(
+        models=SimpleNamespace(generate_content_stream=generate), aclose=AsyncMock(),
+    ))
+
+    with pytest.raises(NarrativeAdaptationError) as exc:
+        analyzer.verify_scene(plan, "PRIVATE_GENERATED_TEXT", scene_context=context)
+
+    assert exc.value.code == "ADAPTATION_VERIFICATION_FAILED"
+    assert exc.value.context == {"reason": "verification_output_limit", "phase": "verifying", "scene_number": 3}
+    assert generate.await_count == 2
+    assert "finish_reasons=['MAX_TOKENS']" in caplog.text
     assert "PRIVATE_" not in caplog.text
 
 

@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field, replace
+from itertools import batched
+from threading import Event, Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from narravant.core.fountain import FountainParser, is_parenthetical_line
-from narravant.core.speech_notation import AllowedPerformanceTag, parse_speech_notation
+from narravant.core.speech_notation import AllowedPerformanceTag, SpeechNotationError, parse_speech_notation
 from narravant.services.narrative_adaptation import NarrativeAdaptationError
 
 if TYPE_CHECKING:
+    from narravant.core.fountain import ParsedScene, ParsedScript, UtteranceItem
+    from narravant.services.narrative_adaptation import AdaptationResult
     from narravant.services.vertex_analysis import CanonicalAnalysis
 
 logger = logging.getLogger(__name__)
@@ -205,12 +211,177 @@ def apply_performance_review(
 class PerformanceContext:
     work_summary: str
     scene_intents: dict[int, str]
+    reviewed_turn_intents: tuple[dict[str, str | int], ...] = field(default=(), repr=False)
+    source_turns: tuple[dict[str, int], ...] = field(default=(), repr=False)
+
+
+def _turn_identity(turn: UtteranceItem) -> tuple[str, str]:
+    return turn.speaker, turn.text
+
+
+def _source_turns_by_scene(
+    draft: ParsedScript, fountain: str, adaptation: AdaptationResult
+) -> dict[int, tuple[dict[str, int], ...]]:
+    """Link only locally preserved dialogue to transient, anchored source evidence."""
+    source_text = adaptation.source_context.source_text
+    if source_text is None or adaptation.fountain != fountain or not adaptation.scene_contexts:
+        return {}
+    try:
+        source = FountainParser.parse(source_text)
+    except SpeechNotationError:
+        return {}
+
+    source_turns: dict[tuple[str, str], list[tuple[UtteranceItem, UtteranceItem | None]]] = defaultdict(list)
+    for source_scene in source.scenes:
+        previous = None
+        for turn in source_scene.utterances:
+            source_turns[_turn_identity(turn)].append((turn, previous))
+            previous = turn
+    draft_counts = Counter(_turn_identity(turn) for turn in draft.all_utterances())
+    scene_uses = Counter(
+        event.event_id for context in adaptation.scene_contexts.values() for event in context.retained_events
+    )
+    by_scene = {}
+    for scene in draft.scenes:
+        context = adaptation.scene_contexts.get(scene.scene_number)
+        if context is None or context.scene_number != scene.scene_number:
+            continue
+        anchors = [
+            anchor
+            for event in context.retained_events
+            if scene_uses[event.event_id] == 1
+            and (anchor := event.source_anchor).kind == "text"
+            and anchor.start_offset is not None
+            and anchor.end_offset is not None
+            and 0 <= anchor.start < anchor.end <= len(source_text)
+        ]
+        if not anchors:
+            continue
+        notes = []
+        for index, turn in enumerate(scene.utterances):
+            key = _turn_identity(turn)
+            matches = source_turns.get(key, [])
+            if turn.target_type != "character" or turn.listener or len(matches) != 1 or draft_counts[key] != 1:
+                continue
+            original, original_previous = matches[0]
+            previous = scene.utterances[index - 1] if index else None
+            if (
+                original.target_type != "character"
+                or original.listener
+                or not original.source_spans
+                or original_previous is None
+                or previous is None
+            ):
+                continue
+            previous_key = _turn_identity(original_previous)
+            if (
+                _turn_identity(previous) != previous_key
+                or len(source_turns[previous_key]) != 1
+                or draft_counts[previous_key] != 1
+                or original_previous.target_type != "character"
+                or previous.target_type != "character"
+                or original_previous.listener
+                or previous.listener
+                or not original_previous.source_spans
+            ):
+                continue
+            spans = (*original_previous.source_spans, *original.source_spans)
+            if any(
+                all(anchor.start <= span.source_start < span.source_end <= anchor.end for span in spans)
+                for anchor in anchors
+            ):
+                notes.append({
+                    "utterance_index": turn.utterance_index,
+                    "previous_utterance_index": previous.utterance_index,
+                })
+                if len(notes) == 4:
+                    break
+        if notes:
+            by_scene[scene.scene_number] = tuple(notes)
+    return by_scene
+
+
+@dataclass(frozen=True)
+class SourcePerformanceIntent:
+    """One manually reviewed annotation for an exact turn of a frozen draft."""
+
+    scene_number: int
+    utterance_index: int
+    speaker: str
+    utterance_text: str = field(repr=False)
+    event_id: str
+    source_excerpt: str = field(repr=False)
+    purpose: str = field(repr=False)
+    known: str = field(default="", repr=False)
+    restraint: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class ReviewedPerformanceEvidence:
+    """Opt-in research input; it stays in memory and is not draft metadata."""
+
+    adaptation: AdaptationResult = field(repr=False)
+    intents: tuple[SourcePerformanceIntent, ...] = field(repr=False)
+
+    def for_draft(self, source_fountain: str, parsed: ParsedScript) -> dict[int, tuple[dict[str, str | int], ...]]:
+        adaptation = self.adaptation
+        if adaptation.fountain != source_fountain or adaptation.source_context.source_text is None:
+            return {}
+
+        turns = {(u.scene_number, u.utterance_index): u for u in parsed.all_utterances()}
+        event_usage = Counter(
+            event.event_id for context in adaptation.scene_contexts.values() for event in context.retained_events
+        )
+        results: dict[int, dict[int, dict[str, str | int]]] = {}
+        for intent in self.intents:
+            turn = turns.get((intent.scene_number, intent.utterance_index))
+            context = adaptation.scene_contexts.get(intent.scene_number)
+            if (
+                turn is None
+                or turn.listener
+                or turn.speaker != intent.speaker
+                or turn.text != intent.utterance_text
+                or context is None
+                or context.scene_number != intent.scene_number
+                or event_usage[intent.event_id] != 1
+            ):
+                continue
+            event = next((event for event in context.retained_events if event.event_id == intent.event_id), None)
+            excerpt = intent.source_excerpt.strip()
+            notes = {key: value.strip() for key, value in (
+                ("purpose", intent.purpose), ("known", intent.known), ("restraint", intent.restraint),
+            )}
+            if (
+                event is None
+                or event.source_anchor.kind != "text"
+                or not 1 <= len(excerpt) <= 400
+                or not notes["purpose"]
+                or any(len(note) > 160 for note in notes.values())
+            ):
+                continue
+            try:
+                anchored_text = adaptation.source_context.resolve_anchor(event.source_anchor)
+            except NarrativeAdaptationError:
+                continue
+            if not isinstance(anchored_text, str):
+                continue
+            first_match = anchored_text.find(excerpt)
+            if first_match < 0 or first_match != anchored_text.rfind(excerpt):
+                continue
+
+            scene = results.setdefault(intent.scene_number, {})
+            if len(scene) < 4:
+                scene.setdefault(
+                    intent.utterance_index, {"utterance_index": intent.utterance_index, **notes}
+                )
+        return {number: tuple(entries.values()) for number, entries in results.items()}
 
 
 @dataclass(frozen=True)
 class PerformanceReviewConfig:
     max_attempts: int = 2
     window_max_characters: int = 24000
+    parallel_scenes: int = 1
 
 
 class PerformanceGenerationClient(Protocol):
@@ -242,23 +413,27 @@ class PerformanceReviewService:
 
     def _request(
         self,
-        request: Callable[[], Any],
+        request: Callable[[str | None], Any],
         validate: Callable[[Any], Any],
         *,
         scene: int,
         deadline: float,
         ensure_not_cancelled: Callable[[], None],
     ) -> Any:
-        for attempt in range(min(self.config.max_attempts, 2)):
+        retry_reason = None
+        attempts = min(self.config.max_attempts, 2)
+        for attempt in range(1, attempts + 1):
             self._check(deadline, ensure_not_cancelled)
             try:
-                result = validate(request())
+                result = validate(request(retry_reason))
             except ValueError as exc:
                 reason = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
                 if reason not in _PERFORMANCE_VALIDATION_REASONS:
                     reason = "invalid_response"
-                logger.warning(
-                    "performance_review scene=%d attempt=%d reason=%s", scene, attempt + 1, reason,
+                retry_reason = reason
+                logger.log(
+                    logging.INFO if attempt < attempts else logging.WARNING,
+                    "performance_review scene=%d attempt=%d reason=%s", scene, attempt, reason,
                 )
                 continue
             self._check(deadline, ensure_not_cancelled)
@@ -312,7 +487,7 @@ class PerformanceReviewService:
                 return value
 
             values = self._request(
-                lambda text=text, numbers=scene_numbers: self.client.summarize_performance_window(
+                lambda _retry_reason, text=text, numbers=scene_numbers: self.client.summarize_performance_window(
                     text,
                     numbers,
                     analysis,
@@ -351,46 +526,101 @@ class PerformanceReviewService:
         ensure_not_cancelled: Callable[[], None],
         on_progress: Callable[[int], None],
         preserve_existing_directions: bool,
+        reviewed_evidence: ReviewedPerformanceEvidence | None = None,
+        source_adaptation: AdaptationResult | None = None,
     ) -> str:
         context = self.build_performance_context(
             source_fountain, analysis, deadline=deadline, ensure_not_cancelled=ensure_not_cancelled
         )
-        scenes = FountainParser.parse(source_fountain).scenes
-        edits: list[TurnPerformance] = []
-        for index, scene in enumerate(scenes):
+        parsed = FountainParser.parse(source_fountain)
+        scenes = parsed.scenes
+        reviewed_intents = reviewed_evidence.for_draft(source_fountain, parsed) if reviewed_evidence else {}
+        source_turns = (
+            _source_turns_by_scene(parsed, source_fountain, source_adaptation)
+            if source_adaptation is not None else {}
+        )
+        stopped = Event()
+        cancellation_lock = Lock()
+
+        def check_running() -> None:
+            with cancellation_lock:
+                if stopped.is_set():
+                    raise RuntimeError("performance_review_batch_stopped")
+                ensure_not_cancelled()
+
+        def review_scene(item: tuple[int, ParsedScene]) -> list[TurnPerformance]:
+            index, scene = item
+            turn_intents = reviewed_intents.get(scene.scene_number, ())
+            grounded_turns = source_turns.get(scene.scene_number, ())
+            scene_context = (
+                replace(context, reviewed_turn_intents=turn_intents, source_turns=grounded_turns)
+                if turn_intents or grounded_turns else context
+            )
             related = (scenes[index - 1].utterances[-2:] if index else []) + (
                 scenes[index + 1].utterances[:2] if index + 1 < len(scenes) else []
             )
 
-            def validate(result: PerformanceReviewResult, scene=scene) -> PerformanceReviewResult:
+            def validate(result: PerformanceReviewResult) -> PerformanceReviewResult:
                 if any(e.scene_number != scene.scene_number for e in result.edits):
                     raise ValueError("performance_wrong_scene")
                 apply_performance_review(
-                    source_fountain, [*edits, *result.edits], preserve_existing_directions=preserve_existing_directions
+                    source_fountain, result.edits, preserve_existing_directions=preserve_existing_directions
                 )
                 return result
 
+            def request(retry_reason: str | None) -> PerformanceReviewResult:
+                return self.client.review_scene_performance(
+                    scene.scene_number,
+                    scene.utterances,
+                    scene_context,
+                    related_turns=related,
+                    source_cards=source_cards,
+                    deadline=deadline,
+                    preserve_existing_directions=preserve_existing_directions,
+                    ensure_not_cancelled=check_running,
+                    **({"retry_reason": retry_reason} if retry_reason else {}),
+                )
+
             try:
-                result = self._request(
-                    lambda scene=scene, related=related: self.client.review_scene_performance(
-                        scene.scene_number,
-                        scene.utterances,
-                        context,
-                        related_turns=related,
-                        source_cards=source_cards,
-                        deadline=deadline,
-                        preserve_existing_directions=preserve_existing_directions,
-                        ensure_not_cancelled=ensure_not_cancelled,
-                    ),
+                return self._request(
+                    request,
                     validate,
                     scene=scene.scene_number,
                     deadline=deadline,
-                    ensure_not_cancelled=ensure_not_cancelled,
-                )
+                    ensure_not_cancelled=check_running,
+                ).edits
             except _PerformanceResponseExhausted:
                 logger.warning("performance_review scene=%d reason=scene_edits_skipped", scene.scene_number)
-                result = PerformanceReviewResult(edits=[])
-            edits.extend(result.edits)
+                return []
+
+        def review_results() -> Iterator[list[TurnPerformance]]:
+            workers = min(max(1, self.config.parallel_scenes), len(scenes))
+            if workers <= 1:
+                yield from map(review_scene, enumerate(scenes))
+                return
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="performance-review") as pool:
+                for batch in batched(enumerate(scenes), workers):
+                    self._check(deadline, check_running)
+                    futures = [pool.submit(review_scene, item) for item in batch]
+                    completed, _ = wait(futures, return_when=FIRST_EXCEPTION)
+                    for future in futures:
+                        if future in completed and future.exception() is not None:
+                            stopped.set()
+                            future.result()
+                    yield from (future.result() for future in futures)
+
+        edits: list[TurnPerformance] = []
+        for index, scene_edits in enumerate(review_results()):
+            self._check(deadline, check_running)
+            try:
+                if scene_edits:
+                    apply_performance_review(
+                        source_fountain, [*edits, *scene_edits],
+                        preserve_existing_directions=preserve_existing_directions,
+                    )
+                    edits.extend(scene_edits)
+            except ValueError:
+                logger.warning("performance_review scene=%d reason=scene_merge_rejected", scenes[index].scene_number)
             on_progress(index + 1)
         self._check(deadline, ensure_not_cancelled)
         return apply_performance_review(

@@ -20,6 +20,7 @@ from narravant.core.valence_vector import (
     ValenceVectorizationProfile,
     load_valence_vectorization_profile,
 )
+from narravant.domain.import_duration import MAX_DURATION_MINUTES
 
 
 class SettingsError(RuntimeError):
@@ -27,7 +28,8 @@ class SettingsError(RuntimeError):
 
 
 LOG_LEVEL_NAMES = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
-ALLOWED_THINKING_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH", "XHIGH"})
+THINKING_LEVEL_ORDER = ("LOW", "MEDIUM", "HIGH", "XHIGH")
+ALLOWED_THINKING_LEVELS = frozenset(THINKING_LEVEL_ORDER)
 ThinkingLevel = Literal["LOW", "MEDIUM", "HIGH", "XHIGH"]
 _OVERRIDE_LIMIT_KEYS = frozenset(
     {
@@ -37,7 +39,34 @@ _OVERRIDE_LIMIT_KEYS = frozenset(
         "http_timeout_milliseconds",
     }
 )
-_OPERATION_SETTING_KEYS = frozenset({"model", "thinking_level"})
+_OPERATION_SETTING_KEYS = frozenset({"model", "thinking_level", "max_output_tokens"})
+# Map runtime fields to their grouped YAML settings.
+_PROCESS_SETTING_PATHS = {
+    "performance_review_max_attempts": ("shared_limits", "performance_review", "max_attempts"),
+    "performance_review_max_output_tokens": ("shared_limits", "performance_review", "max_output_tokens"),
+    "performance_context_window_max_characters": ("operation_settings", "performance_context", "window_max_characters"),
+    "source_voice_traits_max_attempts": ("operation_settings", "source_voice_traits", "max_attempts"),
+    "source_voice_traits_max_output_tokens": ("operation_settings", "source_voice_traits", "max_output_tokens"),
+    "analysis_max_attempts": ("operation_settings", "screenplay_analysis", "max_attempts"),
+    "max_main_characters": ("operation_settings", "screenplay_analysis", "default_max_character_profiles"),
+    "planning_max_attempts": ("operation_settings", "plan_scenes", "max_attempts"),
+    "planning_max_output_tokens": ("operation_settings", "plan_scenes", "max_output_tokens"),
+    "voice_design_max_attempts": ("operation_settings", "voice_design", "max_attempts"),
+    "import_continuation_max_attempts": ("shared_limits", "screenplay_conversion", "max_attempts"),
+    "import_max_fountain_characters": ("shared_limits", "screenplay_conversion", "max_fountain_characters"),
+    "text_reader_source_unit_max_characters": ("operation_settings", "read_text_window", "window_max_characters"),
+    "text_reader_source_unit_overlap_characters": ("operation_settings", "read_text_window", "overlap_characters"),
+    "pdf_classifier_page_window": ("operation_settings", "classify_pdf_window", "window_pages"),
+    "pdf_reader_page_window": ("operation_settings", "read_pdf_window", "window_pages"),
+    "pdf_reader_page_overlap": ("operation_settings", "read_pdf_window", "overlap_pages"),
+    "reader_refinement_max_attempts": ("operation_settings", "read_text_window", "max_attempts"),
+    "scene_regeneration_max_attempts": ("shared_limits", "scene_generation", "max_attempts"),
+    "scene_writing_max_output_tokens": ("shared_limits", "scene_generation", "max_output_tokens"),
+    "classification_max_output_tokens": ("shared_limits", "source_classification", "max_output_tokens"),
+    "reader_max_output_tokens": ("shared_limits", "source_reading", "max_output_tokens"),
+    "verification_max_output_tokens": ("operation_settings", "verify_scene", "max_output_tokens"),
+    "verification_max_attempts": ("operation_settings", "verify_scene", "max_attempts"),
+}
 
 
 def _required_environment(name: str) -> str:
@@ -128,7 +157,15 @@ def _parse_operation_settings(gemini: dict[str, Any]) -> dict[str, GeminiOperati
             raise SettingsError("gemini.operation_settings keys must be non-empty strings")
         if not isinstance(raw_entry, dict):
             raise SettingsError(f"gemini.operation_settings.{op_name} must be a mapping")
-        if set(raw_entry) - _OPERATION_SETTING_KEYS:
+        normalized_name = op_name.strip()
+        allowed_keys = _OPERATION_SETTING_KEYS | {
+            key
+            for section, name, key in _PROCESS_SETTING_PATHS.values()
+            if section == "operation_settings" and name == normalized_name
+        }
+        if normalized_name == "screenplay_analysis":
+            allowed_keys = allowed_keys | {"short_script"}
+        if set(raw_entry) - allowed_keys:
             raise SettingsError(f"gemini.operation_settings.{op_name} contains unsupported settings")
         model: str | None = None
         if "model" in raw_entry and raw_entry["model"] is not None:
@@ -144,7 +181,18 @@ def _parse_operation_settings(gemini: dict[str, Any]) -> dict[str, GeminiOperati
                     f"gemini.operation_settings.{op_name}.thinking_level must be LOW, MEDIUM, HIGH, or XHIGH"
                 )
             thinking_level = raw_level.strip().upper()
-        parsed[op_name.strip()] = GeminiOperationSetting(model=model, thinking_level=thinking_level)
+        parsed[normalized_name] = GeminiOperationSetting(
+            model=model,
+            thinking_level=thinking_level,
+            short_script=_parse_short_script_analysis(gemini, op_name) if "short_script" in raw_entry else None,
+            max_output_tokens=(
+                _required_strict_positive_integer(
+                    {"gemini": gemini}, "gemini", "operation_settings", op_name, "max_output_tokens"
+                )
+                if "max_output_tokens" in raw_entry
+                else None
+            ),
+        )
     return parsed
 
 
@@ -164,6 +212,16 @@ class GeminiOperationSetting:
 
     model: str | None = None
     thinking_level: str | None = None
+    short_script: GeminiShortScriptAnalysis | None = None
+    max_output_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class GeminiShortScriptAnalysis:
+    max_scenes: int
+    max_characters: int
+    model: str
+    thinking_level: str
 
 
 @dataclass(frozen=True)
@@ -189,6 +247,54 @@ def _required_yaml_value(data: dict[str, Any], *path: str) -> Any:
         dotted_path = ".".join(path)
         raise SettingsError(f"Required config.yaml key {dotted_path} is not configured")
     return value
+
+
+def _required_strict_positive_integer(data: dict[str, Any], *path: str, maximum: int | None = None) -> int:
+    raw = _required_yaml_value(data, *path)
+    if type(raw) is not int or raw < 1 or (maximum is not None and raw > maximum):
+        bounds = f"1 to {maximum}" if maximum is not None else "at least 1"
+        raise SettingsError(f"Required config.yaml key {'.'.join(path)} must be an integer {bounds}")
+    return raw
+
+
+def _validate_shared_limits(gemini: dict[str, Any]) -> None:
+    limits = gemini.get("shared_limits", {})
+    if not isinstance(limits, dict):
+        raise SettingsError("gemini.shared_limits must be a mapping")
+    for name, entry in limits.items():
+        allowed = {
+            key
+            for section, group, key in _PROCESS_SETTING_PATHS.values()
+            if section == "shared_limits" and group == name
+        }
+        if not allowed:
+            raise SettingsError(f"gemini.shared_limits.{name} is not a supported group")
+        if not isinstance(entry, dict):
+            raise SettingsError(f"gemini.shared_limits.{name} must be a mapping")
+        if set(entry) - allowed:
+            raise SettingsError(f"gemini.shared_limits.{name} contains unsupported settings")
+
+
+def _parse_short_script_analysis(gemini: dict[str, Any], operation: str) -> GeminiShortScriptAnalysis | None:
+    raw = gemini["operation_settings"][operation]["short_script"]
+    if raw is None:
+        return None
+    path = ("gemini", "operation_settings", operation, "short_script")
+    label = ".".join(path)
+    if not isinstance(raw, dict):
+        raise SettingsError(f"{label} must be a mapping or null")
+    if set(raw) - {"max_scenes", "max_characters", "model", "thinking_level"}:
+        raise SettingsError(f"{label} contains unsupported settings")
+    config = {"gemini": gemini}
+    initial = _required_non_empty_string(config, *path, "thinking_level").upper()
+    if initial not in ALLOWED_THINKING_LEVELS:
+        raise SettingsError(f"{label}.thinking_level must be LOW, MEDIUM, HIGH, or XHIGH")
+    return GeminiShortScriptAnalysis(
+        max_scenes=_required_strict_positive_integer(config, *path, "max_scenes"),
+        max_characters=_required_strict_positive_integer(config, *path, "max_characters"),
+        model=_required_non_empty_string(config, *path, "model"),
+        thinking_level=initial,
+    )
 
 
 @dataclass(frozen=True)
@@ -242,6 +348,8 @@ class Settings:
     emotion_arc_max_points: int
     sse_heartbeat_interval_seconds: int
     sse_poll_interval_milliseconds: int
+    file_import_default_max_duration_minutes: int
+    file_import_shortening_max_source_characters: int
     file_import_max_size_mb: int
     file_import_pdf_max_pages: int
     file_import_fdx_max_depth: int
@@ -377,6 +485,7 @@ class Settings:
         }
         model_overrides = _parse_model_overrides(gemini_section)
         operation_settings = _parse_operation_settings(gemini_section)
+        _validate_shared_limits(gemini_section)
 
         # モデル名に対応する上書きを解決し、以後は共通の設定検証を通す。
         raw_overrides = gemini_section["model_overrides"]
@@ -410,17 +519,12 @@ class Settings:
         log_level = _required_environment("LOG_LEVEL").upper()
         if log_level not in LOG_LEVEL_NAMES:
             raise SettingsError("LOG_LEVEL must be a standard Python log level")
-        positive_gemini_integers: dict[str, int] = {}
+        positive_gemini_integers = {
+            key: _required_strict_positive_integer(raw_config, "gemini", *path)
+            for key, path in _PROCESS_SETTING_PATHS.items()
+        }
         for key in (
-            "performance_review_max_attempts",
-            "performance_review_max_output_tokens",
-            "performance_context_window_max_characters",
-            "source_voice_traits_max_attempts",
-            "source_voice_traits_max_output_tokens",
-            "analysis_max_attempts",
-            "planning_max_attempts",
             "generation_max_attempts",
-            "voice_design_max_attempts",
             "retry_backoff_seconds",
             "connection_timeout_seconds",
             "chunk_timeout_seconds",
@@ -428,29 +532,10 @@ class Settings:
             "http_timeout_milliseconds",
             "minimum_output_tokens",
             "max_output_tokens",
-            "max_main_characters",
-            "import_continuation_max_attempts",
-            "import_max_fountain_characters",
-            "text_reader_source_unit_max_characters",
-            "text_reader_source_unit_overlap_characters",
-            "pdf_classifier_page_window",
-            "pdf_reader_page_window",
-            "pdf_reader_page_overlap",
-            "reader_refinement_max_attempts",
-            "scene_regeneration_max_attempts",
-            "classification_max_output_tokens",
-            "reader_max_output_tokens",
-            "planning_max_output_tokens",
-            "scene_writing_max_output_tokens",
-            "verification_max_output_tokens",
-            "verification_max_attempts",
         ):
-            try:
-                positive_gemini_integers[key] = int(_required_yaml_value(raw_config, "gemini", key))
-            except (TypeError, ValueError) as exc:
-                raise SettingsError(f"gemini.{key} must be an integer") from exc
-            if positive_gemini_integers[key] < 1:
-                raise SettingsError(f"gemini.{key} must be at least 1")
+            positive_gemini_integers[key] = _parse_positive_int(
+                _required_yaml_value(raw_config, "gemini", key), f"gemini.{key}"
+            )
         playback_tts_max_attempts = cls._required_positive_integer(raw_config, "playback", "tts_max_attempts")
         playback_scene_pause_duration_ms = cls._required_nonnegative_integer(
             raw_config, "playback", "scene_pause_duration_ms"
@@ -472,11 +557,12 @@ class Settings:
             >= positive_gemini_integers["text_reader_source_unit_max_characters"]
         ):
             raise SettingsError(
-                "gemini.text_reader_source_unit_overlap_characters "
-                "must be less than text_reader_source_unit_max_characters"
+                "gemini.operation_settings.read_text_window.overlap_characters must be less than window_max_characters"
             )
         if positive_gemini_integers["pdf_reader_page_overlap"] >= positive_gemini_integers["pdf_reader_page_window"]:
-            raise SettingsError("gemini.pdf_reader_page_overlap must be less than pdf_reader_page_window")
+            raise SettingsError(
+                "gemini.operation_settings.read_pdf_window.overlap_pages must be less than window_pages"
+            )
         try:
             safety_threshold = validate_safety_threshold(_required_yaml_value(raw_config, "gemini", "safety_threshold"))
         except ValueError as exc:
@@ -546,6 +632,12 @@ class Settings:
             emotion_arc_max_points=emotion_arc_max_points,
             sse_heartbeat_interval_seconds=int(_required_yaml_value(raw_config, "sse", "heartbeat_interval_seconds")),
             sse_poll_interval_milliseconds=int(_required_yaml_value(raw_config, "sse", "poll_interval_milliseconds")),
+            file_import_default_max_duration_minutes=_required_strict_positive_integer(
+                raw_config, "file_import", "default_max_duration_minutes", maximum=MAX_DURATION_MINUTES
+            ),
+            file_import_shortening_max_source_characters=_required_strict_positive_integer(
+                raw_config, "file_import", "shortening_max_source_characters"
+            ),
             file_import_max_size_mb=int(_required_yaml_value(raw_config, "file_import", "max_size_mb")),
             file_import_pdf_max_pages=int(_required_yaml_value(raw_config, "file_import", "pdf_max_pages")),
             file_import_fdx_max_depth=int(_required_yaml_value(raw_config, "file_import", "fdx_max_depth")),
