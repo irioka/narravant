@@ -340,7 +340,7 @@ BOB
 (calmly)
 Third line.
 
-BOB (CONT’D)
+BOB (CONT\u2019D)
 Fourth line.
 """
     parsed = FountainParser.parse(script)

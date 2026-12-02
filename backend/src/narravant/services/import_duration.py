@@ -39,7 +39,7 @@ _HALF_WIDTH_KANA = re.compile(r"[\uff66-\uff9f]+")
 _FULL_WIDTH_ALPHANUMERIC = str.maketrans(
     {chr(code + 0xFEE0): chr(code) for code in map(ord, string.digits + string.ascii_letters)}
 )
-_WORD_CONNECTORS = frozenset("'’‐‑-")
+_WORD_CONNECTORS = frozenset("'\u2019‐‑-")
 _JAPANESE_MARKS = frozenset("々〆〻〇ー〡〢〣〤〥〦〧〨〩")
 
 

@@ -54,7 +54,7 @@ const LISTENER_NOTE = /^\[\[listener:([^\[\]\r\n]+)\]\]$/
 // backendのPERFORMANCE_TAGSと同じ公式表記。backendの契約テストで集合の一致を検査する。
 const SPEECH_TAGS = /<(?:argh|breath|heavy breath|exhales|cackle|cheer|chuckle|chuckles|cough|cry|gasp|giggle|groan|growl|grunt|grr|hiss|laugh|laughter|moan|pant|pff|phew|scream|shout|shriek|sigh|sighs|sneeze|snicker|snort|sob|throat-clearing|tsk|whimper|whispers|whispering|yawn|short pause|long pause)>/g
 const SENTENCE_ENDINGS = new Set('。．.!！？?？…')
-const CLOSING_PUNCTUATION = new Set('」』）)]}’"〉》')
+const CLOSING_PUNCTUATION = new Set('」』）)]}\u2019"〉》')
 
 function isListenerNoteCandidate(line: string): boolean {
   return line.toLowerCase().startsWith(LISTENER_NOTE_PREFIX)

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 MAX_TTS_SEGMENT_CHARACTERS = 180
 _SENTENCE_ENDINGS = frozenset("。！？!?…")
 _CLAUSE_ENDINGS = frozenset("、，,;；:")
-_CLOSING_PUNCTUATION = frozenset('」』）)]}’”"〉》')
+_CLOSING_PUNCTUATION = frozenset('」』）)]}\u2019”"〉》')
 _NON_TERMINAL_ABBREVIATIONS = frozenset({"dr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "e.g.", "i.e."})
 _TAG_SPELLINGS = tuple(f"<{tag}>" for tag in PERFORMANCE_TAGS)
 

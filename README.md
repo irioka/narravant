@@ -124,6 +124,8 @@ See [REFERENCES.md](REFERENCES.md) for the research and technical specifications
 
 See [Contributing](CONTRIBUTING.md) for bug reports and suggestions. You can also read the [security policy](SECURITY.md) and [accessibility statement](ACCESSIBILITY.md).
 
+If you'd like to support NARRAVANT's development, you can do so through [GitHub Sponsors](https://github.com/sponsors/irioka).
+
 ## License
 
 The software is licensed under the [MIT License](LICENSE), Copyright (c) 2026 Masayuki Irioka. It does not grant rights to imported books, third-party assets, or generated audio. You are responsible for permission to adapt and distribute the material you use.

@@ -124,6 +124,8 @@ NARRAVANT が参照する研究・技術仕様と、その利用箇所・適用�
 
 不具合や改善案は[参加方法](CONTRIBUTING.ja.md)を参照してください。[セキュリティ方針](SECURITY.ja.md)、[アクセシビリティ](ACCESSIBILITY.ja.md)も参照できます。
 
+NARRAVANT の開発は [GitHub Sponsors](https://github.com/sponsors/irioka) から支援できます。
+
 ## ライセンス
 
 ソフトウェアには [MIT License](LICENSE)（Copyright (c) 2026 Masayuki Irioka）を採用しています。入力した本、第三者の素材、生成音声の利用権はこのライセンスでは付与されません。翻案・配布する作品の権利確認は利用者が行ってください。
