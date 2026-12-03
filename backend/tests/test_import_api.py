@@ -40,17 +40,17 @@ from narravant.services.narrative_adaptation import (
 from narravant.services.reanalysis import ImportDraftReanalysisService
 from narravant.services.tasks import EphemeralTaskEvents, TaskManager
 from narravant.services.vertex_analysis import CanonicalAnalysis
-from narravant.storage.gcs import InMemoryScriptStorageClient
-from narravant.storage.local import LocalScriptStorageClient
+from storage_fixtures import payload_count
 
 
 def _native_bytes() -> bytes:
     return json.dumps(
         {
             "format": "narravant-native",
-            "format_version": 1,
+            "format_version": 2,
             "exported_at": "2026-09-12T12:34:56Z",
             "document": {
+                "pronunciation_dictionary": {"schema_version": 1, "initialization": "not_started", "entries": []},
                 "title": "Native",
                 "source_fountain": "Title: Native\n\nINT. ROOM - DAY #1#\n\nAction.\n",
                 "metadata": {
@@ -141,16 +141,15 @@ class TransientPdfAdapter:
         raise RuntimeError("upstream-only diagnostic must not reach the application log")
 
 
-def _service() -> tuple[ImportService, DocumentRepository, InMemoryScriptStorageClient, TaskManager]:
+def _service() -> tuple[ImportService, DocumentRepository, DocumentRepository, TaskManager]:
     db = DatabaseManager(":memory:")
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient("test-narravant-bucket")
+    storage = repository
     tasks = TaskManager(TaskRepository(db), ephemeral_events=EphemeralTaskEvents())
     service = ImportService(
         repository,
-        storage,
         tasks,
         ImportDraftStore(3600),
         NoGeminiAnalyzer(),
@@ -188,7 +187,7 @@ def test_import_cancelled_before_worker_start_never_runs_analysis():
     assert tasks.events_after(task_id, 0)[-1].event_type == "cancelled"
     assert service.drafts.get(task_id) is None
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
 
 
 def test_import_cancel_between_queued_read_and_start_cas(monkeypatch):
@@ -224,7 +223,7 @@ def test_import_cancel_between_queued_read_and_start_cas(monkeypatch):
     assert [e.event_type for e in tasks.events_after(task_id, 0)].count("cancelled") == 1
     assert service.drafts.get(task_id) is None
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
 
 
 @pytest.mark.asyncio
@@ -344,7 +343,7 @@ def test_native_import_keeps_every_content_store_empty_until_explicit_save() -> 
     task = tasks.repository.get(task_id)
     assert task is not None and task["status"] == "completed"
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}  # type: ignore[attr-defined]
+    assert payload_count(storage) == 0  # type: ignore[attr-defined]
     persisted_payloads = [event.payload for event in tasks.events_after(task_id, 0) if event.event_type != "completed"]
     assert all("source_fountain" not in json.dumps(payload) for payload in persisted_payloads)
     completed = tasks.events_after(task_id, 0)[-1]
@@ -357,7 +356,6 @@ def test_native_import_keeps_every_content_store_empty_until_explicit_save() -> 
     assert repository.get_document(document_id) is not None
     persisted, _ = storage.read_structured_script(document_id, 1)
     assert persisted["metadata"]["title"] == "Native"
-    assert storage.read_search_text(document_id) == persisted["source_fountain"]
 
 
 def test_import_after_a_saved_document_always_creates_a_distinct_unsaved_draft() -> None:
@@ -485,7 +483,7 @@ def test_import_draft_reanalysis_uses_editor_fountain_without_publishing_a_docum
     assert analyzed_sources == [source_fountain]
     assert import_service.drafts.get(import_task_id).structured == original_draft  # type: ignore[union-attr]
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}  # type: ignore[attr-defined]
+    assert payload_count(storage) == 0  # type: ignore[attr-defined]
     assert completed.payload["reanalysis"]["emotion_arc"]["characters"] == {"BOB": [6]}
     assert source_fountain not in json.dumps(completed.payload)
 
@@ -507,7 +505,7 @@ def test_import_save_publishes_the_current_client_edited_draft_atomically() -> N
     draft = service.drafts.get(task_id)
     assert draft is not None
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}  # type: ignore[attr-defined]
+    assert payload_count(storage) == 0  # type: ignore[attr-defined]
 
     metadata = deepcopy(draft.structured["metadata"])
     metadata["synopsis"] = "Edited synopsis"
@@ -533,7 +531,6 @@ def test_import_save_publishes_the_current_client_edited_draft_atomically() -> N
     assert persisted["analysis"]["characters"][0]["external_goal"] == "Edited goal"
     assert persisted["analysis"]["turning_points"][0]["label"] == "Opportunity"
     assert persisted["emotion_arc"]["valence_vector"] != [999.0] * 10
-    assert storage.read_search_text(document_id) == persisted["source_fountain"]
 
 
 @pytest.mark.asyncio
@@ -585,7 +582,6 @@ async def test_import_save_api_accepts_and_publishes_the_current_client_draft() 
         task_id,
         payload,
         repository,
-        storage,
         tasks,
         service.drafts,
         NoGeminiAnalyzer(),
@@ -1057,16 +1053,15 @@ class FakeDocumentAnalyzer:
 def _service_with_adapter(
     adapter: FakeNarrativeAdapter | None = None,
     analyzer: FakeDocumentAnalyzer | None = None,
-) -> tuple[ImportService, DocumentRepository, InMemoryScriptStorageClient, TaskManager]:
+) -> tuple[ImportService, DocumentRepository, DocumentRepository, TaskManager]:
     db = DatabaseManager(":memory:")
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient("test-narravant-bucket")
+    storage = repository
     tasks = TaskManager(TaskRepository(db), ephemeral_events=EphemeralTaskEvents())
     service = ImportService(
         repository,
-        storage,
         tasks,
         ImportDraftStore(3600),
         analyzer or FakeDocumentAnalyzer(),
@@ -1126,7 +1121,7 @@ def test_provider_rejection_at_analysis_65_logs_safe_metadata_and_fails_without_
     assert all(record.exc_info is None for record in caplog.records)
     assert service.drafts.get(task_id) is None
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
 
 
 def test_analysis_validation_failure_keeps_safe_context_and_never_persists(caplog):
@@ -1156,7 +1151,7 @@ def test_analysis_validation_failure_keeps_safe_context_and_never_persists(caplo
     assert all(record.exc_info is None for record in caplog.records)
     assert service.drafts.get(task_id) is None
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
 
 
 @pytest.mark.parametrize(
@@ -1245,7 +1240,7 @@ def test_native_save_roundtrip_keeps_performance_order_and_voice_assignments():
     task_id, first = imported(envelope)
     document_id, *_ = service.save(task_id, "owner-1")
     saved, _ = storage.read_structured_script(document_id, 1)
-    assert saved["source_fountain"] == source.strip()
+    assert saved["source_fountain"] == source
     assert "narrator_style" not in json.dumps(saved)
     envelope["document"]["source_fountain"] = saved["source_fountain"]
     envelope["document"]["voice_assignments"] = saved["voice_assignments"]
@@ -1425,7 +1420,7 @@ def test_screenplay_original_material_reaches_cards_without_persistence(extensio
         assert sentinel not in view and sentinel not in caplog.text
     assert "低く落ち着いた職人の声" in view
     assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
     assert adapter.initial_analyses == []
 
 
@@ -1459,7 +1454,7 @@ def test_screenplay_extraction_failure_never_analyzes_or_publishes(failure, monk
     assert "analyze" not in analyzer.calls
     assert service.drafts.get(task_id) is None
     assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
     assert tasks.events_after(task_id, 0)[-1].event_type in {"cancelled", "error"}
 
 
@@ -1749,7 +1744,7 @@ def test_import_reanalyzes_only_revised_novel_and_verifies_final_analysis_before
     assert "Revised scene." in draft.structured["source_fountain"]
     assert "Adapted scene." not in draft.structured["source_fountain"]
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
     assert tasks.events_after(task_id, 0)[-1].event_type == "completed"
 
 
@@ -1775,7 +1770,7 @@ def test_import_does_not_publish_when_final_analysis_verification_fails() -> Non
     assert tasks.events_after(task_id, 0)[-1].payload["code"] == "ADAPTATION_VERIFICATION_FAILED"
     assert service.drafts.get(task_id) is None
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
 
     # 5. .pdf (SCREENPLAY) -> classify_pdf -> normalize_screenplay_pdf -> analyze
     adapter = FakeNarrativeAdapter(pdf_kind=SourceKind.SCREENPLAY)
@@ -1846,7 +1841,7 @@ def test_adaptation_source_context_stays_out_of_drafts_events_database_and_logs(
             "events": events,
             "task_payload": task["payload_json"],
             "documents": repository.list_documents(limit=10, offset=0)[0],
-            "storage": storage._objects,  # type: ignore[attr-defined]
+            "payload_count": payload_count(storage),  # type: ignore[attr-defined]
         },
         ensure_ascii=False,
     )
@@ -1854,7 +1849,7 @@ def test_adaptation_source_context_stays_out_of_drafts_events_database_and_logs(
     assert "source_context" not in persisted_view
     assert source_text not in caplog.text
     assert repository.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}  # type: ignore[attr-defined]
+    assert payload_count(storage) == 0  # type: ignore[attr-defined]
 
 
 def test_import_inconclusive_pdf_and_failed_adaptation_emit_terminal_error_without_persistence() -> None:
@@ -1889,7 +1884,7 @@ def test_import_inconclusive_pdf_and_failed_adaptation_emit_terminal_error_witho
     assert event.payload["code"] == "SOURCE_CLASSIFICATION_INCONCLUSIVE"
     assert event.payload["retryable"] is False
     assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
     persisted = [e.payload for e in tasks.events_after(task_id, 0)]
     assert all("source_fountain" not in json.dumps(p) for p in persisted)
 
@@ -1936,7 +1931,7 @@ def test_import_inconclusive_pdf_and_failed_adaptation_emit_terminal_error_witho
         "revision_count": 2, "max_retries": 2, "issue_types": ["event_omission"],
     }
     assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
     persisted = [e.payload for e in tasks.events_after(task_id, 0)]
     assert all("source_fountain" not in json.dumps(p) for p in persisted)
 
@@ -2009,18 +2004,17 @@ def test_import_draft_carries_voice_traits_from_analyzer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_import_and_save_pipeline_with_local_storage_client(tmp_path: Path) -> None:
-    db = DatabaseManager(":memory:")
+async def test_import_and_save_pipeline_with_sqlite_library(tmp_path: Path) -> None:
+    db = DatabaseManager(str(tmp_path / "library.sqlite3"))
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = LocalScriptStorageClient(tmp_path)
+    storage = repository
     tasks = TaskManager(TaskRepository(db), ephemeral_events=EphemeralTaskEvents())
     analyzer = FakeDocumentAnalyzer()
     adapter = FakeNarrativeAdapter()
     service = ImportService(
         repository,
-        storage,
         tasks,
         ImportDraftStore(3600),
         analyzer,
@@ -2090,7 +2084,6 @@ async def test_import_and_save_pipeline_with_local_storage_client(tmp_path: Path
         task_id,
         payload,
         repository,
-        storage,
         tasks,
         service.drafts,
         analyzer,
@@ -2104,7 +2097,8 @@ async def test_import_and_save_pipeline_with_local_storage_client(tmp_path: Path
     assert repository.get_document(doc_id) is not None
 
     local_script_path = tmp_path / "scripts" / doc_id / "v1.json"
-    assert local_script_path.exists()
+    assert not local_script_path.exists()
+    assert not (tmp_path / "search_texts").exists()
 
     stored_json, _ = storage.read_structured_script(doc_id, 1)
     assert stored_json["metadata"]["title"] == "Local Saved Script"
@@ -2323,7 +2317,7 @@ def test_all_import_formats_reject_invalid_cue_at_final_boundary(
     assert not any(event.event_type == "completed" for event in events)
     assert service.drafts.get(task_id) is None
     assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0
 
 
 @pytest.mark.asyncio
@@ -2860,4 +2854,4 @@ def test_current_fountain_can_be_shortened_twice_without_the_original_file(line,
     assert adapter.calls == ["verify_after_analysis", "verify_after_analysis"]
     assert analyzer.calls == ["analyze", "analyze"]
     assert repo.list_documents(limit=10, offset=0)[1] == 0
-    assert storage._objects == {}
+    assert payload_count(storage) == 0

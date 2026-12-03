@@ -24,7 +24,6 @@ from narravant.main import app
 from narravant.services.voice_design import FakeVoiceDesignClient
 from narravant.services.voice_management import VoiceManagementService
 from narravant.services.voice_naming import FakeVoiceNameClient
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 @pytest.fixture
@@ -50,112 +49,104 @@ async def test_fake_voice_design_client_keeps_identical_trait_creations_distinct
 @pytest.fixture
 async def client(fake_voice_client: FakeVoiceDesignClient) -> httpx.AsyncClient:
     db = DatabaseManager(":memory:")
-    storage = InMemoryScriptStorageClient()
 
     # Pre-populate user and a test document
     db.init_schema()
     repo = DocumentRepository(db)
+    storage = repo
     repo.ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
 
     from narravant.core.emotion_arc_resolution import scene_mapping_payload
 
     doc_id = "doc-test-123"
     source_fountain = "Title: Test Title\n\nINT. ROOM - DAY #1#\n\nナレーター\nこんにちは。\n"
-    stored = storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {
-                "title": "Test Title",
-                "characters": ["ナレーター", "アリス"],
-                "logline": "Test logline",
-                "synopsis": "Test synopsis",
-                "theme_setting": "テーマ",
-            },
-            "source": {
-                "filename": "test.fountain",
-                "media_type": "text/x-fountain",
-                "sha256": "a" * 64,
-            },
-            "source_fountain": source_fountain,
-            "scenes": [
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {
+            "title": "Test Title",
+            "characters": ["ナレーター", "アリス"],
+            "logline": "Test logline",
+            "synopsis": "Test synopsis",
+            "theme_setting": "テーマ",
+        },
+        "source": {
+            "filename": "test.fountain",
+            "media_type": "text/x-fountain",
+            "sha256": "a" * 64,
+        },
+        "source_fountain": source_fountain,
+        "scenes": [
+            {
+                "scene_number": 1,
+                "heading": "INT. ROOM - DAY",
+                "text": "ナレーター\nこんにちは。\n",
+                "dialogues": [],
+            }
+        ],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
                 {
+                    "tp_number": number,
+                    "label": label,
+                    "availability": "identified",
                     "scene_number": 1,
-                    "heading": "INT. ROOM - DAY",
-                    "text": "ナレーター\nこんにちは。\n",
-                    "dialogues": [],
+                    "change": f"物語の変化{number}",
+                    "involved_characters": [
+                        {
+                            "name": "A",
+                            "goal": "g",
+                            "conflict": "c",
+                            "choice": "ch",
+                            "action": "a",
+                            "change": "d",
+                        }
+                    ],
+                    "reason": None,
+                }
+                for number, label in enumerate(
+                    [
+                        "Opportunity",
+                        "Change of Plans",
+                        "Point of No Return",
+                        "Major Setback",
+                        "Climax",
+                    ],
+                    start=1,
+                )
+            ],
+            "characters": [
+                {
+                    "name": "A",
+                    "external_goal": "外的目標",
+                    "internal_need": "内的欲求",
+                    "fear_or_cost": "恐れ",
+                    "obstacle": "障害",
+                    "choice": "選択",
+                    "agency": "主体性",
+                    "goal_to_outcome": "目標→結果",
+                    "related_turning_points": [1],
                 }
             ],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": number,
-                        "label": label,
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": f"物語の変化{number}",
-                        "involved_characters": [
-                            {
-                                "name": "A",
-                                "goal": "g",
-                                "conflict": "c",
-                                "choice": "ch",
-                                "action": "a",
-                                "change": "d",
-                            }
-                        ],
-                        "reason": None,
-                    }
-                    for number, label in enumerate(
-                        [
-                            "Opportunity",
-                            "Change of Plans",
-                            "Point of No Return",
-                            "Major Setback",
-                            "Climax",
-                        ],
-                        start=1,
-                    )
-                ],
-                "characters": [
-                    {
-                        "name": "A",
-                        "external_goal": "外的目標",
-                        "internal_need": "内的欲求",
-                        "fear_or_cost": "恐れ",
-                        "obstacle": "障害",
-                        "choice": "選択",
-                        "agency": "主体性",
-                        "goal_to_outcome": "目標→結果",
-                        "related_turning_points": [1],
-                    }
-                ],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {"A": [3]},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "落ち着いた声"},
-            "voice_assignments": [],
         },
-        if_generation_match=0,
-    )
-    storage.write_search_text(doc_id, source_fountain, if_generation_match=0)
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {"A": [3]},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "落ち着いた声"},
+        "voice_assignments": [],
+    }
     repo.create_document(
         doc_id,
         LOCAL_USER_ID,
         "Test Title",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        fixture_payload,
         [0.0] * 9 + [1.0],
     )
 

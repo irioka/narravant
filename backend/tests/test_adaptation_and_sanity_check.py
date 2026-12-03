@@ -21,7 +21,6 @@ from narravant.services.vertex_analysis import (
     VertexDocumentAnalyzer,
     normalize_single_conversion_scene_numbers,
 )
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 class StubEmptyAnalyzer:
@@ -58,11 +57,9 @@ def _create_service(analyzer: object) -> tuple[ImportService, TaskManager]:
     db.init_schema()
     repo = DocumentRepository(db)
     repo.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient("test-bucket")
     tasks = TaskManager(TaskRepository(db), ephemeral_events=EphemeralTaskEvents())
     service = ImportService(
         repo,
-        storage,
         tasks,
         ImportDraftStore(3600),
         analyzer,  # type: ignore[arg-type]

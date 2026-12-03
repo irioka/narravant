@@ -1,0 +1,129 @@
+{
+  "format": "narravant-native",
+  "format_version": 2,
+  "exported_at": "2026-11-29T00:00:00.000Z",
+  "document": {
+    "pronunciation_dictionary": {
+      "schema_version": 1,
+      "initialization": "completed",
+      "entries": [
+        {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "language_code": "ja-JP",
+          "surface": "東海林",
+          "reading": "しょうじ",
+          "reading_format": "kana",
+          "scope": {
+            "type": "document"
+          }
+        }
+      ]
+    },
+    "title": "合成の灯台",
+    "source_fountain": "Title: 合成の灯台\n\nINT. LIGHTHOUSE - NIGHT #1#\n\n@ミナ\n東海林さん、灯りが見えます。\n",
+    "metadata": {
+      "title": "合成の灯台",
+      "logline": "灯りをともす",
+      "synopsis": "灯りをともす",
+      "theme_setting": "灯りをともす"
+    },
+    "analysis": {
+      "status": "completed",
+      "turning_points": [
+        {
+          "tp_number": 1,
+          "availability": "identified",
+          "scene_number": 1,
+          "change": "灯りをともす",
+          "involved_characters": [
+            {
+              "name": "ミナ",
+              "goal": "灯りをともす",
+              "conflict": "灯りをともす",
+              "choice": "灯りをともす",
+              "action": "灯りをともす",
+              "change": "灯りをともす"
+            }
+          ],
+          "reason": null
+        },
+        {
+          "tp_number": 2,
+          "availability": "not_applicable",
+          "scene_number": null,
+          "change": null,
+          "involved_characters": [],
+          "reason": "該当なし"
+        },
+        {
+          "tp_number": 3,
+          "availability": "not_applicable",
+          "scene_number": null,
+          "change": null,
+          "involved_characters": [],
+          "reason": "該当なし"
+        },
+        {
+          "tp_number": 4,
+          "availability": "not_applicable",
+          "scene_number": null,
+          "change": null,
+          "involved_characters": [],
+          "reason": "該当なし"
+        },
+        {
+          "tp_number": 5,
+          "availability": "not_applicable",
+          "scene_number": null,
+          "change": null,
+          "involved_characters": [],
+          "reason": "該当なし"
+        }
+      ],
+      "characters": [
+        {
+          "name": "ミナ",
+          "external_goal": "灯りをともす",
+          "internal_need": "灯りをともす",
+          "fear_or_cost": "灯りをともす",
+          "obstacle": "灯りをともす",
+          "choice": "灯りをともす",
+          "agency": "灯りをともす",
+          "goal_to_outcome": "灯りをともす",
+          "related_turning_points": [
+            1
+          ],
+          "voice_traits": "軽い声"
+        }
+      ]
+    },
+    "emotion_arc": {
+      "valence": [
+        4
+      ],
+      "tension": [
+        0
+      ],
+      "characters": {
+        "ミナ": [
+          4
+        ]
+      }
+    },
+    "narrator": {
+      "voice_traits": "軽い声"
+    },
+    "voice_assignments": [
+      {
+        "speaker": "ミナ",
+        "voice_id": "voice_synthetic",
+        "voice_traits": "軽い声"
+      },
+      {
+        "speaker": "ナレーター",
+        "voice_id": null,
+        "voice_traits": "軽い声"
+      }
+    ]
+  }
+}

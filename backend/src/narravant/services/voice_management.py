@@ -26,7 +26,7 @@ from narravant.services.voice_models import (
     parse_provider_datetime,
     utc_iso,
 )
-from narravant.storage.gcs import ScriptStorageClient
+from narravant.storage.protocol import ScriptStorageClient
 
 logger = logging.getLogger(__name__)
 

@@ -62,65 +62,19 @@ def test_voice_registry_is_scoped_by_owner_and_requires_an_owner(database: Datab
         repository.list("")
 
 
-def test_registry_adds_to_existing_database_without_changing_document_versions(database: DatabaseManager) -> None:
+@pytest.mark.parametrize(
+    "alter_schema",
+    [
+        "DROP TABLE voice_registry",
+        "ALTER TABLE voice_registry DROP COLUMN display_name",
+        "CREATE TABLE document_shares (document_id TEXT)",
+    ],
+)
+def test_rejects_stale_registry_or_sharing_schema(database, alter_schema):
     with database.session() as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (
-                document_id, owner_user_id, title, current_version_id, version_id, created_at, updated_at
-            ) VALUES ('doc-1', 'owner-a', 'A story', 1, 1, '2026-10-15T00:00:00+00:00', '2026-10-15T00:00:00+00:00')
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO document_versions (
-                document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at
-            ) VALUES ('doc-1', 1, 'file://script', 7, 'synthetic-hash', 'A story', 1, '2026-10-15T00:00:00+00:00')
-            """
-        )
-        conn.execute("DROP TABLE voice_registry")
+        conn.execute(alter_schema)
 
-    database.init_schema()
-
-    with database.session() as conn:
-        document = conn.execute(
-            "SELECT current_version_id, version_id FROM documents WHERE document_id = 'doc-1'"
-        ).fetchone()
-        version = conn.execute(
-            "SELECT payload_sha256, gcs_generation FROM document_versions "
-            "WHERE document_id = 'doc-1' AND version_id = 1"
-        ).fetchone()
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(voice_registry)")}
-        primary_key = tuple(
-            row["name"]
-            for row in sorted(conn.execute("PRAGMA table_info(voice_registry)"), key=lambda item: item["pk"])
-            if row["pk"]
-        )
-
-    assert tuple(document) == (1, 1)
-    assert tuple(version) == ("synthetic-hash", 7)
-    assert columns == {
-        "owner_user_id",
-        "voice_id",
-        "speaker_label",
-        "voice_traits",
-        "language_code",
-        "created_at",
-        "created_at_source",
-        "registered_at",
-        "expire_time",
-        "last_checked_at",
-        "availability",
-        "display_name",
-    }
-    assert primary_key == ("owner_user_id", "voice_id")
-
-
-def test_init_schema_still_rejects_stale_database_sharing_table(database: DatabaseManager) -> None:
-    with database.session() as conn:
-        conn.execute("CREATE TABLE document_shares (document_id TEXT)")
-
-    with pytest.raises(RuntimeError, match="document_shares must not exist"):
+    with pytest.raises(RuntimeError, match="schema does not match"):
         database.init_schema()
 
 
@@ -154,53 +108,3 @@ def test_registry_name_cache_tracks_provider_without_preserving_a_local_alias(da
     ]:
         registry.upsert(replace(base, display_name=value))
         assert registry.get("owner-a", base.voice_id).display_name == expected
-
-
-def test_migrates_only_exact_legacy_registry_schema(tmp_path):
-    db = DatabaseManager(str(tmp_path / "legacy.sqlite3"))
-    db.init_schema()
-    with db.session() as conn:
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(voice_registry)")}
-        if "display_name" in columns:
-            conn.execute("ALTER TABLE voice_registry DROP COLUMN display_name")
-        conn.execute("INSERT INTO users VALUES ('owner-a', 'a@example.test', 'A', 'time', 'time')")
-    with db.session() as conn:
-        conn.execute(
-            "INSERT INTO documents "
-            "(document_id, owner_user_id, title, current_version_id, version_id, created_at, updated_at) "
-            "VALUES ('legacy-document', 'owner-a', 'Synthetic', 1, 1, 'time', 'time')"
-        )
-        conn.execute(
-            "INSERT INTO document_versions "
-            "(document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at) "
-            "VALUES ('legacy-document', 1, 'file://synthetic', 7, 'synthetic-hash', 'Synthetic', 1, 'time')"
-        )
-    registry = VoiceRegistryRepository(db)
-    from dataclasses import asdict
-
-    legacy = {key: value for key, value in asdict(_record("owner-a")).items() if key != "display_name"}
-    with db.session() as conn:
-        conn.execute(
-            f"INSERT INTO voice_registry ({', '.join(legacy)}) VALUES ({', '.join('?' for _ in legacy)})",
-            tuple(legacy.values()),
-        )
-    db.init_schema()
-    db.init_schema()
-    with db.session() as conn:
-        assert "display_name" in {row["name"] for row in conn.execute("PRAGMA table_info(voice_registry)")}
-    assert registry.get("owner-a", "voice_shared_1").display_name is None
-    with db.session() as conn:
-        assert tuple(
-            conn.execute(
-                "SELECT current_version_id, version_id FROM documents WHERE document_id='legacy-document'"
-            ).fetchone()
-        ) == (1, 1)
-        assert tuple(
-            conn.execute(
-                "SELECT payload_sha256, gcs_generation FROM document_versions WHERE document_id='legacy-document'"
-            ).fetchone()
-        ) == ("synthetic-hash", 7)
-    with db.session() as conn:
-        conn.execute("ALTER TABLE voice_registry ADD COLUMN unexpected TEXT")
-    with pytest.raises(RuntimeError, match="voice_registry schema is stale"):
-        db.init_schema()

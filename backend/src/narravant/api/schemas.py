@@ -376,7 +376,8 @@ class NativeEmotionArcSchema(NativeExchangeModel):
     characters: dict[str, list[int]] = Field(default_factory=dict)
 
 
-class NativeDocumentSchema(NativeExchangeModel):
+class NativeDocumentSchemaV2(NativeExchangeModel):
+    pronunciation_dictionary: PronunciationDictionary
     title: str = Field(min_length=1)
     source_fountain: str = Field(min_length=1)
     metadata: NativeMetadataSchema
@@ -384,17 +385,6 @@ class NativeDocumentSchema(NativeExchangeModel):
     emotion_arc: NativeEmotionArcSchema
     narrator: NativeNarratorSchema = Field(default_factory=NativeNarratorSchema)
     voice_assignments: list[NativeVoiceAssignmentSchema] = Field(default_factory=list)
-
-
-class NativeExchangeEnvelope(NativeExchangeModel):
-    format: Literal["narravant-native"]
-    format_version: Literal[1]
-    exported_at: datetime
-    document: NativeDocumentSchema
-
-
-class NativeDocumentSchemaV2(NativeDocumentSchema):
-    pronunciation_dictionary: PronunciationDictionary
 
 
 class NativeExchangeEnvelopeV2(NativeExchangeModel):

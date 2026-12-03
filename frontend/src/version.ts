@@ -1,1 +1,1 @@
-export const APP_VERSION = typeof __NARRAVANT_VERSION__ === 'string' ? __NARRAVANT_VERSION__ : '0.7.0'
+export const APP_VERSION = __NARRAVANT_VERSION__

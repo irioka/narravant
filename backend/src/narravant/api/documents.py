@@ -85,10 +85,7 @@ from narravant.services.ingestion import (
     validate_shortening_title,
 )
 from narravant.services.tasks import TaskManager
-from narravant.storage.gcs import (
-    GcsConflictError,
-    ScriptStorageClient,
-)
+from narravant.storage.protocol import ScriptStorageClient
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 logger = logging.getLogger(__name__)
@@ -96,9 +93,12 @@ MEBIBYTE_BYTES = 1024 * 1024
 _RETIRED_IMPORT_SEGMENT = "upload"
 
 
+def _valence_vectorizer(settings: Settings) -> ValenceVectorizer:
+    return ValenceVectorizer(getattr(settings, "valence_vectorization", default_valence_vectorizer.profile))
+
+
 def _import_service(
     repo: DocumentRepository,
-    storage: ScriptStorageClient,
     manager: TaskManager,
     drafts: ImportDraftStore,
     analyzer: DocumentAnalyzer,
@@ -109,12 +109,12 @@ def _import_service(
 
     return ImportService(
         repo,
-        storage,
         manager,
         drafts,
         analyzer,
         adapter,
         generation_defaults=make_generation_defaults(settings),
+        valence_vectorizer=_valence_vectorizer(settings),
         shortening_max_source_characters=settings.file_import_shortening_max_source_characters,
         processing_timeout_seconds=getattr(
             settings,
@@ -230,7 +230,6 @@ async def import_document(
     user: Annotated[CurrentUser, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     repo: Annotated[DocumentRepository, Depends(get_document_repo)],
-    storage: Annotated[ScriptStorageClient, Depends(get_storage_client)],
     manager: Annotated[TaskManager, Depends(get_task_manager)],
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
     analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
@@ -251,7 +250,7 @@ async def import_document(
     except ImportValidationError as exc:
         raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
     imported, content = await _read_import_upload(file, settings)
-    service = _import_service(repo, storage, manager, drafts, analyzer, adapter, settings)
+    service = _import_service(repo, manager, drafts, analyzer, adapter, settings)
     policy = GenerationPolicy("import", make_duration_limit(minutes, service.generation_defaults.profile), instructions)
     task_id = service.start(user.user_id, imported)
     background_tasks.add_task(service.run, task_id, content, options=GenerationOptions(policy))
@@ -267,7 +266,6 @@ async def shorten_document(
     user: Annotated[CurrentUser, Depends(get_current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     repo: Annotated[DocumentRepository, Depends(get_document_repo)],
-    storage: Annotated[ScriptStorageClient, Depends(get_storage_client)],
     manager: Annotated[TaskManager, Depends(get_task_manager)],
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
     analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
@@ -281,7 +279,7 @@ async def shorten_document(
     except ImportValidationError as exc:
         raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
     imported, content = await _read_import_upload(file, settings, shortening=True)
-    service = _import_service(repo, storage, manager, drafts, analyzer, adapter, settings)
+    service = _import_service(repo, manager, drafts, analyzer, adapter, settings)
     policy = GenerationPolicy(
         "shorten",
         make_duration_limit(minutes, service.generation_defaults.profile),
@@ -297,7 +295,6 @@ async def save_import_draft(
     task_id: str,
     payload: ImportDraftSaveRequest,
     repo: Annotated[DocumentRepository, Depends(get_document_repo)],
-    storage: Annotated[ScriptStorageClient, Depends(get_storage_client)],
     manager: Annotated[TaskManager, Depends(get_task_manager)],
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
     analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
@@ -306,19 +303,13 @@ async def save_import_draft(
     user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> ImportSaveResponse:
     """Atomically publish the current client-side Import draft selected by Save."""
-    service = _import_service(repo, storage, manager, drafts, analyzer, adapter, settings)
+    service = _import_service(repo, manager, drafts, analyzer, adapter, settings)
     try:
         document_id, version_id, expected_version = service.save(task_id, user.user_id, payload)
     except OptimisticLockError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Conflict: Document was modified by another request (expected version {exc.expected_version})",
-        ) from exc
-    except GcsConflictError as exc:
-        raise ApiError(
-            status.HTTP_409_CONFLICT,
-            ApiErrorCode.CONFLICT,
-            "保存が競合しました。再読み込みして再試行してください。",
         ) from exc
     except ImportDraftExpiredError as exc:
         raise ApiError(
@@ -399,7 +390,7 @@ async def list_documents(
         target_doc = authorize_document_read(repo, similar_to_arc_id, user).document
         try:
             data, _ = storage.read_structured_script(similar_to_arc_id, target_doc["current_version_id"])
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError) as exc:
             raise ApiError(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
                 ApiErrorCode.DOCUMENT_CONTENT_MISSING,
@@ -410,19 +401,12 @@ async def list_documents(
                 },
             ) from exc
 
-        vec = data.get("emotion_arc", {}).get("valence_vector")
-        if not isinstance(vec, list) or len(vec) != 10:
-            valence = data.get("emotion_arc", {}).get("valence")
-            if isinstance(valence, list) and valence:
-                vec = default_valence_vectorizer.vectorize(valence)
-            else:
-                vec = None
-        if not isinstance(vec, list) or len(vec) != 10:
+        similar_vector = _valence_vectorizer(settings).document_vector(data)
+        if similar_vector is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Document {similar_to_arc_id} has no usable emotion arc feature vector",
             )
-        similar_vector = vec
     elif arc_pattern_id:
         pattern = next(
             (item for item in settings.valence_patterns if item.pattern_id == arc_pattern_id),
@@ -433,8 +417,7 @@ async def list_documents(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Unsupported arc_pattern_id: {arc_pattern_id}",
             )
-        profile = getattr(settings, "valence_vectorization", default_valence_vectorizer.profile)
-        similar_vector = ValenceVectorizer(profile).vectorize(pattern.control_values)
+        similar_vector = _valence_vectorizer(settings).vectorize(pattern.control_values)
 
     max_arc_distance = getattr(settings, "valence_max_arc_distance", None) if similar_vector is not None else None
 
@@ -501,7 +484,7 @@ async def get_document_detail(
     user: Annotated[CurrentUser, Depends(get_current_user)],
     requested_version_id: int | None = None,
 ) -> DocumentDetailResponse:
-    """Fetch complete document details, scenes, and emotion arc from GCS."""
+    """Fetch complete document details, scenes, and emotion arc from the local library."""
     doc_row = authorize_document_read(repo, doc_id, user).document
 
     version_id = requested_version_id if requested_version_id is not None else doc_row["current_version_id"]
@@ -510,7 +493,7 @@ async def get_document_detail(
         raise document_not_found()
     try:
         data, metadata = storage.read_structured_script(doc_id, version_id)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise ApiError(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             ApiErrorCode.DOCUMENT_CONTENT_MISSING,
@@ -581,10 +564,9 @@ async def update_document(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Document version {base_version_id} not found",
         )
-        raise document_not_found()
     try:
-        base_payload, storage_metadata = storage.read_structured_script(doc_id, base_version_id)
-    except FileNotFoundError as exc:
+        base_payload, _ = storage.read_structured_script(doc_id, base_version_id)
+    except (FileNotFoundError, ValueError) as exc:
         raise ApiError(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             ApiErrorCode.DOCUMENT_CONTENT_MISSING,
@@ -592,8 +574,9 @@ async def update_document(
             {"document_id": doc_id, "version_id": base_version_id},
         ) from exc
 
+    base_payload["metadata"]["title"] = base_metadata["title"]
     structured_json = deepcopy(base_payload)
-    if payload.fountain_text is not None:
+    if payload.fountain_text is not None and payload.fountain_text != base_payload["source_fountain"]:
         parsed = FountainParser.parse(payload.fountain_text)
         structured_json["source_fountain"] = parsed.source_fountain
         structured_json["scenes"] = [scene.to_dict() for scene in parsed.scenes]
@@ -630,93 +613,33 @@ async def update_document(
         )
     _validate_preserved_analysis(structured_json, max_points=settings.emotion_arc_max_points)
 
+    vector = _valence_vectorizer(settings).document_vector(structured_json)
+    if vector is not None:
+        structured_json["emotion_arc"]["valence_vector"] = vector
     unchanged = structured_json == base_payload
     try:
-        if unchanged:
-            if bool(base_metadata["is_saved"]):
-                repo.activate_existing_version(doc_id, payload.expected_version, base_version_id)
-            else:
-                _finalize_draft_with_search(
-                    repo,
-                    storage,
-                    doc_id,
-                    payload.expected_version,
-                    base_version_id,
-                    title,
-                    storage_metadata.uri,
-                    storage_metadata.generation,
-                    storage_metadata.sha256,
-                    structured_json["emotion_arc"]["valence_vector"],
-                )
-        elif not bool(base_metadata["is_saved"]):
-            stored = storage.write_structured_script(
-                doc_id,
-                base_version_id,
-                structured_json,
-                if_generation_match=storage_metadata.generation,
+        if not bool(base_metadata["is_saved"]):
+            repo.finalize_draft_version(
+                doc_id, payload.expected_version, base_version_id, title, structured_json, vector,
             )
-            _finalize_draft_with_search(
-                repo,
-                storage,
-                doc_id,
-                payload.expected_version,
-                base_version_id,
-                title,
-                stored.uri,
-                stored.generation,
-                stored.sha256,
-                structured_json["emotion_arc"]["valence_vector"],
-            )
-        elif _only_title_changed(base_payload, structured_json):
-            # Title-only edit: rename in SQLite (documents + current version row)
-            # WITHOUT creating a new content version or rewriting stored content
-            # (renaming must not bump the content version). The detail response
-            # reads the title from the current document_versions row.
-            repo.rename_document(
-                document_id=doc_id,
-                expected_version=payload.expected_version,
-                title=title,
-            )
+        elif unchanged or _only_title_changed(base_payload, structured_json):
+            repo.activate_existing_version(doc_id, payload.expected_version, base_version_id, vector, title=title)
         else:
             next_ver = repo.next_content_version_id(doc_id)
             structured_json["version_id"] = next_ver
-            stored = storage.write_structured_script(doc_id, next_ver, structured_json, if_generation_match=0)
-            try:
-                search_uri = storage.search_text_uri(doc_id)
-                search_generation = storage.stat_uri(search_uri).generation
-                storage.write_search_text(
-                    doc_id,
-                    structured_json["source_fountain"],
-                    if_generation_match=search_generation,
-                )
-                repo.update_document(
-                    document_id=doc_id,
-                    expected_version=payload.expected_version,
-                    title=title,
-                    new_gcs_uri=stored.uri,
-                    new_gcs_generation=stored.generation,
-                    new_payload_sha256=stored.sha256,
-                    new_valence_vector=structured_json["emotion_arc"]["valence_vector"],
-                    new_content_version_id=next_ver,
-                )
-            except Exception:
-                try:
-                    storage.delete_uri(stored.uri, stored.generation)
-                except (FileNotFoundError, GcsConflictError):
-                    pass
-                raise
+            repo.update_document(
+                doc_id,
+                payload.expected_version,
+                title,
+                structured_json,
+                new_valence_vector=vector,
+                new_content_version_id=next_ver,
+            )
     except OptimisticLockError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Conflict: Document was modified by another request (expected version {e.expected_version})",
         ) from e
-    except GcsConflictError as exc:
-        raise ApiError(
-            status.HTTP_409_CONFLICT,
-            ApiErrorCode.CONFLICT,
-            "文書の保存が競合しました。再読み込みして保存してください。",
-            {"document_id": doc_id},
-        ) from exc
 
     # Return latest detail
     return await get_document_detail(doc_id=doc_id, repo=repo, storage=storage, user=user)
@@ -746,54 +669,6 @@ def _only_title_changed(base_payload: dict[str, Any], updated: dict[str, Any]) -
         if isinstance(emotion_arc, dict):
             emotion_arc.pop("valence_vector", None)
     return base_copy == updated_copy
-
-
-def _finalize_draft_with_search(
-    repo: DocumentRepository,
-    storage: ScriptStorageClient,
-    document_id: str,
-    expected_version: int,
-    draft_version_id: int,
-    title: str,
-    gcs_uri: str,
-    gcs_generation: int,
-    payload_sha256: str,
-    valence_vector: list[float],
-) -> None:
-    """Publish one draft only after its search text and SQLite current pointer can both be updated."""
-    search_uri = storage.search_text_uri(document_id)
-    old_search_text = storage.read_search_text(document_id)
-    if old_search_text is None:
-        raise FileNotFoundError(f"Canonical search text not found: {search_uri}")
-    old_search_generation = storage.stat_uri(search_uri).generation
-    draft_payload, _ = storage.read_structured_script(document_id, draft_version_id)
-    search = storage.write_search_text(
-        document_id,
-        draft_payload["source_fountain"],
-        if_generation_match=old_search_generation,
-    )
-    try:
-        repo.finalize_draft_version(
-            document_id,
-            expected_version,
-            draft_version_id,
-            title,
-            gcs_uri,
-            gcs_generation,
-            payload_sha256,
-            valence_vector,
-        )
-    except Exception:
-        try:
-            storage.write_search_text(document_id, old_search_text, if_generation_match=search.generation)
-        except GcsConflictError as cleanup_exc:
-            raise ApiError(
-                status.HTTP_500_INTERNAL_SERVER_ERROR,
-                ApiErrorCode.INTERNAL_ERROR,
-                "保存失敗後の検索テキスト復元に失敗しました。管理者に問い合わせてください。",
-                {"document_id": document_id},
-            ) from cleanup_exc
-        raise
 
 
 def _validate_preserved_analysis(payload: dict[str, Any], *, max_points: int) -> None:
@@ -861,7 +736,6 @@ def _validate_preserved_analysis(payload: dict[str, Any], *, max_points: int) ->
             ApiErrorCode.VALIDATION_ERROR,
             "キャラクター別Valenceには0（非登場）〜7の整数を指定してください。",
         )
-    payload["emotion_arc"]["valence_vector"] = default_valence_vectorizer.vectorize([float(value) for value in valence])
 
 
 @router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)

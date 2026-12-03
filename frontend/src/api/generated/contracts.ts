@@ -3,7 +3,7 @@
  * Do not edit manually.
  * NARRAVANT API
  * Intelligent screenplay analysis and narrative arc workbench API
- * OpenAPI spec version: 0.9.0
+ * OpenAPI spec version: 0.10.0
  */
 import * as zod from 'zod';
 
@@ -310,7 +310,7 @@ export const DeleteDocumentApiV1DocumentsDocIdDeleteResponse = zod.void()
 
 
 /**
- * Fetch complete document details, scenes, and emotion arc from GCS.
+ * Fetch complete document details, scenes, and emotion arc from the local library.
  * @summary Get Document Detail
  */
 export const GetDocumentDetailApiV1DocumentsDocIdGetParams = zod.object({

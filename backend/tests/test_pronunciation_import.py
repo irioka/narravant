@@ -2,11 +2,14 @@
 
 import json
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
+from narravant.api.schemas import ImportDraftSaveRequest
 from narravant.core.fountain import FountainParser
 from narravant.services.ingestion import draft_response, validate_import
+from storage_fixtures import payload_count
 from test_import_api import FakeDocumentAnalyzer, _native_bytes, _service
 
 
@@ -83,7 +86,7 @@ def test_initial_dictionary_uses_final_reviewed_fountain_once_and_stays_ephemera
         u.text for u in FountainParser.parse(final_source).all_utterances()
     ]
     assert tasks.repository.get(task)["status"] == "completed"
-    assert repo.list_documents(limit=10, offset=0)[1] == 0 and not storage._objects
+    assert repo.list_documents(limit=10, offset=0)[1] == 0 and payload_count(storage) == 0
     persisted = tasks.repository.events_after(task, 0)
     assert any(json.loads(e["payload_json"]).get("phase") == "pronunciation_dictionary" for e in persisted)
     assert "一ノ瀬" not in json.dumps(persisted, ensure_ascii=False)
@@ -149,15 +152,18 @@ def test_cancel_during_dictionary_generation_cancels_import_without_result():
     assert len(analyzer.reading_calls) == 1
     assert tasks.repository.get(task)["status"] == "cancelled"
     assert service.drafts.get(task) is None and not tasks.ephemeral_events.has(task)
-    assert repo.list_documents(limit=10, offset=0)[1] == 0 and not storage._objects
+    assert repo.list_documents(limit=10, offset=0)[1] == 0 and payload_count(storage) == 0
     terminal = [
         e.event_type for e in tasks.events_after(task, 0) if e.event_type in {"completed", "error", "cancelled"}
     ]
     assert terminal == ["cancelled"]
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_native_import_never_calls_reading_provider_and_preserves_existing_dictionary(version):
+@pytest.mark.parametrize("locale", ["ja", "en"])
+def test_native_import_restores_renamed_work_exported_by_090_without_ai(locale):
+    # Golden files from serializeNativeJson at the 0.9.0 release (c2f2d12).
+    body = (Path(__file__).parent / "fixtures" / "native-0.9.0" / f"{locale}.json").read_bytes()
+    expected = json.loads(body)["document"]
     service, _, _, tasks = _service()
     reading_calls = []
 
@@ -166,19 +172,45 @@ def test_native_import_never_calls_reading_provider_and_preserves_existing_dicti
         raise AssertionError("Native import must not generate reading suggestions")
 
     service.analyzer.extract_pronunciation_candidates = forbidden
-    raw = json.loads(_native_bytes())
-    expected = {"schema_version": 1, "initialization": "completed", "entries": []}
-    if version == 2:
-        raw["format_version"] = 2
-        raw["document"]["pronunciation_dictionary"] = expected
-    task = run_import(service, json.dumps(raw).encode(), filename="synthetic.json")
-    draft = service.drafts.get(task)
-    assert draft is not None and tasks.repository.get(task)["status"] == "completed"
+    task = run_import(service, body, filename="synthetic.json")
+    assert tasks.repository.get(task)["status"] == "completed"
     assert not reading_calls
-    dictionary = draft_response(draft).pronunciation_dictionary
-    assert dictionary.model_dump(mode="json") == (
-        expected if version == 2 else {**expected, "initialization": "not_started"}
+    draft = draft_response(service.drafts.get(task))
+    restored = draft.model_dump(mode="json")
+    edits = ImportDraftSaveRequest(
+        fountain_text=draft.source_fountain,
+        **draft.model_dump(include={"title", "metadata", "analysis", "emotion_arc", "narrator",
+                                    "voice_assignments", "pronunciation_dictionary"}),
     )
+    document_id, version, _ = service.save(task, "owner-1", edits)
+    saved, _ = service.repository.read_structured_script(document_id, version)
+    for key in ("source_fountain", "metadata", "analysis", "emotion_arc", "narrator",
+                "voice_assignments", "pronunciation_dictionary"):
+        assert saved[key] == restored[key]
+    for key in ("title", "source_fountain", "pronunciation_dictionary", "narrator", "voice_assignments"):
+        assert restored[key] == expected[key]
+    for key, value in expected["metadata"].items():
+        assert restored["metadata"][key] == value
+    assert restored["analysis"]["characters"] == expected["analysis"]["characters"]
+    for point in restored["analysis"]["turning_points"]:
+        del point["label"]
+    assert restored["analysis"]["turning_points"] == expected["analysis"]["turning_points"]
+    for key, values in expected["emotion_arc"].items():
+        assert restored["emotion_arc"][key] == values
+
+
+def test_native_v1_task_explains_how_to_reexport_before_creating_a_draft():
+    service, _, _, tasks = _service()
+    envelope = json.loads(_native_bytes())
+    envelope["format_version"] = 1
+    envelope["document"].pop("pronunciation_dictionary", None)
+    task = run_import(service, json.dumps(envelope).encode(), filename="legacy.json")
+    assert service.drafts.get(task) is None
+    errors = [e.payload for e in tasks.events_after(task, 0) if e.event_type == "error"]
+    assert len(errors) == 1
+    assert errors[0]["code"] == "UNSUPPORTED_NATIVE_V1"
+    assert not errors[0]["retryable"]
+    assert "v2" in errors[0]["message"]
 
 
 def test_partial_reading_results_remain_with_successful_import():
@@ -224,7 +256,7 @@ def test_cancel_after_reading_result_before_draft_publication_still_wins(monkeyp
     service.run(task_id[0], content)
     assert tasks.repository.get(task_id[0])["status"] == "cancelled"
     assert service.drafts.get(task_id[0]) is None
-    assert not tasks.ephemeral_events.has(task_id[0]) and not storage._objects
+    assert not tasks.ephemeral_events.has(task_id[0]) and payload_count(storage) == 0
 
 
 def test_import_applies_and_saves_source_annotations_with_common_dictionary_atomically():

@@ -4,7 +4,7 @@
 
 [日本語](README.ja.md)
 
-Version: **0.9.0** — see [CHANGELOG.md](CHANGELOG.md).
+Version: **0.10.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 NARRAVANT is a lightweight, local-first application that uses AI to turn novels and screenplays into [Fountain](https://fountain.io/) audiobook scripts with **narration, character dialogue, and acting directions**, then reads them aloud with Gemini TTS.
 
@@ -41,7 +41,7 @@ https://github.com/user-attachments/assets/857be910-ec02-4969-8bbf-928e0b68de57
 - **Playback intervals** — Adjust scene, speaker-change, and narrator-sentence pauses for the next Play. These settings last only while the document stays open.
 - **Pronunciation Dictionary** — Maintain pronunciations per document with Japanese kana, English letter spelling (`A P I`), or English respelling (`NAS-uh`). Non-Native import proposes initial entries; you can regenerate, add, edit, or delete them. Confirmed entries are always used for playback, while `{{word|pronunciation}}` takes priority for that occurrence. Changes affect only the TTS copy and do not guarantee every reading or intonation.
 - **Real-time playback** — Synthesize each utterance in script order with Gemini TTS and stream it over WebSocket. Generated audio is not stored; playback is regenerated each time.
-- **Local-first storage** — Scripts, voice traits, voice assignments, analysis, and pronunciation dictionaries are saved locally. Native JSON v2 exports include the dictionary; both v1 and v2 can be imported.
+- **Local-first storage** — Scripts, voice traits, voice assignments, analysis, and pronunciation dictionaries are saved locally. Native JSON v2 includes the dictionary when you export and import a work.
 - **Bilingual UI** — Switch the interface between English and Japanese.
 
 ## Tech Stack
@@ -65,8 +65,7 @@ Copy `.env.example` to `.env` and configure the required environment variables:
 cp .env.example .env
 ```
 - `GEMINI_API_KEY`: **Required**. Your Google Gemini Developer API key.
-- `SQLITE_DB_PATH`: Path to the local SQLite database file (default: `./runtime/narravant.sqlite3`). Relative paths are resolved from the repository root (the directory containing `.env`).
-- `LOCAL_STORAGE_PATH`: Directory for local script storage (default: `./runtime/storage`). Relative paths are resolved from the repository root (the directory containing `.env`).
+- `SQLITE_DB_PATH`: Path to the local SQLite database file (default: `./runtime/library/narravant.sqlite3`). Relative paths are resolved from the repository root (the directory containing `.env`).
 
 For the supplied local setup, keep the other defaults and replace the `GEMINI_API_KEY` placeholder. Model selection and other generation/analysis settings are in [backend/config.yaml](backend/config.yaml) (restart the backend after changing it).
 

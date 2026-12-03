@@ -10,7 +10,6 @@ from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.core.emotion_arc_resolution import scene_mapping_payload
 from narravant.db.database import DatabaseManager, DocumentRepository
 from narravant.services.vertex_analysis import CanonicalAnalysis
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 def test_pattern_catalog_returns_the_configured_names_in_configured_order() -> None:
@@ -55,7 +54,7 @@ async def test_pattern_similarity_returns_all_configured_patterns_for_completed_
     db.init_schema()
     repo = DocumentRepository(db)
     repo.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient()
+    storage = repo
     document_id = "doc-1"
     payload = {
         "schema_version": 1,
@@ -86,14 +85,11 @@ async def test_pattern_similarity_returns_all_configured_patterns_for_completed_
             "valence_vector": [0.0] * 9 + [1.0],
         },
     }
-    stored = storage.write_structured_script(document_id, 1, payload, if_generation_match=0)
     repo.create_document(
         document_id,
         "owner-1",
         "Test",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
         [0.0] * 9 + [1.0],
     )
     patterns = load_valence_patterns(
@@ -220,7 +216,7 @@ def test_reanalysis_returns_an_unsaved_arc_draft_without_publishing_a_new_versio
     db.init_schema()
     documents = DocumentRepository(db)
     documents.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient()
+    storage = documents
     tasks = TaskManager(TaskRepository(db))
     analyzer = Analyzer()
     document_id = "reanalysis-document"
@@ -259,15 +255,11 @@ def test_reanalysis_returns_an_unsaved_arc_draft_without_publishing_a_new_versio
             "valence_vector": [0.0] * 9 + [1.0],
         },
     }
-    stored = storage.write_structured_script(document_id, 1, payload, if_generation_match=0)
-    storage.write_search_text(document_id, source_fountain, if_generation_match=0)
     documents.create_document(
         document_id,
         "owner-1",
         "Original",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
         [0.0] * 9 + [1.0],
     )
     before, before_metadata = storage.read_structured_script(document_id, 1)
@@ -305,7 +297,7 @@ def test_reanalysis_returns_an_unsaved_arc_draft_without_publishing_a_new_versio
     }
 
     conflicting_task_id = reanalysis.start("owner-1", documents.get_document(document_id))  # type: ignore[arg-type]
-    documents.update_document(document_id, expected_version=1, title="Original (changed)")
+    documents.rename_document(document_id, expected_version=1, title="Original (changed)")
     reanalysis.run(conflicting_task_id)
     assert analyzed_source_fountains == [draft_source_fountain, saved_source_fountain]
 
@@ -391,7 +383,7 @@ def test_reanalysis_uses_fountain_speakers_instead_of_registered_character_names
     db.init_schema()
     documents = DocumentRepository(db)
     documents.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient()
+    storage = documents
     tasks = TaskManager(TaskRepository(db))
     analyzer = AbbreviatingAnalyzer()
     document_id = "reanalysis-character-name"
@@ -454,14 +446,11 @@ def test_reanalysis_uses_fountain_speakers_instead_of_registered_character_names
             "valence_vector": [0.0] * 9 + [1.0],
         },
     }
-    stored = storage.write_structured_script(document_id, 1, payload, if_generation_match=0)
     documents.create_document(
         document_id,
         "owner-1",
         "Original",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
         [0.0] * 9 + [1.0],
     )
 
@@ -510,7 +499,7 @@ async def test_reanalysis_endpoint_queues_an_owner_task() -> None:
     db.init_schema()
     repo = DocumentRepository(db)
     repo.ensure_user("owner-1", "owner@example.test", "Owner")
-    storage = InMemoryScriptStorageClient()
+    storage = repo
     document_id = "doc-queue"
     payload = {
         "schema_version": 1,
@@ -541,14 +530,11 @@ async def test_reanalysis_endpoint_queues_an_owner_task() -> None:
             "valence_vector": [0.0] * 9 + [1.0],
         },
     }
-    stored = storage.write_structured_script(document_id, 1, payload, if_generation_match=0)
     repo.create_document(
         document_id,
         "owner-1",
         "Test",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
         [0.0] * 9 + [1.0],
     )
     tasks = TaskManager(TaskRepository(db))

@@ -5,7 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-03
+
+### Changed
+
+- The SQLite database format has changed. Each saved revision now stores the script text, analysis, voice assignments, and pronunciation dictionary in the database. Earlier versions stored this data in separate JSON files.
+- Transfer individual analyzed works by exporting Native JSON v2 in the old app, then importing and saving in this release. History, the local Voice registry and settings stay in the old environment. For a v1 file, import it in 0.9.0 and export it again as v2.
+
+### Fixed
+
+- Prose imports now reuse character information from the source. Missing character cards and spelling differences in the scene outline no longer force a second planning request when the cast can be recovered from the source events.
 
 ## [0.9.0] - 2026-11-29
 

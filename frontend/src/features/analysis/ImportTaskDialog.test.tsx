@@ -141,6 +141,19 @@ it('日本語UIのタイトル・工程名を翻訳し、実行中の言語切�
   expect(importDocument).toHaveBeenCalledTimes(1)
 })
 
+it('shows how to re-export Native v1 in Japanese and English', async () => {
+  let callbacks!: TaskStreamCallbacks
+  vi.mocked(importDocument).mockResolvedValue({ task_id: 'legacy', task_type: 'document_import', status: 'queued' })
+  vi.mocked(streamTaskProgress).mockImplementation((_id, cb) => { callbacks = cb; return new Promise(() => {}) })
+  const { runtime } = setup()
+  await startImportFromDialog(new File(['{}'], 'legacy.json'))
+  await waitFor(() => expect(streamTaskProgress).toHaveBeenCalled())
+  act(() => callbacks.onError?.({ code: 'UNSUPPORTED_NATIVE_V1', message: 'Synthetic', retryable: false }))
+  expect(screen.getByText(/v1.*旧版.*取り込.*v2.*書き出/)).toBeVisible()
+  await act(async () => { await runtime.i18n.changeLanguage('en') })
+  expect(screen.getByText(/v1.*[Ii]mport.*older version.*export.*v2/)).toBeVisible()
+})
+
 const reportCases = [
   {
     status: 'within_limit', estimated_seconds: 61, reasons: ['already_within_limit'],

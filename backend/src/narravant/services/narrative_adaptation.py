@@ -290,7 +290,7 @@ class PlannedScene(BaseModel):
     omitted_event_ids: list[str] = Field(default_factory=list)
     omitted_event_reasons: dict[str, str] = Field(default_factory=dict)
     purpose: str = Field(min_length=1)
-    characters: list[str] = Field(min_length=1)
+    characters: list[str]
     causal_notes: str = Field(min_length=1)
     dependency_scene_numbers: list[int] = Field(default_factory=list)
 

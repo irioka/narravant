@@ -1,9 +1,9 @@
-"""Read-only SQLite/GCS consistency audit for canonical v1 document payloads."""
+"""Read-only consistency audit for versioned SQLite document payloads."""
 
 from __future__ import annotations
 
 import argparse
-import sqlite3
+import json
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -13,8 +13,8 @@ from dotenv import load_dotenv
 
 from narravant.core.emotion_arc_resolution import scene_mapping_payload
 from narravant.core.settings import Settings
-from narravant.storage.local import LocalScriptStorageClient
-from narravant.storage.protocol import ScriptStorageClient
+from narravant.db.database import SCHEMA_SQL
+from narravant.db.migrations import open_inspected_copy
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,69 +84,44 @@ def validate_payload(data: dict[str, Any], document_id: str, version_id: int, *,
     return None
 
 
-def audit(
-    db_path: Path, storage: ScriptStorageClient, gcs_prefix: str, *, max_points: int
-) -> list[tuple[str, int, str]]:
-    """Return `(document_id, version_id, reason)` mismatches without exposing screenplay text."""
-    mismatches: list[tuple[str, int, str]] = []
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
-            """
-            SELECT v.document_id, v.version_id, v.gcs_uri, v.gcs_generation, v.payload_sha256
-            FROM document_versions v
-            JOIN documents d ON d.document_id = v.document_id
-            WHERE d.deleted_at IS NULL
-            ORDER BY v.document_id, v.version_id
-            """
-        ).fetchall()
-    finally:
-        conn.close()
-
-    for row in rows:
-        document_id = str(row["document_id"])
-        version_id = int(row["version_id"])
-        bucket_name = getattr(storage, "bucket_name", "local")
-        expected_uri = f"gs://{bucket_name}/{gcs_prefix}{document_id}/v{version_id}.json"
-        if row["gcs_uri"] != expected_uri and not row["gcs_uri"].startswith("file://"):
-            mismatches.append((document_id, version_id, "gcs_uri does not match v1 layout"))
-            continue
-        try:
-            payload, metadata = storage.read_structured_script(document_id, version_id)
-        except FileNotFoundError:
-            mismatches.append((document_id, version_id, "canonical GCS object is missing"))
-            continue
-        reason = validate_payload(payload, document_id, version_id, max_points=max_points)
-        if reason:
-            mismatches.append((document_id, version_id, reason))
-        elif metadata.generation != int(row["gcs_generation"]):
-            mismatches.append((document_id, version_id, "GCS generation does not match SQLite"))
-        elif metadata.sha256 != row["payload_sha256"]:
-            mismatches.append((document_id, version_id, "GCS payload hash does not match SQLite"))
+def audit(db_path: Path, *, max_points: int) -> list[tuple[str, int, str]]:
+    """Report mismatches without logging any canonical text."""
+    mismatches = []
+    with open_inspected_copy(db_path, SCHEMA_SQL) as conn:
+        if conn is None:
+            raise FileNotFoundError("Missing library")
+        rows = conn.execute("""
+            SELECT v.document_id, v.version_id, v.payload_sha256, p.payload_json
+            FROM document_versions v JOIN documents d ON d.document_id = v.document_id
+            LEFT JOIN document_payloads p ON p.document_id = v.document_id AND p.version_id = v.version_id
+            WHERE d.deleted_at IS NULL ORDER BY v.document_id, v.version_id
+        """)
+        for document_id, version_id, digest, encoded in rows:
+            if not isinstance(encoded, str):
+                reason = "missing payload"
+            elif sha256(encoded.encode()).hexdigest() != digest:
+                reason = "payload hash mismatch"
+            else:
+                try:
+                    reason = validate_payload(json.loads(encoded), document_id, version_id, max_points=max_points)
+                except (ValueError, TypeError, AttributeError):
+                    reason = "invalid structured payload"
+            if reason:
+                mismatches.append((document_id, version_id, reason))
     return mismatches
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Read-only v1 document consistency audit")
     parser.add_argument("--db-path", type=Path, required=True)
-    parser.add_argument("--gcs-prefix", default="scripts/")
     args = parser.parse_args()
-    if not args.gcs_prefix.endswith("/"):
-        parser.error("--gcs-prefix must end with '/'")
     if not args.db_path.is_file():
         parser.error("--db-path must point to an existing SQLite file")
 
     try:
         load_dotenv(BACKEND_ROOT.parent / ".env", override=False)
         settings = Settings.load(BACKEND_ROOT)
-        storage_dir = getattr(settings, "local_storage_path", BACKEND_ROOT / "runtime" / "storage")
-        mismatches = audit(
-            args.db_path,
-            LocalScriptStorageClient(storage_dir),
-            args.gcs_prefix,
-            max_points=settings.emotion_arc_max_points,
-        )
+        mismatches = audit(args.db_path, max_points=settings.emotion_arc_max_points)
     except Exception as exc:
         print(f"operational failure: {type(exc).__name__}", file=sys.stderr)
         return 1

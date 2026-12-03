@@ -11,7 +11,6 @@ from narravant.services.voice_design import FakeVoiceDesignClient, VoiceDesignEr
 from narravant.services.voice_management import VoiceManagementError, VoiceManagementService
 from narravant.services.voice_models import ProviderVoice, StoredVoiceRecord, VoicePage, utc_iso
 from narravant.services.voice_naming import FakeVoiceNameClient, VoiceNamingService
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 @pytest.fixture
@@ -28,7 +27,7 @@ def management_setup():
         )
     documents = DocumentRepository(db)
     registry = VoiceRegistryRepository(db)
-    storage = InMemoryScriptStorageClient()
+    storage = documents
     provider = FakeVoiceDesignClient()
     service = VoiceManagementService(
         provider,
@@ -41,8 +40,7 @@ def management_setup():
 
 
 def _add_document(
-    db: DatabaseManager,
-    storage: InMemoryScriptStorageClient,
+    storage: DocumentRepository,
     *,
     document_id: str,
     owner: str = "owner-a",
@@ -54,36 +52,13 @@ def _add_document(
     assignments = []
     if voice_id:
         assignments = [{"speaker": speaker, "voice_id": voice_id, "voice_traits": ""}]
-    stored = storage.write_structured_script(
-        document_id,
-        1,
-        {
-            "schema_version": 1,
-            "document_id": document_id,
-            "version_id": 1,
-            "source_fountain": source_fountain,
-            "voice_assignments": assignments,
-        },
-        if_generation_match=0,
-    )
-    now = utc_iso()
-    with db.session() as conn:
-        conn.execute(
-            """
-            INSERT INTO documents (
-                document_id, owner_user_id, title, current_version_id, version_id, created_at, updated_at
-            ) VALUES (?, ?, ?, 1, 1, ?, ?)
-            """,
-            (document_id, owner, title, now, now),
-        )
-        conn.execute(
-            """
-            INSERT INTO document_versions (
-                document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at
-            ) VALUES (?, 1, ?, ?, ?, ?, 1, ?)
-            """,
-            (document_id, stored.uri, stored.generation, stored.sha256, title, now),
-        )
+    storage.create_document(document_id, owner, title, {
+        "schema_version": 1,
+        "document_id": document_id,
+        "version_id": 1,
+        "source_fountain": source_fountain,
+        "voice_assignments": assignments,
+    })
 
 
 def _stored_record(owner: str, voice_id: str = "voice_shared_1") -> StoredVoiceRecord:
@@ -126,14 +101,12 @@ async def test_voice_library_paginates_and_keeps_owner_metadata_local(management
     }
     registry.upsert(_stored_record("owner-a"))
     _add_document(
-        service.documents.db,
         storage,
         document_id="doc-owner-a",
         owner="owner-a",
         voice_id="voice_shared_1",
     )
     _add_document(
-        service.documents.db,
         storage,
         document_id="doc-owner-b",
         owner="owner-b",
@@ -210,7 +183,6 @@ async def test_foreign_owner_voice_id_is_never_imported_or_managed(management_se
     registry.upsert(foreign)
     provider.voices["voice_shared_1"] = _provider_voice("voice_shared_1")
     _add_document(
-        service.documents.db,
         storage,
         document_id="doc-owner-a-foreign-id",
         owner="owner-a",
@@ -321,7 +293,6 @@ async def test_usage_scan_reads_all_51_current_documents(management_setup) -> No
     db, _, _, storage, _, service = management_setup
     for index in range(51):
         _add_document(
-            db,
             storage,
             document_id=f"doc-{index:02d}",
             title=f"Story {index:02d}",
@@ -339,33 +310,14 @@ async def test_usage_scan_reads_all_51_current_documents(management_setup) -> No
 async def test_usage_scan_ignores_voice_assignments_in_noncurrent_versions(management_setup) -> None:
     db, _, _, storage, _, service = management_setup
     document_id = "doc-current-version-only"
-    _add_document(db, storage, document_id=document_id, voice_id="voice_archived_1")
-    current = storage.write_structured_script(
-        document_id,
-        2,
-        {
-            "schema_version": 1,
-            "document_id": document_id,
-            "version_id": 2,
-            "source_fountain": "Synthetic current version",
-            "voice_assignments": [{"speaker": "Narrator", "voice_id": "voice_current_2", "voice_traits": ""}],
-        },
-        if_generation_match=0,
-    )
-    now = utc_iso()
-    with db.session() as conn:
-        conn.execute(
-            """
-            INSERT INTO document_versions (
-                document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at
-            ) VALUES (?, 2, ?, ?, ?, ?, 1, ?)
-            """,
-            (document_id, current.uri, current.generation, current.sha256, "Synthetic story", now),
-        )
-        conn.execute(
-            "UPDATE documents SET current_version_id = 2, version_id = 2 WHERE document_id = ?",
-            (document_id,),
-        )
+    _add_document(storage, document_id=document_id, voice_id="voice_archived_1")
+    storage.update_document(document_id, 1, "Synthetic story", {
+        "schema_version": 1,
+        "document_id": document_id,
+        "version_id": 2,
+        "source_fountain": "Synthetic current version",
+        "voice_assignments": [{"speaker": "Narrator", "voice_id": "voice_current_2", "voice_traits": ""}],
+    }, new_content_version_id=2)
 
     usages, complete = service._scan_usages("owner-a")
 
@@ -378,7 +330,6 @@ async def test_usage_scan_includes_voice_assigned_only_to_listener_reaction(mana
     db, _, _, storage, _, service = management_setup
     source_fountain = "INT. ROOM - DAY #1#\n\n[[listener:Guide]]\n@Narrator\nこの先で待って。 |わかった|\n"
     _add_document(
-        db,
         storage,
         document_id="doc-listener-only",
         voice_id="voice_listener_only",
@@ -397,8 +348,8 @@ async def test_delete_refuses_when_usage_scan_is_incomplete(management_setup) ->
     db, _, registry, storage, provider, service = management_setup
     provider.voices["voice_shared_1"] = _provider_voice("voice_shared_1")
     registry.upsert(_stored_record("owner-a"))
-    _add_document(db, storage, document_id="doc-readable", voice_id="voice_shared_1")
-    _add_document(db, storage, document_id="doc-unreadable", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-readable", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-unreadable", voice_id="voice_shared_1")
     original_read = storage.read_structured_script
 
     def fail_one_document(document_id: str, version_id: int):
@@ -421,7 +372,7 @@ async def test_delete_removes_registry_after_provider_success_and_keeps_document
     db, _, registry, storage, provider, service = management_setup
     provider.voices["voice_shared_1"] = _provider_voice("voice_shared_1")
     registry.upsert(_stored_record("owner-a"))
-    _add_document(db, storage, document_id="doc-delete", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-delete", voice_id="voice_shared_1")
     before_payload, before_metadata = storage.read_structured_script("doc-delete", 1)
     with db.session() as conn:
         before_document = tuple(
@@ -462,7 +413,7 @@ async def test_delete_removes_registry_after_provider_success_and_keeps_document
 async def test_delete_removes_registry_when_provider_voice_is_already_missing(management_setup) -> None:
     db, _, registry, storage, provider, service = management_setup
     registry.upsert(_stored_record("owner-a"))
-    _add_document(db, storage, document_id="doc-delete-missing", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-delete-missing", voice_id="voice_shared_1")
     before_payload = storage.read_structured_script("doc-delete-missing", 1)
 
     await service.delete_voice("owner-a", "voice_shared_1")
@@ -477,7 +428,7 @@ async def test_delete_provider_failure_preserves_registry_and_document(managemen
     db, documents, registry, storage, provider, service = management_setup
     cached = _stored_record("owner-a")
     registry.upsert(cached)
-    _add_document(db, storage, document_id="doc-delete-failure", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-delete-failure", voice_id="voice_shared_1")
     before_payload = storage.read_structured_script("doc-delete-failure", 1)
     before_document = documents.get_document("doc-delete-failure")
     failures = [
@@ -521,7 +472,7 @@ async def test_delete_registry_failure_reports_partial_success_without_retry_or_
     cached = _stored_record("owner-a")
     registry.upsert(cached)
     provider.voices["voice_shared_1"] = _provider_voice("voice_shared_1")
-    _add_document(db, storage, document_id="doc-delete-partial", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-delete-partial", voice_id="voice_shared_1")
     before_payload = storage.read_structured_script("doc-delete-partial", 1)
     before_document = documents.get_document("doc-delete-partial")
 
@@ -560,7 +511,7 @@ async def test_provider_list_failure_does_not_mark_cached_voices_missing(managem
 async def test_playback_validation_blocks_missing_voice_before_tts_boundary(management_setup) -> None:
     db, _, registry, storage, provider, service = management_setup
     registry.upsert(_stored_record("owner-a"))
-    _add_document(db, storage, document_id="doc-play", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-play", voice_id="voice_shared_1")
 
     with pytest.raises(VoiceManagementError) as raised:
         await service.validate_voice_ids("owner-a", ["voice_shared_1"])
@@ -599,14 +550,14 @@ async def test_voice_management_route_handlers_expose_list_usages_detail_and_del
 
     db = DatabaseManager(":memory:")
     db.init_schema()
-    DocumentRepository(db).ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
+    documents = DocumentRepository(db)
+    documents.ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
     registry = VoiceRegistryRepository(db)
-    storage = InMemoryScriptStorageClient()
+    storage = documents
     provider = FakeVoiceDesignClient()
     provider.voices["voice_http_1"] = _provider_voice("voice_http_1")
     registry.upsert(_stored_record(LOCAL_USER_ID, "voice_http_1"))
     _add_document(
-        db,
         storage,
         document_id="doc-http",
         owner=LOCAL_USER_ID,
@@ -679,7 +630,7 @@ async def test_create_voice_registry_failure_returns_pending_without_retrying_or
     from narravant.api.voices import CreateVoiceRequest, _create_voice
 
     db, documents, registry, storage, provider, service = management_setup
-    _add_document(db, storage, document_id="doc-create-partial", voice_id="voice_existing_1")
+    _add_document(storage, document_id="doc-create-partial", voice_id="voice_existing_1")
     before = documents.get_document("doc-create-partial")
 
     original_upsert = registry.upsert
@@ -717,7 +668,7 @@ async def test_invalid_voice_preview_stops_before_tts(management_setup) -> None:
 
     db, _, registry, storage, _, service = management_setup
     registry.upsert(_stored_record("owner-a"))
-    _add_document(db, storage, document_id="doc-preview", voice_id="voice_shared_1")
+    _add_document(storage, document_id="doc-preview", voice_id="voice_shared_1")
 
     class CountingTts:
         def __init__(self) -> None:

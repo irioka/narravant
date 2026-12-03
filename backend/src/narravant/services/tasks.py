@@ -120,9 +120,8 @@ class TaskManager:
     def complete_after_publication(self, task_id: str, payload: dict[str, Any]) -> None:
         """Record completion when cancellation races with an already-published document.
 
-        Workers must check cancellation before publishing.  Once SQLite points at a
-        newly created immutable GCS version, deleting it would violate the canonical
-        document invariant; completion therefore wins only in that narrow window.
+        Workers check cancellation before publishing. Once the revision commits,
+        completion records that outcome even if cancellation arrived concurrently.
         """
         task = self.repository.get(task_id)
         if task is None:

@@ -28,9 +28,10 @@ def _native_payload() -> dict[str, object]:
     }
     return {
         "format": "narravant-native",
-        "format_version": 1,
+        "format_version": 2,
         "exported_at": "2026-09-12T12:34:56Z",
         "document": {
+            "pronunciation_dictionary": {"schema_version": 1, "initialization": "not_started", "entries": []},
             "title": "Native",
             "source_fountain": "Title: Native\n\nINT. ROOM - DAY #1#\n\nAction.\n",
             "metadata": {
@@ -142,9 +143,18 @@ def test_native_json_rejects_unknown_or_tampered_fields(mutate) -> None:
         native_exchange_to_v1(json.dumps(payload), "server-doc", "server-user", _imported(), max_points=36)
 
 
+@pytest.mark.parametrize("version", [3, True, 2.0, "2", None])
+def test_native_json_rejects_unknown_or_mistyped_versions(version):
+    payload = _native_payload()
+    payload["format_version"] = version
+    with pytest.raises(ImportValidationError) as caught:
+        native_exchange_to_v1(json.dumps(payload), "server-doc", "server-user", _imported(), max_points=36)
+    assert caught.value.code == "INVALID_NATIVE_DOCUMENT"
+
+
 def test_native_json_rejects_duplicate_keys_and_title_mismatch() -> None:
-    duplicate = '{"format":"narravant-native","format":"narravant-native"}'
-    with pytest.raises(ImportValidationError, match="Native JSON"):
+    duplicate = json.dumps(_native_payload()).replace('"title": "Native"', '"title": "Other", "title": "Native"', 1)
+    with pytest.raises(ImportValidationError, match="重複キー"):
         native_exchange_to_v1(duplicate, "server-doc", "server-user", _imported(), max_points=36)
 
     payload = _native_payload()

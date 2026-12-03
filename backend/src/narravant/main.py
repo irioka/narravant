@@ -1,6 +1,7 @@
 """NARRAVANT FastAPI entrypoint."""
 
 import logging
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from narravant.api.dependencies import (
     LOCAL_USER_DISPLAY_NAME,
@@ -36,8 +38,8 @@ from narravant.api.voices import router as voices_router
 from narravant.core.settings import Settings
 from narravant.core.valence_vector import ValenceVectorizer
 from narravant.db.database import DatabaseManager, DocumentRepository, TaskRepository
+from narravant.db.migrations import UnsupportedLibraryVersion
 from narravant.services.tasks import TaskManager
-from narravant.storage.local import LocalScriptStorageClient
 
 logger = logging.getLogger(__name__)
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -74,53 +76,67 @@ def configure_runtime_logging(log_level: str) -> None:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
+def library_startup_diagnostics(app: ASGIApp) -> ASGIApp:
+    async def middleware(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "lifespan":
+            await app(scope, receive, send)
+            return
+
+        async def report(message: Message) -> None:
+            # Starlette sends the failure event while handling the original exception.
+            error = sys.exception()
+            if message["type"] == "lifespan.startup.failed" and isinstance(error, UnsupportedLibraryVersion):
+                message = {**message, "message": str(error)}
+            await send(message)
+
+        await app(scope, receive, report)
+
+    return middleware
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application startup and shutdown events."""
     # Explicit test dependency injection intentionally bypasses production startup wiring.
     if get_db_manager not in app.dependency_overrides or get_storage_client not in app.dependency_overrides:
-        try:
-            load_dotenv(BACKEND_ROOT.parent / ".env", override=False)
-            settings = Settings.load(BACKEND_ROOT)
-            configure_runtime_logging(settings.log_level)
-            logger.info("Application logging configured level=%s", settings.log_level)
-            db_manager = DatabaseManager(db_path=str(settings.sqlite_db_path))
-            db_manager.init_schema()
-            storage_client = LocalScriptStorageClient(base_dir=settings.local_storage_path)
-            vectorizer = ValenceVectorizer(settings.valence_vectorization)
-            _rebuild_current_valence_index(DocumentRepository(db_manager), storage_client, vectorizer)
-            DocumentRepository(db_manager).ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
-            TaskManager(
-                TaskRepository(db_manager),
-                settings.sse_poll_interval_milliseconds / 1000,
-            ).recover_interrupted()
-            app.state.settings = settings
-            app.state.db_manager = db_manager
-            app.state.storage_client = storage_client
-        except Exception:
-            logger.critical("Critical runtime dependency initialization failed", exc_info=True)
-            raise
+        load_dotenv(BACKEND_ROOT.parent / ".env", override=False)
+        settings = Settings.load(BACKEND_ROOT)
+        configure_runtime_logging(settings.log_level)
+        logger.info("Application logging configured level=%s", settings.log_level)
+        db_manager = DatabaseManager(db_path=str(settings.sqlite_db_path))
+        db_manager.init_schema()
+        repository = DocumentRepository(db_manager)
+        vectorizer = ValenceVectorizer(settings.valence_vectorization)
+        _rebuild_current_valence_index(repository, vectorizer)
+        repository.ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
+        TaskManager(
+            TaskRepository(db_manager),
+            settings.sse_poll_interval_milliseconds / 1000,
+        ).recover_interrupted()
+        app.state.settings = settings
+        app.state.db_manager = db_manager
+        app.state.storage_client = repository
     yield
 
 
 def _rebuild_current_valence_index(
     repository: DocumentRepository,
-    storage: LocalScriptStorageClient,
     vectorizer: ValenceVectorizer,
 ) -> None:
     """Rebuild only derived 10D data; canonical local documents remain untouched."""
     entries: list[tuple[str, int, list[float]]] = []
-    for document_id, version_id in repository.list_current_document_versions():
+    versions = repository.list_current_document_versions()
+    for document_id, version_id in versions:
         try:
-            payload, _ = storage.read_structured_script(document_id, version_id)
-            valence = payload.get("emotion_arc", {}).get("valence")
-            if isinstance(valence, list) and valence:
-                entries.append((document_id, version_id, vectorizer.vectorize(valence)))
+            payload, _ = repository.read_structured_script(document_id, version_id)
+            vector = vectorizer.document_vector(payload)
+            if vector is not None:
+                entries.append((document_id, version_id, vector))
         except (FileNotFoundError, ValueError, TypeError):
             # A damaged document must not block startup or cause an empty write;
             # its normal detail endpoint will surface the canonical error.
             continue
-    repository.replace_current_valence_vectors(entries)
+    repository.replace_current_valence_vectors(entries, scanned_versions=versions)
 
 
 app = FastAPI(
@@ -131,6 +147,7 @@ app = FastAPI(
     responses=COMMON_ERROR_RESPONSES,
 )
 
+app.add_middleware(library_startup_diagnostics)
 app.include_router(documents_router)
 app.include_router(voices_router)
 app.include_router(draft_voices_router)

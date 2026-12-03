@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-バージョン: **0.9.0** — 変更内容は[CHANGELOG.md](CHANGELOG.md)を参照してください。
+バージョン: **0.10.0** — 変更内容は[CHANGELOG.md](CHANGELOG.md)を参照してください。
 
 NARRAVANT は、小説や脚本から、AIで**ナレーション・登場人物の台詞・演技指導を含むオーディオブック用スクリプト**を [Fountain](https://fountain.io/) 形式で生成し、Gemini TTSで朗読する、軽量なローカルアプリケーションです。
 
@@ -41,7 +41,7 @@ https://github.com/user-attachments/assets/7b5f117f-1a1b-4eb0-84fe-9057de714e9d
 - **再生間隔の調整** — 次のPlayに使うシーン間・話者交代・ナレーション文間の間隔を調整できます。設定は同じ文書を開いている間だけ保持します。
 - **発音辞書** — 文書ごとに日本語かな・英語の文字読み（`A P I`）・発音の綴り（`NAS-uh`）を登録します。非Native取り込み時に初期候補を作成し、再生成・追加・修正・削除ができます。確定発音は常に参照し、本文の `{{語|読み}}` がその箇所だけ優先します。補正はTTS送信用コピーに限定し、すべての読みや抑揚の改善を保証するものではありません。
 - **リアルタイム再生** — 各発話を脚本順に Gemini TTS で音声化し、WebSocket でストリーミング再生します。生成音声は保存せず、再生のたびに生成します。
-- **ローカル保存** — スクリプト・声の特徴・声の割り当て・分析・発音辞書をローカルに保存します。Native JSON v2には辞書も含めて書き出し、v1/v2の両方を取り込めます。
+- **ローカル保存** — スクリプト・声の特徴・声の割り当て・分析・発音辞書をローカルに保存します。Native JSON v2 で辞書を含む作品を書き出し、再び取り込めます。
 - **日英切替 UI** — 画面表示を英語・日本語で切り替えられます。
 
 ## 技術スタック
@@ -65,8 +65,7 @@ https://github.com/user-attachments/assets/7b5f117f-1a1b-4eb0-84fe-9057de714e9d
 cp .env.example .env
 ```
 - `GEMINI_API_KEY`: **必須**。Gemini Developer API の API キーを指定します。
-- `SQLITE_DB_PATH`: SQLite データベースファイルのパス（既定: `./runtime/narravant.sqlite3`）。相対パスは `.env` があるリポジトリルートから解決されます。
-- `LOCAL_STORAGE_PATH`: スクリプト保存ディレクトリ（既定: `./runtime/storage`）。相対パスは `.env` があるリポジトリルートから解決されます。
+- `SQLITE_DB_PATH`: SQLite データベースファイルのパス（既定: `./runtime/library/narravant.sqlite3`）。相対パスは `.env` があるリポジトリルートから解決されます。
 
 付属のローカル構成では、他の既定値を保ったまま `GEMINI_API_KEY` のプレースホルダーを自分のキーへ置き換えて起動できます。モデル選択や生成・分析の設定は [backend/config.yaml](backend/config.yaml) にあります（変更後は backend を再起動してください）。
 

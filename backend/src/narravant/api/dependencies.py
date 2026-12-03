@@ -25,7 +25,7 @@ from narravant.services.vertex_analysis import VertexDocumentAnalyzer
 from narravant.services.voice_design import VoiceDesignClient, create_voice_design_client
 from narravant.services.voice_management import VoiceManagementService
 from narravant.services.voice_naming import GeminiVoiceNameClient, VoiceNameClient, VoiceNamingService
-from narravant.storage.gcs import ScriptStorageClient
+from narravant.storage.protocol import ScriptStorageClient
 
 if TYPE_CHECKING:
     from narravant.services.tts import TtsClient

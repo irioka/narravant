@@ -22,7 +22,7 @@ from narravant.services.speech_segments import SegmentVoice
 from narravant.services.tts import FakeTtsClient
 from narravant.services.voice_design import FakeVoiceDesignClient
 from narravant.services.voice_models import ProviderVoice, StoredVoiceRecord, utc_iso
-from narravant.storage.gcs import InMemoryScriptStorageClient
+from storage_fixtures import replace_fixture_payload
 
 FOUNTAIN_TEXT = """Title: Audiobook WebSocket Test
 
@@ -96,9 +96,9 @@ def fake_tts() -> FakeTtsClient:
 @pytest.fixture
 def test_setup(fake_tts: FakeTtsClient, monkeypatch: pytest.MonkeyPatch):
     db = DatabaseManager(":memory:")
-    storage = InMemoryScriptStorageClient()
     db.init_schema()
     repo = DocumentRepository(db)
+    storage = repo
     repo.ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
     voice_provider = FakeVoiceDesignClient()
     voice_registry = VoiceRegistryRepository(db)
@@ -131,70 +131,62 @@ def test_setup(fake_tts: FakeTtsClient, monkeypatch: pytest.MonkeyPatch):
         )
 
     doc_id = "doc-ws-test"
-    stored = storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {
-                "title": "Audiobook WebSocket Test",
-                "characters": ["ナレーター", "ALICE", "BOB"],
-                "logline": "Test logline",
-                "synopsis": "Test synopsis",
-                "theme_setting": "テーマ",
-            },
-            "source": {
-                "filename": "test.fountain",
-                "media_type": "text/x-fountain",
-                "sha256": "a" * 64,
-            },
-            "source_fountain": FOUNTAIN_TEXT,
-            "scenes": [
-                {"scene_number": 1, "heading": "INT. ROOM - NIGHT", "text": "...", "dialogues": []},
-                {"scene_number": 2, "heading": "INT. GARDEN - DAY", "text": "...", "dialogues": []},
-            ],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": 1,
-                        "label": "Opportunity",
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": "c",
-                        "involved_characters": [],
-                        "reason": None,
-                    }
-                ],
-                "characters": [],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {},
-                "scene_mapping": scene_mapping_payload(2, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "ナレーター声"},
-            "voice_assignments": [
-                {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "t1"},
-                {"speaker": "ALICE", "voice_id": "voice_fake_alice", "voice_traits": "t2"},
-                {"speaker": "BOB", "voice_id": "voice_fake_bob", "voice_traits": "t3"},
-            ],
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {
+            "title": "Audiobook WebSocket Test",
+            "characters": ["ナレーター", "ALICE", "BOB"],
+            "logline": "Test logline",
+            "synopsis": "Test synopsis",
+            "theme_setting": "テーマ",
         },
-        if_generation_match=0,
-    )
-    storage.write_search_text(doc_id, FOUNTAIN_TEXT, if_generation_match=0)
+        "source": {
+            "filename": "test.fountain",
+            "media_type": "text/x-fountain",
+            "sha256": "a" * 64,
+        },
+        "source_fountain": FOUNTAIN_TEXT,
+        "scenes": [
+            {"scene_number": 1, "heading": "INT. ROOM - NIGHT", "text": "...", "dialogues": []},
+            {"scene_number": 2, "heading": "INT. GARDEN - DAY", "text": "...", "dialogues": []},
+        ],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": 1,
+                    "label": "Opportunity",
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": "c",
+                    "involved_characters": [],
+                    "reason": None,
+                }
+            ],
+            "characters": [],
+        },
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {},
+            "scene_mapping": scene_mapping_payload(2, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "ナレーター声"},
+        "voice_assignments": [
+            {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "t1"},
+            {"speaker": "ALICE", "voice_id": "voice_fake_alice", "voice_traits": "t2"},
+            {"speaker": "BOB", "voice_id": "voice_fake_bob", "voice_traits": "t3"},
+        ],
+    }
     repo.create_document(
         doc_id,
         LOCAL_USER_ID,
         "Audiobook WebSocket Test",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        fixture_payload,
         [0.0] * 9 + [1.0],
     )
 
@@ -441,7 +433,7 @@ async def test_playback_ws_unassigned_voice_emits_error(test_setup):
         {"speaker": "ナレーター", "voice_id": "voice_fake_narrator"},
         # ALICE is omitted
     ]
-    storage.write_structured_script(doc_id, 1, data, if_generation_match=meta.generation)
+    replace_fixture_payload(storage, doc_id, 1, data)
 
     async with connect_websocket(f"/api/v1/documents/{doc_id}/playback") as ws:
         await ws.send_json({"action": "start", "scene_number": 1, "start_utterance_index": 0})
@@ -508,51 +500,43 @@ async def test_playback_ws_resolves_deps_without_request_override(
     the connection-scoped accessors must work on a WebSocket connection.
     """
     db = DatabaseManager(":memory:")
-    storage = InMemoryScriptStorageClient()
     db.init_schema()
     repo = DocumentRepository(db)
+    storage = repo
     repo.ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
 
     doc_id = "doc-ws-di"
-    stored = storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {
-                "title": "WS DI Test",
-                "characters": ["ナレーター"],
-                "logline": "l",
-                "synopsis": "s",
-                "theme_setting": "t",
-            },
-            "source": {"filename": "t.fountain", "media_type": "text/x-fountain", "sha256": "a" * 64},
-            "source_fountain": "Title: WS DI Test\n\nINT. ROOM - NIGHT #1#\n\nThe room is quiet.\n",
-            "scenes": [{"scene_number": 1, "heading": "INT. ROOM - NIGHT", "text": "...", "dialogues": []}],
-            "analysis": {"status": "completed", "turning_points": [], "characters": []},
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "ナレーター声"},
-            "voice_assignments": [{"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "t1"}],
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {
+            "title": "WS DI Test",
+            "characters": ["ナレーター"],
+            "logline": "l",
+            "synopsis": "s",
+            "theme_setting": "t",
         },
-        if_generation_match=0,
-    )
-    storage.write_search_text(doc_id, "narration", if_generation_match=0)
+        "source": {"filename": "t.fountain", "media_type": "text/x-fountain", "sha256": "a" * 64},
+        "source_fountain": "Title: WS DI Test\n\nINT. ROOM - NIGHT #1#\n\nThe room is quiet.\n",
+        "scenes": [{"scene_number": 1, "heading": "INT. ROOM - NIGHT", "text": "...", "dialogues": []}],
+        "analysis": {"status": "completed", "turning_points": [], "characters": []},
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "ナレーター声"},
+        "voice_assignments": [{"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "t1"}],
+    }
     repo.create_document(
         doc_id,
         LOCAL_USER_ID,
         "WS DI Test",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        fixture_payload,
         [0.0] * 9 + [1.0],
     )
 

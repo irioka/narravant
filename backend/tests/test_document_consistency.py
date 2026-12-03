@@ -14,7 +14,7 @@ from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.api.schemas import DocumentUpdateRequest
 from narravant.core.emotion_arc_resolution import scene_mapping_payload
 from narravant.db.database import DatabaseManager, DocumentRepository
-from narravant.storage.gcs import InMemoryScriptStorageClient
+from storage_fixtures import replace_fixture_payload
 
 DEFAULT_USER = CurrentUser("u-default-001", "default@narravant.local")
 EMOTION_ARC_SETTINGS = SimpleNamespace(emotion_arc_max_points=36)
@@ -22,7 +22,7 @@ EMOTION_ARC_SETTINGS = SimpleNamespace(emotion_arc_max_points=36)
 
 def _seed_saved_document(
     repository: DocumentRepository,
-    storage: InMemoryScriptStorageClient,
+    storage: DocumentRepository,
     *,
     document_id: str = "document-1",
     title: str = "Original title",
@@ -108,15 +108,11 @@ def _seed_saved_document(
             "valence_vector": [0.0] * 9 + [1.0],
         },
     }
-    stored = storage.write_structured_script(document_id, 1, payload, if_generation_match=0)
-    storage.write_search_text(document_id, source_fountain, if_generation_match=0)
     repository.create_document(
         document_id,
         "u-default-001",
         title,
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
         [0.0] * 9 + [1.0],
     )
     return document_id
@@ -160,17 +156,18 @@ async def test_missing_canonical_content_is_runtime_consistency_error_not_not_fo
         document_id="15d90359-152c-40b0-a55f-3a517ea27d69",
         owner_user_id="owner-1",
         title="SQLite row without canonical body",
-        gcs_uri="gs://test-narravant-bucket/scripts/15d90359-152c-40b0-a55f-3a517ea27d69/v1.json",
-        gcs_generation=1,
-        payload_sha256="synthetic-consistency-hash",
+        structured={"document_id": "15d90359-152c-40b0-a55f-3a517ea27d69", "version_id": 1},
         valence_vector=[0.0] * 9 + [1.0],
     )
+
+    with db.session() as conn:
+        conn.execute("DELETE FROM document_payloads")
 
     with pytest.raises(ApiError) as caught:
         await get_document_detail(
             "15d90359-152c-40b0-a55f-3a517ea27d69",
             repository,
-            InMemoryScriptStorageClient("test-narravant-bucket"),
+            repository,
             CurrentUser("owner-1", "owner@example.test"),
         )
 
@@ -184,7 +181,7 @@ async def test_title_only_save_updates_document_title_without_publishing_a_conte
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("u-default-001", "default@narravant.local", "Default User")
-    storage = InMemoryScriptStorageClient("test-narravant-bucket")
+    storage = repository
     document_id = _seed_saved_document(repository, storage)
 
     updated = await update_document(
@@ -219,7 +216,7 @@ async def test_arc_only_save_recalculates_feature_vector_and_rejects_invalid_arc
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("u-default-001", "default@narravant.local", "Default User")
-    storage = InMemoryScriptStorageClient("test-narravant-bucket")
+    storage = repository
     document_id = _seed_saved_document(repository, storage)
 
     saved = await update_document(
@@ -272,11 +269,11 @@ async def test_detail_rejects_a_structured_payload_missing_required_analysis(
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("u-default-001", "default@narravant.local", "Default User")
-    storage = InMemoryScriptStorageClient("test-narravant-bucket")
+    storage = repository
     document_id = _seed_saved_document(repository, storage)
     malformed, metadata = storage.read_structured_script(document_id, 1)
     malformed.pop("analysis")
-    storage.write_structured_script(document_id, 1, malformed, if_generation_match=metadata.generation)
+    replace_fixture_payload(repository, document_id, 1, malformed)
 
     with pytest.raises(ApiError) as caught:
         await get_document_detail(document_id, repository, storage, DEFAULT_USER)
@@ -291,7 +288,7 @@ async def test_only_owner_receives_mutation_capabilities_and_can_save(tmp_path) 
     db.init_schema()
     repository = DocumentRepository(db)
     repository.ensure_user("u-default-001", "default@narravant.local", "Default User")
-    storage = InMemoryScriptStorageClient("test-narravant-bucket")
+    storage = repository
     document_id = _seed_saved_document(repository, storage)
 
     owner_detail = await get_document_detail(document_id, repository, storage, user=DEFAULT_USER)

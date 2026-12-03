@@ -1051,6 +1051,97 @@ def _planning_analyzer(monkeypatch, responses, max_attempts=2):
     return analyzer, calls
 
 
+@pytest.mark.parametrize("echo", [None, [], [{"character_name": "invented"}]])
+def test_plan_uses_reader_cards_and_resolves_names_without_replanning(monkeypatch, echo):
+    dag, context, characters, payload = _planning_input()
+    characters.append(CharacterKnowledge(character_name="ミナ", evidence_event_ids=["ev_2"]))
+    payload.pop("character_knowledge")
+    if echo is not None:
+        payload["character_knowledge"] = echo
+    payload["scenes"][0]["characters"] = ["ｍａｙａ", " MAYA ", "ﾐﾅ"]
+    payload["story_plan"]["character_motivations"] = {"ｍａｙａ": "alias", "MAYA": "original", "unknown": "guess"}
+    analyzer, calls = _planning_analyzer(monkeypatch, [payload], max_attempts=1)
+    plan = analyzer.plan_scenes(dag, context, characters)
+    assert plan.character_knowledge == characters
+    assert plan.planned_scenes[0].characters == ["MAYA", "ミナ"]
+    assert plan.story_plan.character_motivations == {"MAYA": "original"}
+    assert len(calls) == 1
+    assert "character_knowledge" not in calls[0]["config"]["response_json_schema"]["properties"]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_unrecognized_cast_uses_only_the_scenes_retained_events(monkeypatch, missing):
+    dag, context, characters, payload = _planning_input()
+    characters[0].evidence_event_ids = ["ev_1"]
+    characters.append(CharacterKnowledge(character_name="ミナ", evidence_event_ids=["ev_2"]))
+    scene = payload["scenes"][0]
+    scene.update(characters=["unresolved"], retained_event_ids=["ev_2"], omitted_event_ids=["ev_1"],
+                 omitted_event_reasons={"ev_1": "Compressed for this edition."})
+    if missing:
+        del scene["characters"]
+    payload["story_plan"]["important_event_ids"] = ["ev_2"]
+    analyzer, calls = _planning_analyzer(monkeypatch, [payload])
+    plan = analyzer.plan_scenes(dag, context, characters)
+    assert plan.planned_scenes[0].characters == ["ミナ"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cast", [[], ["Narrator"], ["ナレーター"], ["Ungrounded speaker"]])
+def test_narration_only_plan_needs_no_character_cards(monkeypatch, cast):
+    dag, context, _, payload = _planning_input()
+    payload["scenes"][0]["characters"] = cast
+    analyzer, calls = _planning_analyzer(monkeypatch, [payload])
+    plan = analyzer.plan_scenes(dag, context, [])
+    assert plan.character_knowledge == plan.planned_scenes[0].characters == []
+    assert len(calls) == 1
+
+
+def test_explicit_narrator_does_not_add_event_participants_as_speakers(monkeypatch):
+    dag, context, characters, payload = _planning_input()
+    payload["scenes"][0]["characters"] = ["ナレーター"]
+    analyzer, _ = _planning_analyzer(monkeypatch, [payload])
+    assert analyzer.plan_scenes(dag, context, characters).planned_scenes[0].characters == []
+
+
+def test_ambiguous_character_spelling_replans_instead_of_merging_two_people(monkeypatch):
+    from copy import deepcopy
+
+    dag, context, characters, payload = _planning_input()
+    characters.append(CharacterKnowledge(character_name="Maya", evidence_event_ids=["ev_1"]))
+    bad = deepcopy(payload)
+    bad["scenes"][0]["characters"] = ["maya"]
+    analyzer, calls = _planning_analyzer(monkeypatch, [bad, payload])
+    plan = analyzer.plan_scenes(dag, context, characters)
+    assert plan.planned_scenes[0].characters == ["MAYA"]
+    assert len(calls) == 2 and "plan_characters" in calls[1]["contents"]
+
+
+def test_prose_import_completes_after_plan_omits_source_characters(monkeypatch):
+    from narravant.services.ingestion import validate_import
+    from narravant.services.narrative_adaptation import NarrativeAdaptationService
+    from test_import_api import _service_with_adapter
+    from test_narrative_adaptation import FakeNarrativeClient, _make_test_config
+
+    _, _, _, payload = _planning_input()
+    event_ids = ["ev_0001", "ev_0002"]
+    payload["story_plan"].update(important_event_ids=event_ids, presentation_order_event_ids=event_ids)
+    payload["scenes"][0].update(source_unit_ids=["su_0001"], retained_event_ids=event_ids, characters=["ｱﾘｽ"])
+    payload["character_knowledge"] = []
+    planner, calls = _planning_analyzer(monkeypatch, [payload])
+    client = FakeNarrativeClient()
+    monkeypatch.setattr(client, "plan_scenes", planner.plan_scenes)
+    service, _, _, tasks = _service_with_adapter(NarrativeAdaptationService(client, _make_test_config()))
+    content = "アリスは庭を歩いた。ウサギがそばを走り抜けた。".encode()
+    source = validate_import("story.txt", content, 1048576, pdf_max_pages=100,
+                             fdx_max_depth=32, txt_minimum_confidence=0.7)
+    task_id = service.start("owner-1", source)
+    service.run(task_id, content)
+    assert tasks.events_after(task_id, 0)[-1].event_type == "completed"
+    assert service.drafts.get(task_id) is not None
+    assert [card.character_name for card in client.written_contexts[1].character_knowledge] == ["アリス"]
+    assert len(calls) == 1
+
+
 def test_txt_classification_identifies_the_source_title_in_the_same_request(monkeypatch):
     title = "架空の灯台の手紙"
     source = f"創作ノート\n第一稿\n『{title}』　野村美香\n\n無線が鳴った。"
@@ -1089,7 +1180,12 @@ def test_plan_validation_retries_only_planning_with_safe_correction(monkeypatch,
     if invalid == "schema":
         bad = {"private": "SYNTHETIC_PRIVATE_RESPONSE"}
     elif invalid == "characters":
-        bad["character_knowledge"] = []
+        # A named speaker with no source identity or evidence for this scene.
+        characters[0].evidence_event_ids = ["ev_2"]
+        scene = bad["scenes"][0]
+        scene.update(characters=["unresolved"], retained_event_ids=["ev_1"], omitted_event_ids=["ev_2"],
+                     omitted_event_reasons={"ev_2": "Outside this edition."})
+        bad["story_plan"]["important_event_ids"] = ["ev_1"]
     elif invalid == "event_reference":
         bad["scenes"][0]["retained_event_ids"] = ["SYNTHETIC_PRIVATE_ID"]
     elif invalid == "order":

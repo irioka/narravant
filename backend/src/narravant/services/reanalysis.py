@@ -16,7 +16,7 @@ from narravant.services.ingestion import (
     validate_canonical_analysis,
 )
 from narravant.services.tasks import TaskManager
-from narravant.storage.gcs import ScriptStorageClient
+from narravant.storage.protocol import ScriptStorageClient
 
 
 class ReanalysisSnapshotConflictError(ValueError):
@@ -200,7 +200,6 @@ class ReanalysisService:
                 "document_id": document["document_id"],
                 "base_content_version_id": content_version_id,
                 "expected_document_lock_version": document_lock_version,
-                "source_uri": version["gcs_uri"],
                 "source_generation": int(version["gcs_generation"]),
                 "source_payload_sha256": version["payload_sha256"],
             },
@@ -226,10 +225,7 @@ class ReanalysisService:
                 {"phase": "reading", "percentage": 10, "message": "現在の脚本versionを検証しています。"},
             )
             source, source_metadata = self.storage.read_structured_script(document_id, base_content_version_id)
-            if (
-                source_metadata.uri != payload["source_uri"]
-                or source_metadata.generation != payload["source_generation"]
-            ):
+            if source_metadata.generation != payload["source_generation"]:
                 raise ReanalysisSnapshotConflictError("再分析対象の文書generationが変化しています。")
             if source_metadata.sha256 != payload["source_payload_sha256"]:
                 raise ReanalysisSnapshotConflictError("再分析対象の文書内容が変化しています。")
@@ -339,15 +335,13 @@ class ReanalysisService:
         if (
             int(current["current_version_id"]) != base_content_version_id
             or int(current["version_id"]) != expected_document_lock_version
-            or version["gcs_uri"] != snapshot["source_uri"]
             or int(version["gcs_generation"]) != int(snapshot["source_generation"])
             or version["payload_sha256"] != snapshot["source_payload_sha256"]
         ):
             raise ReanalysisSnapshotConflictError(document_id)
         _, metadata = self.storage.read_structured_script(document_id, base_content_version_id)
         if (
-            metadata.uri != snapshot["source_uri"]
-            or metadata.generation != int(snapshot["source_generation"])
+            metadata.generation != int(snapshot["source_generation"])
             or metadata.sha256 != snapshot["source_payload_sha256"]
         ):
             raise ReanalysisSnapshotConflictError(document_id)

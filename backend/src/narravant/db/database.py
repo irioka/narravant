@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal
 
 import sqlite_vec
+
+from narravant.db import migrations
+from narravant.storage.protocol import StoredObjectMetadata
 
 
 class OptimisticLockError(Exception):
@@ -97,8 +102,6 @@ CREATE TABLE IF NOT EXISTS documents (
     title TEXT NOT NULL,
     current_version_id INTEGER NOT NULL DEFAULT 1,
     version_id INTEGER NOT NULL DEFAULT 1,
-    search_generation INTEGER,
-    search_index_status TEXT NOT NULL DEFAULT 'not_indexed',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     deleted_at TEXT
@@ -137,13 +140,22 @@ CREATE INDEX IF NOT EXISTS idx_task_events_task_event ON task_events(task_id, ev
 CREATE TABLE IF NOT EXISTS document_versions (
     document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
     version_id INTEGER NOT NULL,
-    gcs_uri TEXT NOT NULL,
-    gcs_generation INTEGER NOT NULL,
+    gcs_uri TEXT,
+    gcs_generation INTEGER NOT NULL CHECK (gcs_generation > 0),
     payload_sha256 TEXT NOT NULL,
     title TEXT NOT NULL,
     is_saved INTEGER NOT NULL CHECK (is_saved IN (0, 1)),
     created_at TEXT NOT NULL,
     PRIMARY KEY (document_id, version_id)
+);
+
+CREATE TABLE IF NOT EXISTS document_payloads (
+    document_id TEXT NOT NULL,
+    version_id INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (document_id, version_id),
+    FOREIGN KEY (document_id, version_id)
+        REFERENCES document_versions(document_id, version_id) ON DELETE CASCADE
 );
 
 -- sqlite-vec virtual table for 10-dimensional Valence cosine search
@@ -159,174 +171,77 @@ CREATE VIRTUAL TABLE IF NOT EXISTS valence_vectors USING vec0(
 class DatabaseManager:
     """Manages SQLite connections with WAL, busy_timeout, and sqlite-vec extension."""
 
-    def __init__(self, db_path: str = "runtime/narravant.sqlite3") -> None:
+    def __init__(self, db_path: str = migrations.DEFAULT_DATABASE_PATH) -> None:
         self.db_path = db_path
         self._memory_conn: sqlite3.Connection | None = None
-        if db_path != ":memory:":
-            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        else:
-            # Keep a persistent connection open so in-memory database persists across sessions
-            self._memory_conn = self._open_connection()
+        self._session_lock = RLock() if db_path == ":memory:" else nullcontext()
+        self._initialized = False
 
     def _open_connection(self) -> sqlite3.Connection:
         if self._memory_conn is not None:
             return self._memory_conn
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-
-        # Required architecture pragmas
-        if self.db_path != ":memory:":
-            conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA busy_timeout = 30000;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-
-        # Load sqlite-vec extension
-        conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
-        conn.enable_load_extension(False)
-
-        return conn
+        uri = Path(self.db_path).absolute().as_uri() + "?mode=rw"
+        conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+        try:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != migrations.BASELINE_VERSION:
+                raise RuntimeError("SQLite library version changed after inspection.")
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            migrations.load_vector_extension(conn)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def create_connection(self) -> sqlite3.Connection:
-        """Create and configure a connection with sqlite-vec and proper pragmas."""
+        """Open the accepted library, including for callers that use a fresh manager."""
+        if not self._initialized:
+            self.init_schema()
         return self._open_connection()
 
     @contextmanager
     def session(self) -> Generator[sqlite3.Connection, None, None]:
         """Context manager for acquiring a managed connection and handling transactions."""
-        conn = self.create_connection()
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            if self.db_path != ":memory:":
-                conn.close()
+        # A shared in-memory connection cannot isolate overlapping transactions.
+        with self._session_lock:
+            conn = self.create_connection()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                if self.db_path != ":memory:":
+                    conn.close()
 
     @contextmanager
     def immediate_session(self) -> Generator[sqlite3.Connection, None, None]:
         """Context manager for acquiring a connection serialized by BEGIN IMMEDIATE."""
-        conn = self.create_connection()
-        try:
+        with self.session() as conn:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            if self.db_path != ":memory:":
-                conn.close()
 
     def init_schema(self) -> None:
-        """Initialize the single current development schema, rejecting stale SQLite files."""
-        with self.session() as conn:
-            conn.executescript(SCHEMA_SQL)
-            user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
-            required_user_columns = {"user_id", "email", "display_name", "created_at", "updated_at"}
-            unique_user_indexes = {
-                tuple(column["name"] for column in conn.execute(f"PRAGMA index_info('{index['name']}')"))
-                for index in conn.execute("PRAGMA index_list(users)")
-                if index["unique"]
-            }
-            if (
-                not required_user_columns <= user_columns
-                or "password_hash" in user_columns
-                or ("email",) not in unique_user_indexes
-            ):
-                raise RuntimeError(
-                    "SQLite users schema is stale; recreate development data from the current v1 schema."
-                )
-            version_columns = {row["name"] for row in conn.execute("PRAGMA table_info(document_versions)")}
-            if "is_saved" not in version_columns:
-                raise RuntimeError(
-                    "SQLite document_versions schema is stale; recreate development data from the current v1 schema."
-                )
-            doc_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
-            if (
-                not {"document_id", "owner_user_id", "title", "current_version_id", "version_id"} <= doc_columns
-                or "is_public" in doc_columns
-                or "sharing_version" in doc_columns
-            ):
-                raise RuntimeError(
-                    "SQLite documents schema is stale; recreate development data from the current v1 schema."
-                )
-            tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "document_shares" in tables:
-                raise RuntimeError("SQLite schema is stale; document_shares must not exist in the current v1 schema.")
-            vector_table = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'valence_vectors'"
-            ).fetchone()
-            vector_sql = str(vector_table["sql"] or "").replace(" ", "").lower() if vector_table else ""
-            if "valence_vectorfloat[10]" not in vector_sql:
-                raise RuntimeError(
-                    "SQLite valence_vectors schema is stale; recreate development data from the current v1 schema."
-                )
-
-            registry_info = list(conn.execute("PRAGMA table_info(voice_registry)"))
-            registry_columns = {row["name"] for row in registry_info}
-            required_registry_columns = {
-                "owner_user_id",
-                "voice_id",
-                "speaker_label",
-                "voice_traits",
-                "language_code",
-                "created_at",
-                "created_at_source",
-                "registered_at",
-                "expire_time",
-                "last_checked_at",
-                "availability",
-                "display_name",
-            }
-            registry_primary_key = tuple(
-                row["name"] for row in sorted(registry_info, key=lambda item: item["pk"]) if row["pk"]
-            )
-            registry_foreign_keys = {
-                (row["from"], row["table"], row["to"])
-                for row in conn.execute("PRAGMA foreign_key_list(voice_registry)")
-            }
-            expected_registry_fk = {("owner_user_id", "users", "user_id")}
-            if (
-                registry_columns == required_registry_columns - {"display_name"}
-                and registry_primary_key == ("owner_user_id", "voice_id")
-                and registry_foreign_keys == expected_registry_fk
-            ):
-                conn.execute("ALTER TABLE voice_registry ADD COLUMN display_name TEXT")
-                registry_columns = {row["name"] for row in conn.execute("PRAGMA table_info(voice_registry)")}
-            if (
-                registry_columns != required_registry_columns
-                or registry_primary_key != ("owner_user_id", "voice_id")
-                or registry_foreign_keys != expected_registry_fk
-            ):
-                raise RuntimeError(
-                    "SQLite voice_registry schema is stale; recreate development data from the current v1 schema."
-                )
-            claim_info = list(conn.execute("PRAGMA table_info(voice_name_claims)"))
-            claim_pk = tuple(row["name"] for row in sorted(claim_info, key=lambda row: row["pk"]) if row["pk"])
-            claim_fk = {
-                (row["from"], row["table"], row["to"])
-                for row in conn.execute("PRAGMA foreign_key_list(voice_name_claims)")
-            }
-            claim_unique = {
-                tuple(row["name"] for row in conn.execute(f"PRAGMA index_info('{index['name']}')"))
-                for index in conn.execute("PRAGMA index_list(voice_name_claims)")
-                if index["unique"]
-            }
-            claim_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'voice_name_claims'").fetchone()["sql"]
-            normalized_claim_sql = "".join(claim_sql.lower().split())
-            if (
-                {row["name"] for row in claim_info}
-                != {"owner_user_id", "name_key", "display_name", "attempt_id", "voice_id", "state", "created_at"}
-                or claim_pk != ("owner_user_id", "name_key")
-                or claim_fk != {("owner_user_id", "users", "user_id")}
-                or ("attempt_id",) not in claim_unique
-                or "check(statein('reserved','confirmed','unknown'))" not in normalized_claim_sql
-                or any(not row["notnull"] for row in claim_info if row["name"] != "voice_id")
-            ):
-                raise RuntimeError("SQLite voice_name_claims schema is stale.")
+        """Initialize a new library or validate an existing one before enabling writes."""
+        self._initialized = False
+        if self.db_path == ":memory:":
+            if self._memory_conn is None:
+                conn = sqlite3.connect(":memory:", timeout=30.0, check_same_thread=False)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    migrations.load_vector_extension(conn)
+                    migrations.initialize_baseline(conn, SCHEMA_SQL)
+                except BaseException:
+                    conn.close()
+                    raise
+                self._memory_conn = conn
+            else:
+                migrations.check_baseline(self._memory_conn, SCHEMA_SQL)
+        else:
+            path = Path(self.db_path)
+            if migrations.inspect_database(path, SCHEMA_SQL) is None:
+                migrations.initialize_new_database(path, SCHEMA_SQL)
+        self._initialized = True
 
 
 def now_utc_iso() -> str:
@@ -383,70 +298,141 @@ class DocumentRepository:
                 (user_id, email, display_name, now, now),
             )
 
+    @staticmethod
+    def _check_identity(document_id: str, version_id: int, structured: dict[str, Any]) -> None:
+        if (
+            not isinstance(structured, dict)
+            or structured.get("document_id") != document_id
+            or type(structured.get("version_id")) is not int
+            or structured["version_id"] != version_id
+        ):
+            raise ValueError("Structured document identity does not match its revision")
+
+    @classmethod
+    def _encode_payload(cls, document_id: str, version_id: int, structured: dict[str, Any]) -> tuple[str, str]:
+        cls._check_identity(document_id, version_id, structured)
+        encoded = json.dumps(structured, ensure_ascii=False, indent=2, allow_nan=False)
+        return encoded, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _insert_revision(
+        conn: sqlite3.Connection,
+        document_id: str,
+        version_id: int,
+        title: str,
+        encoded: str,
+        digest: str,
+        saved: bool,
+        now: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO document_versions
+                (document_id, version_id, title, gcs_generation, payload_sha256, is_saved, created_at)
+            VALUES (?, ?, ?, 1, ?, ?, ?)
+            """,
+            (document_id, version_id, title, digest, int(saved), now),
+        )
+        conn.execute(
+            "INSERT INTO document_payloads (document_id, version_id, payload_json) VALUES (?, ?, ?)",
+            (document_id, version_id, encoded),
+        )
+
+    @staticmethod
+    def _set_current_vector(
+        conn: sqlite3.Connection,
+        document_id: str,
+        version_id: int,
+        vector: Sequence[float] | None,
+    ) -> None:
+        conn.execute("DELETE FROM valence_vectors WHERE document_id = ?", (document_id,))
+        if vector is not None:
+            conn.execute(
+                "INSERT INTO valence_vectors (document_id, version_id, valence_vector) VALUES (?, ?, ?)",
+                (document_id, version_id, _serialize_valence_vector(vector)),
+            )
+
     def create_document(
         self,
         document_id: str,
         owner_user_id: str,
         title: str,
-        gcs_uri: str,
-        gcs_generation: int,
-        payload_sha256: str,
+        structured: dict[str, Any],
         valence_vector: list[float] | None = None,
         initial_is_saved: bool = True,
     ) -> dict[str, Any]:
-        """Insert new document, initial version (v1), and Valence vector index."""
+        """Create metadata, content, and the saved current vector together."""
+        encoded, digest = self._encode_payload(document_id, 1, structured)
         now = now_utc_iso()
-        with self.db.session() as conn:
-            # 1. Insert documents row
-            conn.execute(
+        with self.db.immediate_session() as conn:
+            inserted = conn.execute(
                 """
-                INSERT INTO documents (
-                    document_id, owner_user_id, title,
-                    current_version_id, version_id, created_at, updated_at
-                ) VALUES (?, ?, ?, 1, 1, ?, ?)
+                INSERT INTO documents
+                    (document_id, owner_user_id, title, current_version_id, version_id, created_at, updated_at)
+                VALUES (?, ?, ?, 1, 1, ?, ?) ON CONFLICT(document_id) DO NOTHING
                 """,
                 (document_id, owner_user_id, title, now, now),
             )
+            if not inserted.rowcount:
+                raise OptimisticLockError(document_id, 0)
+            self._insert_revision(conn, document_id, 1, title, encoded, digest, initial_is_saved, now)
+            if initial_is_saved:
+                self._set_current_vector(conn, document_id, 1, valence_vector)
+            return dict(self._document_row(conn, document_id))
 
-            # 2. Insert document_versions row
-            conn.execute(
-                """
-                INSERT INTO document_versions (
-                    document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at
-                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
-                """,
-                (document_id, gcs_uri, gcs_generation, payload_sha256, title, int(initial_is_saved), now),
-            )
-
-            # 3. Insert the current 10D Valence vector if provided.
-            if valence_vector is not None:
-                serialized = _serialize_valence_vector(valence_vector)
-                conn.execute(
-                    """
-                    INSERT INTO valence_vectors (document_id, version_id, valence_vector)
-                    VALUES (?, 1, ?)
-                    """,
-                    (document_id, serialized),
-                )
-
-        return self.get_document(document_id)  # type: ignore[return-value]
-
-    def get_document(self, document_id: str) -> dict[str, Any] | None:
-        """Fetch a single document metadata."""
+    def read_structured_script(self, document_id: str, version_id: int) -> tuple[dict[str, Any], StoredObjectMetadata]:
         with self.db.session() as conn:
             row = conn.execute(
                 """
-                SELECT d.*, d.version_id AS expected_version, v.gcs_uri, v.is_saved, u.email AS owner_email,
-                       0 AS shared_count
+                SELECT v.gcs_generation, v.payload_sha256, p.payload_json
                 FROM documents d
-                JOIN users u ON u.user_id = d.owner_user_id
-                LEFT JOIN document_versions v
-                    ON d.document_id = v.document_id AND d.current_version_id = v.version_id
-                WHERE d.document_id = ? AND d.deleted_at IS NULL
+                JOIN document_versions v ON v.document_id = d.document_id
+                JOIN document_payloads p ON p.document_id = v.document_id AND p.version_id = v.version_id
+                WHERE d.document_id = ? AND v.version_id = ? AND d.deleted_at IS NULL
                 """,
-                (document_id,),
+                (document_id, version_id),
             ).fetchone()
+        if row is None:
+            raise FileNotFoundError(f"Document content not found: {document_id}/{version_id}")
+        encoded = row["payload_json"]
+        generation = row["gcs_generation"]
+        if (
+            not isinstance(encoded, str)
+            or not isinstance(generation, int)
+            or generation < 1
+            or hashlib.sha256(encoded.encode("utf-8")).hexdigest() != row["payload_sha256"]
+        ):
+            raise ValueError("Invalid stored document integrity metadata")
+        structured = json.loads(encoded)
+        self._check_identity(document_id, version_id, structured)
+        return structured, StoredObjectMetadata(None, generation, row["payload_sha256"])
+
+    @staticmethod
+    def _document_row(conn: sqlite3.Connection, document_id: str) -> sqlite3.Row | None:
+        return conn.execute(
+            """
+            SELECT d.*, d.version_id AS expected_version, v.gcs_uri, v.is_saved, u.email AS owner_email,
+                   0 AS shared_count
+            FROM documents d
+            JOIN users u ON u.user_id = d.owner_user_id
+            JOIN document_versions v ON d.document_id = v.document_id AND d.current_version_id = v.version_id
+            WHERE d.document_id = ? AND d.deleted_at IS NULL
+            """,
+            (document_id,),
+        ).fetchone()
+
+    def get_document(self, document_id: str) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = self._document_row(conn, document_id)
             return dict(row) if row else None
+
+    def _check_expected(self, conn: sqlite3.Connection, document_id: str, expected_version: int) -> sqlite3.Row:
+        current = self._document_row(conn, document_id)
+        if current is None:
+            raise FileNotFoundError(f"Document not found: {document_id}")
+        if current["version_id"] != expected_version:
+            raise OptimisticLockError(document_id, expected_version, current["version_id"])
+        return current
 
     def list_document_versions(self, document_id: str) -> tuple[int, list[dict[str, Any]]] | None:
         """Return immutable history metadata without reading canonical payload bodies."""
@@ -509,7 +495,12 @@ class DocumentRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         """List documents with SQL filtering, stable multi-sort, and optional arc similarity."""
         with self.db.session() as conn:
-            where_clauses = ["d.deleted_at IS NULL"]
+            # This predicate also applies to metadata-only count and similarity queries.
+            where_clauses = [
+                "d.deleted_at IS NULL",
+                "EXISTS (SELECT 1 FROM document_versions saved WHERE saved.document_id = d.document_id "
+                "AND saved.version_id = d.current_version_id AND saved.is_saved = 1)",
+            ]
             params: list[Any] = []
             if viewer_user_id is not None:
                 where_clauses.append(DOCUMENT_VISIBILITY_SQL)
@@ -607,15 +598,19 @@ class DocumentRepository:
             ).fetchall()
         return [(str(row["document_id"]), int(row["current_version_id"])) for row in rows]
 
-    def replace_current_valence_vectors(self, entries: Sequence[tuple[str, int, Sequence[float]]]) -> None:
-        """Atomically replace the derived current-version index from local canonical files."""
-        with self.db.session() as conn:
-            conn.execute("DELETE FROM valence_vectors")
-            for document_id, version_id, vector in entries:
-                conn.execute(
-                    "INSERT INTO valence_vectors (document_id, version_id, valence_vector) VALUES (?, ?, ?)",
-                    (document_id, version_id, _serialize_valence_vector(vector)),
-                )
+    def replace_current_valence_vectors(
+        self,
+        entries: Sequence[tuple[str, int, Sequence[float]]],
+        *,
+        scanned_versions: Sequence[tuple[str, int]],
+    ) -> None:
+        """Replace only scanned, still-current vectors so concurrent saves survive a startup scan."""
+        vectors = {(document_id, version_id): vector for document_id, version_id, vector in entries}
+        with self.db.immediate_session() as conn:
+            for document_id, version_id in scanned_versions:
+                current = self._document_row(conn, document_id)
+                if current and current["is_saved"] and current["current_version_id"] == version_id:
+                    self._set_current_vector(conn, document_id, version_id, vectors.get((document_id, version_id)))
 
     @staticmethod
     def _order_by_sql(sorts: Sequence[DocumentSort], *, include_distance: bool) -> str:
@@ -637,201 +632,79 @@ class DocumentRepository:
         self,
         document_id: str,
         expected_version: int,
-        title: str | None = None,
-        new_gcs_uri: str | None = None,
-        new_gcs_generation: int | None = None,
-        new_payload_sha256: str | None = None,
-        new_valence_vector: list[float] | None = None,
-        new_content_version_id: int | None = None,
-    ) -> dict[str, Any]:
-        """Update document with optimistic locking check.
-
-        Increments version_id and current_version_id if new_gcs_uri is provided.
-        """
-        now = now_utc_iso()
-        with self.db.session() as conn:
-            # Check current version
-            current = conn.execute(
-                """
-                SELECT version_id, current_version_id, title
-                FROM documents
-                WHERE document_id = ? AND deleted_at IS NULL
-                """,
-                (document_id,),
-            ).fetchone()
-
-            if not current:
-                raise FileNotFoundError(f"Document not found: {document_id}")
-
-            current_ver = current["version_id"]
-            if current_ver != expected_version:
-                raise OptimisticLockError(
-                    document_id=document_id,
-                    expected_version=expected_version,
-                    actual_version=current_ver,
-                )
-
-            next_ver_counter = current_ver + 1
-            next_content_ver = current["current_version_id"]
-
-            if new_gcs_uri:
-                if new_gcs_generation is None or new_payload_sha256 is None or new_content_version_id is None:
-                    raise ValueError("New document version requires GCS generation, payload hash, and content version")
-                maximum_row = conn.execute(
-                    "SELECT COALESCE(MAX(version_id), 0) AS maximum FROM document_versions WHERE document_id = ?",
-                    (document_id,),
-                ).fetchone()
-                expected_content_version = int(maximum_row["maximum"]) + 1
-                if new_content_version_id != expected_content_version:
-                    raise ValueError(
-                        f"New content version must be {expected_content_version}, got {new_content_version_id}"
-                    )
-                next_content_ver = new_content_version_id
-                # Insert version record
-                conn.execute(
-                    """
-                    INSERT INTO document_versions (
-                        document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-                    """,
-                    (
-                        document_id,
-                        next_content_ver,
-                        new_gcs_uri,
-                        new_gcs_generation,
-                        new_payload_sha256,
-                        title if title is not None else current["title"],
-                        now,
-                    ),
-                )
-
-                if new_valence_vector is not None:
-                    serialized = _serialize_valence_vector(new_valence_vector)
-                    conn.execute(
-                        """
-                        INSERT INTO valence_vectors (document_id, version_id, valence_vector)
-                        VALUES (?, ?, ?)
-                        """,
-                        (document_id, next_content_ver, serialized),
-                    )
-
-            # Update document record with optimistic lock condition
-            set_parts = [
-                "version_id = ?",
-                "current_version_id = ?",
-                "updated_at = ?",
-            ]
-            params: list[Any] = [next_ver_counter, next_content_ver, now]
-
-            if title is not None:
-                set_parts.append("title = ?")
-                params.append(title)
-
-            params.extend([document_id, expected_version])
-
-            cursor = conn.execute(
-                f"""
-                UPDATE documents
-                SET {", ".join(set_parts)}
-                WHERE document_id = ? AND version_id = ?
-                """,
-                params,
-            )
-
-            if cursor.rowcount == 0:
-                raise OptimisticLockError(
-                    document_id=document_id,
-                    expected_version=expected_version,
-                )
-
-        return self.get_document(document_id)  # type: ignore[return-value]
-
-    def rename_document(
-        self,
-        document_id: str,
-        expected_version: int,
         title: str,
+        structured: dict[str, Any],
+        new_valence_vector: list[float] | None = None,
+        *,
+        new_content_version_id: int,
     ) -> dict[str, Any]:
-        """Rename a document without creating a new content version.
-
-        Updates documents.title and the CURRENT content version's title in
-        document_versions, advancing only the optimistic-lock counter
-        (version_id). The content version (current_version_id) is unchanged.
-        """
+        """Append a revision under the document's optimistic lock."""
+        encoded, digest = self._encode_payload(document_id, new_content_version_id, structured)
         now = now_utc_iso()
-        with self.db.session() as conn:
-            current = conn.execute(
-                """
-                SELECT version_id, current_version_id
-                FROM documents
-                WHERE document_id = ? AND deleted_at IS NULL
-                """,
-                (document_id,),
-            ).fetchone()
-            if not current:
-                raise FileNotFoundError(f"Document not found: {document_id}")
-            if int(current["version_id"]) != expected_version:
-                raise OptimisticLockError(
-                    document_id=document_id,
-                    expected_version=expected_version,
-                    actual_version=int(current["version_id"]),
-                )
-            content_ver = int(current["current_version_id"])
+        with self.db.immediate_session() as conn:
+            self._check_expected(conn, document_id, expected_version)
+            self._check_next_revision(conn, document_id, new_content_version_id, expected_version)
+            self._insert_revision(conn, document_id, new_content_version_id, title, encoded, digest, True, now)
+            self._set_current_vector(conn, document_id, new_content_version_id, new_valence_vector)
+            return self._make_current(conn, document_id, new_content_version_id, title, now)
+
+    @staticmethod
+    def _check_next_revision(
+        conn: sqlite3.Connection, document_id: str, version_id: int, expected_version: int
+    ) -> None:
+        maximum = conn.execute(
+            "SELECT MAX(version_id) FROM document_versions WHERE document_id = ?", (document_id,)
+        ).fetchone()[0]
+        if version_id != maximum + 1:
+            raise OptimisticLockError(document_id, expected_version)
+
+    def _make_current(
+        self,
+        conn: sqlite3.Connection,
+        document_id: str,
+        version_id: int,
+        title: str,
+        now: str,
+    ) -> dict[str, Any]:
+        conn.execute(
+            """
+            UPDATE documents SET current_version_id = ?, title = ?, version_id = version_id + 1, updated_at = ?
+            WHERE document_id = ? AND deleted_at IS NULL
+            """,
+            (version_id, title, now, document_id),
+        )
+        return dict(self._document_row(conn, document_id))
+
+    def rename_document(self, document_id: str, expected_version: int, title: str) -> dict[str, Any]:
+        """Rename the current version without rewriting its immutable JSON."""
+        with self.db.immediate_session() as conn:
+            current = self._check_expected(conn, document_id, expected_version)
+            version_id = current["current_version_id"]
             conn.execute(
                 "UPDATE document_versions SET title = ? WHERE document_id = ? AND version_id = ?",
-                (title, document_id, content_ver),
+                (title, document_id, version_id),
             )
-            cursor = conn.execute(
-                """
-                UPDATE documents
-                SET title = ?, version_id = ?, updated_at = ?
-                WHERE document_id = ? AND version_id = ?
-                """,
-                (title, expected_version + 1, now, document_id, expected_version),
-            )
-            if cursor.rowcount == 0:
-                raise OptimisticLockError(document_id=document_id, expected_version=expected_version)
-        return self.get_document(document_id)  # type: ignore[return-value]
+            return self._make_current(conn, document_id, version_id, title, now_utc_iso())
 
     def create_unpublished_draft_version(
         self,
         document_id: str,
         expected_version: int,
         version_id: int,
-        gcs_uri: str,
-        gcs_generation: int,
-        payload_sha256: str,
+        structured: dict[str, Any],
         title: str,
     ) -> None:
-        """Record an immutable replacement payload without changing the published current version."""
-        now = now_utc_iso()
-        with self.db.session() as conn:
-            current = conn.execute(
-                "SELECT version_id FROM documents WHERE document_id = ? AND deleted_at IS NULL", (document_id,)
-            ).fetchone()
-            if current is None:
-                raise FileNotFoundError(f"Document not found: {document_id}")
-            if int(current["version_id"]) != expected_version:
-                raise OptimisticLockError(document_id, expected_version, int(current["version_id"]))
+        """Store an unpublished draft without changing the published revision or index."""
+        encoded, digest = self._encode_payload(document_id, version_id, structured)
+        with self.db.immediate_session() as conn:
+            self._check_expected(conn, document_id, expected_version)
             unsaved = conn.execute(
-                "SELECT version_id FROM document_versions WHERE document_id = ? AND is_saved = 0", (document_id,)
+                "SELECT 1 FROM document_versions WHERE document_id = ? AND is_saved = 0", (document_id,)
             ).fetchone()
-            if unsaved is not None:
-                raise ValueError(f"Document has unpublished draft version {unsaved['version_id']}")
-            maximum = conn.execute(
-                "SELECT COALESCE(MAX(version_id), 0) AS maximum FROM document_versions WHERE document_id = ?",
-                (document_id,),
-            ).fetchone()
-            if version_id != int(maximum["maximum"]) + 1:
-                raise ValueError(f"New content version must be {int(maximum['maximum']) + 1}, got {version_id}")
-            conn.execute(
-                """
-                INSERT INTO document_versions (
-                    document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, is_saved, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (document_id, version_id, gcs_uri, gcs_generation, payload_sha256, title, now),
-            )
+            if unsaved:
+                raise ValueError("Document already has an unpublished draft")
+            self._check_next_revision(conn, document_id, version_id, expected_version)
+            self._insert_revision(conn, document_id, version_id, title, encoded, digest, False, now_utc_iso())
 
     def finalize_draft_version(
         self,
@@ -839,160 +712,90 @@ class DocumentRepository:
         expected_version: int,
         version_id: int,
         title: str,
-        gcs_uri: str,
-        gcs_generation: int,
-        payload_sha256: str,
-        valence_vector: list[float],
+        structured: dict[str, Any],
+        valence_vector: list[float] | None,
     ) -> dict[str, Any]:
-        """Publish an existing draft version and make it the sole current document version."""
-        now = now_utc_iso()
-        with self.db.session() as conn:
-            current = conn.execute(
-                "SELECT version_id FROM documents WHERE document_id = ? AND deleted_at IS NULL", (document_id,)
-            ).fetchone()
-            if current is None:
-                raise FileNotFoundError(f"Document not found: {document_id}")
-            if int(current["version_id"]) != expected_version:
-                raise OptimisticLockError(document_id, expected_version, int(current["version_id"]))
+        """Publish the chosen draft and its final content in one transaction."""
+        encoded, digest = self._encode_payload(document_id, version_id, structured)
+        with self.db.immediate_session() as conn:
+            self._check_expected(conn, document_id, expected_version)
             draft = conn.execute(
                 "SELECT is_saved FROM document_versions WHERE document_id = ? AND version_id = ?",
                 (document_id, version_id),
             ).fetchone()
             if draft is None:
                 raise FileNotFoundError(f"Document draft not found: {document_id}/{version_id}")
-            if bool(draft["is_saved"]):
-                raise ValueError(f"Document version is already saved: {document_id}/{version_id}")
+            if draft["is_saved"]:
+                raise ValueError("Document version is already saved")
+            cursor = conn.execute(
+                "UPDATE document_payloads SET payload_json = ? WHERE document_id = ? AND version_id = ?",
+                (encoded, document_id, version_id),
+            )
+            if not cursor.rowcount:
+                raise FileNotFoundError(f"Document draft content not found: {document_id}/{version_id}")
             conn.execute(
                 """
                 UPDATE document_versions
-                SET gcs_uri = ?, gcs_generation = ?, payload_sha256 = ?, title = ?, is_saved = 1
-                WHERE document_id = ? AND version_id = ? AND is_saved = 0
+                SET gcs_generation = gcs_generation + 1, payload_sha256 = ?, title = ?, is_saved = 1
+                WHERE document_id = ? AND version_id = ?
                 """,
-                (gcs_uri, gcs_generation, payload_sha256, title, document_id, version_id),
+                (digest, title, document_id, version_id),
             )
-            conn.execute(
-                "DELETE FROM valence_vectors WHERE document_id = ? AND version_id = ?",
-                (document_id, version_id),
-            )
-            conn.execute(
-                "INSERT INTO valence_vectors (document_id, version_id, valence_vector) VALUES (?, ?, ?)",
-                (document_id, version_id, _serialize_valence_vector(valence_vector)),
-            )
-            cursor = conn.execute(
-                """
-                UPDATE documents
-                SET current_version_id = ?, title = ?, version_id = version_id + 1, updated_at = ?
-                WHERE document_id = ? AND version_id = ? AND deleted_at IS NULL
-                """,
-                (version_id, title, now, document_id, expected_version),
-            )
-            if cursor.rowcount == 0:
-                raise OptimisticLockError(document_id, expected_version)
-        return self.get_document(document_id)  # type: ignore[return-value]
+            self._set_current_vector(conn, document_id, version_id, valence_vector)
+            return self._make_current(conn, document_id, version_id, title, now_utc_iso())
 
     def delete_unpublished_draft_version(self, document_id: str, expected_version: int, version_id: int) -> None:
-        """Remove a discarded non-current draft metadata row after its GCS object was deleted."""
-        with self.db.session() as conn:
-            current = conn.execute(
-                "SELECT version_id, current_version_id FROM documents WHERE document_id = ? AND deleted_at IS NULL",
-                (document_id,),
-            ).fetchone()
-            if current is None:
-                raise FileNotFoundError(f"Document not found: {document_id}")
-            if int(current["version_id"]) != expected_version:
-                raise OptimisticLockError(document_id, expected_version, int(current["version_id"]))
-            if int(current["current_version_id"]) == version_id:
+        """Discard a non-current draft and its payload using the composite foreign key."""
+        with self.db.immediate_session() as conn:
+            current = self._check_expected(conn, document_id, expected_version)
+            if current["current_version_id"] == version_id:
                 raise ValueError("Current document version cannot be discarded")
             cursor = conn.execute(
                 "DELETE FROM document_versions WHERE document_id = ? AND version_id = ? AND is_saved = 0",
                 (document_id, version_id),
             )
-            if cursor.rowcount == 0:
+            if not cursor.rowcount:
                 raise FileNotFoundError(f"Unpublished document draft not found: {document_id}/{version_id}")
+            # A later draft can reuse the discarded content ID. Invalidate stale draft editors.
+            conn.execute("UPDATE documents SET version_id = version_id + 1 WHERE document_id = ?", (document_id,))
 
     def finalize_initial_draft(
         self,
         document_id: str,
         expected_version: int,
         title: str,
-        gcs_uri: str,
-        gcs_generation: int,
-        payload_sha256: str,
-        valence_vector: list[float],
+        structured: dict[str, Any],
+        valence_vector: list[float] | None,
     ) -> dict[str, Any]:
-        """Confirm the upload-created v1 draft without creating a second history version."""
-        now = now_utc_iso()
-        with self.db.session() as conn:
-            current = conn.execute(
-                "SELECT version_id, current_version_id FROM documents WHERE document_id = ? AND deleted_at IS NULL",
-                (document_id,),
-            ).fetchone()
-            if current is None:
-                raise FileNotFoundError(f"Document not found: {document_id}")
-            if int(current["version_id"]) != expected_version:
-                raise OptimisticLockError(document_id, expected_version, int(current["version_id"]))
-            if int(current["current_version_id"]) != 1:
-                raise ValueError("Only the initial document draft can be finalized")
-            version = conn.execute(
-                "SELECT is_saved FROM document_versions WHERE document_id = ? AND version_id = 1",
-                (document_id,),
-            ).fetchone()
-            if version is None or bool(version["is_saved"]):
-                raise ValueError("Initial document draft is already saved")
-            conn.execute(
-                """
-                UPDATE document_versions
-                SET gcs_uri = ?, gcs_generation = ?, payload_sha256 = ?, title = ?, is_saved = 1
-                WHERE document_id = ? AND version_id = 1 AND is_saved = 0
-                """,
-                (gcs_uri, gcs_generation, payload_sha256, title, document_id),
-            )
-            serialized = _serialize_valence_vector(valence_vector)
-            conn.execute("DELETE FROM valence_vectors WHERE document_id = ? AND version_id = 1", (document_id,))
-            conn.execute(
-                "INSERT INTO valence_vectors (document_id, version_id, valence_vector) VALUES (?, 1, ?)",
-                (document_id, serialized),
-            )
-            conn.execute(
-                """
-                UPDATE documents SET title = ?, version_id = ?, updated_at = ?
-                WHERE document_id = ? AND version_id = ?
-                """,
-                (title, expected_version + 1, now, document_id, expected_version),
-            )
-        return self.get_document(document_id)  # type: ignore[return-value]
+        return self.finalize_draft_version(document_id, expected_version, 1, title, structured, valence_vector)
 
     def activate_existing_version(
-        self, document_id: str, expected_version: int, target_version_id: int
+        self,
+        document_id: str,
+        expected_version: int,
+        target_version_id: int,
+        valence_vector: list[float] | None,
+        *,
+        title: str | None = None,
     ) -> dict[str, Any]:
-        """Make an existing saved immutable version current without emitting another version."""
-        now = now_utc_iso()
-        with self.db.session() as conn:
+        """Activate a saved revision and restore its vector, including after an index rebuild."""
+        with self.db.immediate_session() as conn:
+            self._check_expected(conn, document_id, expected_version)
             target = conn.execute(
-                """
-                SELECT title FROM document_versions
-                WHERE document_id = ? AND version_id = ? AND is_saved = 1
-                """,
+                "SELECT title FROM document_versions WHERE document_id = ? AND version_id = ? AND is_saved = 1",
                 (document_id, target_version_id),
             ).fetchone()
             if target is None:
                 raise FileNotFoundError(f"Document version not found: {document_id}/{target_version_id}")
-            cursor = conn.execute(
-                """
-                UPDATE documents
-                SET current_version_id = ?, title = ?, version_id = version_id + 1, updated_at = ?
-                WHERE document_id = ? AND version_id = ? AND deleted_at IS NULL
-                """,
-                (target_version_id, target["title"], now, document_id, expected_version),
-            )
-            if cursor.rowcount == 0:
-                current = conn.execute(
-                    "SELECT version_id FROM documents WHERE document_id = ?", (document_id,)
-                ).fetchone()
-                raise OptimisticLockError(
-                    document_id, expected_version, int(current["version_id"]) if current else None
+            if title is None:
+                title = target["title"]
+            elif title != target["title"]:
+                conn.execute(
+                    "UPDATE document_versions SET title=? WHERE document_id=? AND version_id=?",
+                    (title, document_id, target_version_id),
                 )
-        return self.get_document(document_id)  # type: ignore[return-value]
+            self._set_current_vector(conn, document_id, target_version_id, valence_vector)
+            return self._make_current(conn, document_id, target_version_id, title, now_utc_iso())
 
     def next_content_version_id(self, document_id: str) -> int:
         with self.db.session() as conn:
@@ -1003,14 +806,16 @@ class DocumentRepository:
         return int(row["maximum"]) + 1
 
     def soft_delete_document(self, document_id: str) -> bool:
-        """Mark document as deleted."""
+        """Hide the document and remove its derived vector atomically."""
         now = now_utc_iso()
-        with self.db.session() as conn:
+        with self.db.immediate_session() as conn:
             cursor = conn.execute(
                 "UPDATE documents SET deleted_at = ?, updated_at = ? WHERE document_id = ? AND deleted_at IS NULL",
                 (now, now, document_id),
             )
-        return cursor.rowcount > 0
+            if cursor.rowcount:
+                conn.execute("DELETE FROM valence_vectors WHERE document_id = ?", (document_id,))
+            return cursor.rowcount > 0
 
 
 class TaskRepository:

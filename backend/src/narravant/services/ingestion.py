@@ -29,8 +29,7 @@ from narravant.api.schemas import (
     ImportDraftResponse,
     ImportDraftSaveRequest,
     NarratorSchema,
-    NativeDocumentSchema,
-    NativeExchangeEnvelope,
+    NativeDocumentSchemaV2,
     NativeExchangeEnvelopeV2,
     SceneSchema,
     VoiceAssignmentSchema,
@@ -49,7 +48,7 @@ from narravant.core.generated_fountain import (
     validate_generated_fountain_cues,
 )
 from narravant.core.speech_notation import SpeechNotationError
-from narravant.core.valence_vector import default_valence_vectorizer
+from narravant.core.valence_vector import ValenceVectorizer, default_valence_vectorizer
 from narravant.db.database import DocumentRepository, OptimisticLockError
 from narravant.domain.import_duration import (
     MAX_GENERATION_INSTRUCTIONS_CHARACTERS,
@@ -82,7 +81,6 @@ from narravant.services.vertex_analysis import (
     is_transient_vertex_error,
     safe_vertex_error_metadata,
 )
-from narravant.storage.gcs import GcsConflictError, ScriptStorageClient
 
 logger = logging.getLogger(__name__)
 ProgressReporter = Callable[[int], None]
@@ -537,12 +535,11 @@ class ImportDraftStore:
 
 
 class ImportService:
-    """Builds drafts; only ``save`` writes GCS, documents, versions, Search text, or vectors."""
+    """Build drafts in memory and publish the selected revision on explicit Save."""
 
     def __init__(
         self,
         repository: DocumentRepository,
-        storage: ScriptStorageClient,
         tasks: TaskManager,
         drafts: ImportDraftStore,
         analyzer: DocumentAnalyzer,
@@ -556,15 +553,16 @@ class ImportService:
         fdx_max_depth: int,
         txt_minimum_confidence: float,
         emotion_arc_max_points: int,
+        valence_vectorizer: ValenceVectorizer = default_valence_vectorizer,
         performance_reviewer: PerformanceReviewService | None = None,
         initialize_pronunciation_dictionary: bool = True,
     ) -> None:
         self.repository = repository
-        self.storage = storage
         self.tasks = tasks
         self.drafts = drafts
         self.analyzer = analyzer
         self.adapter = adapter
+        self.valence_vectorizer = valence_vectorizer
         self.performance_reviewer = performance_reviewer
         self.initialize_pronunciation_dictionary = initialize_pronunciation_dictionary
         self.generation_defaults = generation_defaults
@@ -963,7 +961,7 @@ class ImportService:
                 context.get("max_attempts"), context.get("issue_types"), context.get("parsed_scene_count"),
             )
             self._fail(task_id, exc.code, str(exc), retryable=False, context=exc.context)
-        except (OptimisticLockError, GcsConflictError):
+        except OptimisticLockError:
             self._fail(
                 task_id,
                 "CONFLICT",
@@ -1185,32 +1183,16 @@ class ImportService:
         )
         metadata = structured["metadata"]  # type: ignore[assignment]
         title = str(metadata["title"]).strip()
-        stored = self.storage.write_structured_script(draft.document_id, 1, structured, if_generation_match=0)
-        try:
-            search = self.storage.write_search_text(
-                draft.document_id,
-                str(structured["source_fountain"]),
-                if_generation_match=0,
-            )
-            row = self.repository.create_document(
-                draft.document_id,
-                owner_user_id,
-                title,
-                stored.uri,
-                stored.generation,
-                stored.sha256,
-                valence_vector=structured["emotion_arc"]["valence_vector"],  # type: ignore[index]
-            )
-        except Exception:
-            try:
-                self.storage.delete_uri(search.uri, search.generation)
-            except (FileNotFoundError, GcsConflictError, UnboundLocalError):
-                pass
-            try:
-                self.storage.delete_uri(stored.uri, stored.generation)
-            except (FileNotFoundError, GcsConflictError):
-                pass
-            raise
+        vector = self.valence_vectorizer.document_vector(structured)
+        if vector is not None:
+            structured["emotion_arc"]["valence_vector"] = vector  # type: ignore[index]
+        row = self.repository.create_document(
+            draft.document_id,
+            owner_user_id,
+            title,
+            structured,
+            valence_vector=vector,
+        )
         version_id = 1
         self.drafts.discard(task_id)
         return draft.document_id, version_id, int(row["version_id"])
@@ -1379,18 +1361,23 @@ def native_exchange_to_v1(
 ) -> dict[str, object]:
     try:
         raw = json.loads(text, object_pairs_hook=_reject_duplicate_pairs)
-        if (
-            not isinstance(raw, dict)
-            or type(raw.get("format_version")) is not int
-            or raw["format_version"] not in (1, 2)
-        ):
-            raise ValueError("Unknown Native version")
-        envelope_type = NativeExchangeEnvelopeV2 if raw["format_version"] == 2 else NativeExchangeEnvelope
-        envelope = envelope_type.model_validate(raw)
-    except (json.JSONDecodeError, ImportValidationError, ValueError) as exc:
+        if not isinstance(raw, dict) or type(raw.get("format_version")) is not int:
+            raise ValueError("Invalid Native version")
+        if raw.get("format") == "narravant-native" and raw["format_version"] == 1:
+            raise ImportValidationError(
+                "UNSUPPORTED_NATIVE_V1",
+                "Native JSON v1 は対応を終了しました。0.9.0 などの旧版で取り込み、"
+                "Native JSON v2 で書き出してから、もう一度取り込んでください。",
+            )
+        envelope = NativeExchangeEnvelopeV2.model_validate(raw)
+    except ImportValidationError:
+        raise
+    except ValueError as exc:
         raise ImportValidationError("INVALID_NATIVE_DOCUMENT", "Native JSONの形式または検証条件が不正です。") from exc
     document = envelope.document
     parsed = FountainParser.parse(document.source_fountain)
+    # Parsing normalizes whitespace for analysis. Keep the exported source and its original offsets.
+    parsed.source_fountain = document.source_fountain
     titles = (document.title, document.metadata.title, parsed.metadata.title)
     if not parsed.scenes or not parsed.metadata.title or len({_normalized_title(value) for value in titles}) != 1:
         raise ImportValidationError(
@@ -1425,7 +1412,7 @@ def native_exchange_to_v1(
         emotion_arc=emotion_arc,
         narrator=document.narrator.model_dump(),
         voice_assignments=[va.model_dump() for va in document.voice_assignments],
-        pronunciation_dictionary=getattr(document, "pronunciation_dictionary", None),
+        pronunciation_dictionary=document.pronunciation_dictionary,
     )
     structured["metadata"] = document.metadata.model_dump()
     return structured
@@ -1435,7 +1422,7 @@ def _normalized_title(value: str) -> str:
     return unicodedata.normalize("NFC", value).strip()
 
 
-def _validate_native_cross_fields(document: NativeDocumentSchema, scene_count: int, *, max_points: int) -> None:
+def _validate_native_cross_fields(document: NativeDocumentSchemaV2, scene_count: int, *, max_points: int) -> None:
     points = document.analysis.turning_points
     if sorted(point.tp_number for point in points) != [1, 2, 3, 4, 5] or any(
         point.availability == "identified" and point.scene_number > scene_count for point in points
@@ -1622,6 +1609,8 @@ def _apply_import_draft_edits(
 ) -> dict[str, object]:
     """Rebuild server-derived Import draft fields from the currently edited client draft."""
     parsed = FountainParser.parse(edits.fountain_text)
+    if edits.fountain_text == source["source_fountain"]:
+        parsed.source_fountain = edits.fountain_text
     if not parsed.scenes:
         raise ValueError("Fountain本文にシーンがありません。")
 
@@ -1656,9 +1645,6 @@ def _apply_import_draft_edits(
         ),
         parsed.scene_count(),
         max_points=max_points,
-    )
-    structured["emotion_arc"]["valence_vector"] = default_valence_vectorizer.vectorize(  # type: ignore[index]
-        [float(value) for value in emotion_arc["valence"]]
     )
     return structured
 

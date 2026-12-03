@@ -34,7 +34,7 @@ from narravant.db.database import DocumentRepository
 from narravant.services.ingestion import DocumentAnalyzer, ImportDraftStore
 from narravant.services.reanalysis import ImportDraftReanalysisService, ReanalysisService
 from narravant.services.tasks import TaskManager
-from narravant.storage.gcs import ScriptStorageClient
+from narravant.storage.protocol import ScriptStorageClient
 
 router = APIRouter(prefix="/api/v1/documents", tags=["emotion-arc"])
 catalog_router = APIRouter(prefix="/api/v1/emotion-arc", tags=["emotion-arc"])
@@ -71,7 +71,7 @@ async def get_emotion_arc_similarities(
     version_id = int(document["current_version_id"])
     try:
         payload, _ = storage.read_structured_script(doc_id, version_id)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise ApiError(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             ApiErrorCode.DOCUMENT_CONTENT_MISSING,
@@ -125,7 +125,7 @@ async def reanalyze_emotion_arc(
     version_id = int(document["current_version_id"])
     try:
         source, _ = storage.read_structured_script(doc_id, version_id)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise ApiError(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             ApiErrorCode.DOCUMENT_CONTENT_MISSING,

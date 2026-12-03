@@ -152,6 +152,12 @@ class ValenceVectorizer:
     def __init__(self, profile: ValenceVectorizationProfile) -> None:
         self.profile = profile
 
+    def document_vector(self, document: Mapping[str, object]) -> list[float] | None:
+        """Derive the searchable vector from the canonical curve under the active profile."""
+        arc = document.get("emotion_arc")
+        valence = arc.get("valence") if isinstance(arc, Mapping) else None
+        return self.vectorize(valence) if isinstance(valence, list) and valence else None
+
     def vectorize(self, valence_values: Sequence[float]) -> list[float]:
         """Return a normalized shape, slope, and flatness vector for a Valence curve."""
         values = self._validate_valence_values(valence_values)

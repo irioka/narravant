@@ -35,4 +35,4 @@ format:
 	cd frontend && npm run format 2>/dev/null || true
 
 clean:
-	rm -rf backend/.venv frontend/node_modules frontend/dist runtime/*.sqlite3*
+	rm -rf backend/.venv frontend/node_modules frontend/dist

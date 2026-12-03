@@ -17,7 +17,7 @@ from narravant.api.schemas import (
     DocumentUpdateRequest,
     ImportDraftSaveRequest,
     NarratorSchema,
-    NativeExchangeEnvelope,
+    NativeExchangeEnvelopeV2,
     VoiceAssignmentSchema,
 )
 from narravant.db.database import DatabaseManager, DocumentRepository
@@ -28,7 +28,6 @@ from narravant.services.ingestion import (
     native_exchange_to_v1,
     validate_import,
 )
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 def _make_native_payload_with_voices(
@@ -50,9 +49,10 @@ def _make_native_payload_with_voices(
 
     return {
         "format": "narravant-native",
-        "format_version": 1,
+        "format_version": 2,
         "exported_at": "2026-09-28T12:00:00Z",
         "document": {
+            "pronunciation_dictionary": {"schema_version": 1, "initialization": "not_started", "entries": []},
             "title": "Voice Test Work",
             "source_fountain": "Title: Voice Test Work\n\nINT. ROOM - DAY #1#\n\n@A\nこんにちは。\n",
             "metadata": {
@@ -112,7 +112,7 @@ def _make_native_payload_with_voices(
 def test_native_schema_validates_and_forbids_extra_fields() -> None:
     """Native JSON schema permits narrator, voice_assignments and forbids unexpected fields."""
     valid_payload = _make_native_payload_with_voices()
-    envelope = NativeExchangeEnvelope.model_validate(valid_payload)
+    envelope = NativeExchangeEnvelopeV2.model_validate(valid_payload)
     assert envelope.document.narrator.voice_traits == "落ち着いた中低音の語り手"
     assert len(envelope.document.voice_assignments) == 1
     assert envelope.document.voice_assignments[0].speaker == "A"
@@ -123,12 +123,12 @@ def test_native_schema_validates_and_forbids_extra_fields() -> None:
     # Reject unexpected field in narrator
     invalid_narrator = _make_native_payload_with_voices(extra_field_in_narrator=True)
     with pytest.raises(ValidationError):
-        NativeExchangeEnvelope.model_validate(invalid_narrator)
+        NativeExchangeEnvelopeV2.model_validate(invalid_narrator)
 
     # Reject unexpected field in voice_assignment
     invalid_assignment = _make_native_payload_with_voices(extra_field_in_assignment=True)
     with pytest.raises(ValidationError):
-        NativeExchangeEnvelope.model_validate(invalid_assignment)
+        NativeExchangeEnvelopeV2.model_validate(invalid_assignment)
 
 
 @pytest.mark.asyncio
@@ -137,7 +137,7 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
     db = DatabaseManager(":memory:")
     db.init_schema()
     repo = DocumentRepository(db)
-    storage = InMemoryScriptStorageClient()
+    storage = repo
     user = CurrentUser(user_id="user_test", email="test@example.com", display_name="Tester")
     repo.ensure_user(user.user_id, user.email, user.display_name)
 
@@ -199,19 +199,11 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
         {"speaker": "A", "voice_id": "voices/voice-a-123", "voice_traits": "快活な少年声"}
     ]
 
-    stored = storage.write_structured_script(doc_id, 1, edited_structured, if_generation_match=0)
-    storage.write_search_text(
-        doc_id,
-        str(edited_structured["source_fountain"]),
-        if_generation_match=0,
-    )
     repo.create_document(
         doc_id,
         user.user_id,
         save_request.title,
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        edited_structured,
         valence_vector=edited_structured["emotion_arc"]["valence_vector"],
     )
 

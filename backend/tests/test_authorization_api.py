@@ -9,7 +9,6 @@ import pytest
 from narravant.api.dependencies import LOCAL_USER_DISPLAY_NAME, LOCAL_USER_EMAIL, LOCAL_USER_ID, CurrentUser
 from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.db.database import DatabaseManager, DocumentRepository
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 @pytest.fixture
@@ -18,7 +17,7 @@ def repository() -> DocumentRepository:
     db.init_schema()
     repo = DocumentRepository(db)
     repo.ensure_user(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)
-    repo.create_document("owned", LOCAL_USER_ID, "Owned", "memory://owned", 1, "a" * 64)
+    repo.create_document("owned", LOCAL_USER_ID, "Owned", {"document_id": "owned", "version_id": 1})
     return repo
 
 
@@ -78,14 +77,13 @@ async def test_missing_document_cannot_trigger_storage_reads(
     )
     from narravant.api.emotion_arc import get_emotion_arc_similarities
 
-    class CountingStorage(InMemoryScriptStorageClient):
+    class CountingStorage:
         def __init__(self) -> None:
-            super().__init__()
             self.calls = 0
 
         def read_structured_script(self, document_id: str, version_id: int):
             self.calls += 1
-            return super().read_structured_script(document_id, version_id)
+            raise AssertionError("Missing documents must be rejected before reading their contents")
 
     storage = CountingStorage()
     user = CurrentUser(LOCAL_USER_ID, LOCAL_USER_EMAIL, LOCAL_USER_DISPLAY_NAME)

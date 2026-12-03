@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import re
+import unicodedata
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -31,6 +33,7 @@ from narravant.core.emotion_arc_resolution import (
 )
 from narravant.core.fountain import (
     _SCENE_HEADING_REGEX,
+    NARRATOR_SPEAKERS,
     FountainParser,
     ParsedScript,
     is_parenthetical_line,
@@ -431,7 +434,7 @@ class PlannedSceneResult(BaseModel):
     omitted_event_ids: list[str] = Field(default_factory=list)
     omitted_event_reasons: dict[str, str] = Field(default_factory=dict)
     purpose: str = Field(min_length=1)
-    characters: list[str] = Field(min_length=1)
+    characters: list[str] = Field(default_factory=list)
     causal_notes: str = Field(min_length=1)
     dependency_scene_numbers: list[int] = Field(default_factory=list)
 
@@ -514,9 +517,72 @@ class PlannedStoryPlanResult(BaseModel):
 class PlannedScenesResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     story_plan: PlannedStoryPlanResult
-    character_knowledge: list[CharacterKnowledge]
     scenes: list[PlannedSceneResult]
     generation_notes: list[GenerationNote] = Field(default_factory=list, max_length=8, repr=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_echoed_reader_cards(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "character_knowledge" in value:
+            return {key: item for key, item in value.items() if key != "character_knowledge"}
+        return value
+
+
+class _PlanCharacters:
+    """Resolve planning metadata against reader evidence without assigning a guessed identity."""
+
+    def __init__(self, cards: Sequence[CharacterKnowledge]) -> None:
+        self.names = {card.character_name for card in cards}
+        self.by_spelling: dict[str, list[str]] = defaultdict(list)
+        self.by_event: dict[str, list[str]] = defaultdict(list)
+        for card in cards:
+            self.by_spelling[self._spelling(card.character_name)].append(card.character_name)
+            for event_id in card.evidence_event_ids:
+                self.by_event[event_id].append(card.character_name)
+
+    @staticmethod
+    def _spelling(name: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", name).split()).casefold()
+
+    def candidates(self, name: str) -> list[str]:
+        if name in self.names:
+            return [name]
+        return self.by_spelling.get(self._spelling(name), [])
+
+    def motivations(self, supplied: dict[str, str]) -> dict[str, str]:
+        resolved = {name: reason for name, reason in supplied.items() if name in self.names}
+        for name, reason in supplied.items():
+            matches = self.candidates(name)
+            if len(matches) == 1:
+                resolved.setdefault(matches[0], reason)
+        return resolved
+
+    def scene_cast(self, scene: PlannedSceneResult) -> list[str]:
+        if not self.names:
+            return []  # Without reader evidence, render the events as narration.
+        participants = list(dict.fromkeys(
+            name for event_id in scene.retained_event_ids for name in self.by_event.get(event_id, [])
+        ))
+        if "characters" not in scene.model_fields_set:
+            return participants
+        cast = []
+        needs_event_cast = False
+        for name in scene.characters:
+            matches = self.candidates(name)
+            if len(matches) > 1:
+                matches = [candidate for candidate in matches if candidate in participants]
+                if len(matches) != 1:
+                    raise NarrativeAdaptationError.plan_failure("plan_characters", scene.scene_number)
+            if matches:
+                cast.extend(matches)
+            elif self._spelling(name) not in {speaker.casefold() for speaker in NARRATOR_SPEAKERS}:
+                if not participants:
+                    raise NarrativeAdaptationError.plan_failure("plan_characters", scene.scene_number)
+                needs_event_cast = True
+        if needs_event_cast:
+            # Recover the grounded cast, without attaching the unknown name or its motives to anyone.
+            cast.extend(participants)
+        return list(dict.fromkeys(cast))
 
 
 class ContentQualityIssue(QualityIssue):
@@ -2390,6 +2456,7 @@ class VertexDocumentAnalyzer:
             for edge in dag.edges
         ]
         character_input = [item.model_dump(mode="json") for item in character_knowledge]
+        plan_characters = _PlanCharacters(character_knowledge)
         event_policy = (
             "Every source event must be retained in a scene or listed as omitted with a concise reason. "
             "Every important event must be retained.\n"
@@ -2436,10 +2503,9 @@ class VertexDocumentAnalyzer:
             "foreshadowing setup/payoff references. "
             f"{event_policy}"
             f"{_generation_policy_prompt(generation_policy)}"
-            "Return one CharacterKnowledge card for each supplied character, with source event evidence. "
-            "Use each supplied character_name exactly once with the exact spelling and case. "
-            "Do not translate, alias, merge, split, add, or omit those character names. "
-            "Every scene characters entry must use an exact name from those cards.\n"
+            "Use the supplied character cards as evidence. For motivations and scene casts, use the exact "
+            "names below. List only the characters needed for each scene. Use an empty cast for narration "
+            "without character dialogue.\n"
             "CHARACTER NAME LITERALS:\n"
             f"{json.dumps([item.character_name for item in character_knowledge], ensure_ascii=False)}\n"
             "Scene numbers must be sequential from 1. Dependencies may reference earlier scenes only. "
@@ -2478,7 +2544,7 @@ class VertexDocumentAnalyzer:
             story_plan = StoryPlan(
                 turning_points=planned_turning_points,
                 important_event_ids=parsed.story_plan.important_event_ids,
-                character_motivations=parsed.story_plan.character_motivations,
+                character_motivations=plan_characters.motivations(parsed.story_plan.character_motivations),
                 central_theme=parsed.story_plan.central_theme,
                 intended_outcome=parsed.story_plan.intended_outcome,
                 foreshadowings=[
@@ -2500,7 +2566,7 @@ class VertexDocumentAnalyzer:
                     omitted_event_ids=scene.omitted_event_ids,
                     omitted_event_reasons=scene.omitted_event_reasons,
                     purpose=scene.purpose,
-                    characters=scene.characters,
+                    characters=plan_characters.scene_cast(scene),
                     causal_notes=scene.causal_notes,
                     dependency_scene_numbers=scene.dependency_scene_numbers,
                 )
@@ -2508,7 +2574,7 @@ class VertexDocumentAnalyzer:
             ]
             plan = NarrativePlan(
                 story_plan=story_plan,
-                character_knowledge=parsed.character_knowledge,
+                character_knowledge=list(character_knowledge),
                 planned_scenes=scenes,
                 generation_notes=parsed.generation_notes,
             )
@@ -2531,6 +2597,11 @@ class VertexDocumentAnalyzer:
                     "Return the complete corrected plan. Do not invent IDs or characters, reorder source events, "
                     "or drop important events to bypass validation."
                 )
+                if correction_reason == "plan_characters":
+                    contents += (
+                        " Use the exact source names for the scene's retained events. "
+                        "If there is no supported character cue, plan narration for the events with an empty cast."
+                    )
                 if correction_reason == "plan_scene_sequence":
                     contents += (
                         " Each scene heading must be one Fountain line ending in #<scene_number># "
@@ -2665,6 +2736,8 @@ class VertexDocumentAnalyzer:
             "- Never append dialogue, action, or a description to a cue line.\n"
             "- Never prefix a character mention inside spoken text with @.\n"
             "- Narrate action and scene description under @Narrator for English or @ナレーター for Japanese.\n"
+            "- For a scene with an empty cast, tell the retained events through the narrator, "
+            "attributing source speech where needed.\n"
             f"{FOUNTAIN_PERFORMANCE_GUIDE}\n"
             "- Every speaker cue MUST have non-empty spoken text after any parentheticals; "
             "never end a scene with a cue or put another cue before its speech.\n"

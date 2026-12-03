@@ -22,7 +22,6 @@ from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.api.schemas import EmotionArcSchema
 from narravant.core.valence_pattern import load_valence_patterns
 from narravant.db.database import DatabaseManager, DocumentRepository
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 VALENCE_PATTERNS = load_valence_patterns(
     [
@@ -89,53 +88,43 @@ def test_canonical_emotion_arc_schema_requires_source_scene_mapping() -> None:
         )
 
 
-def _context() -> tuple[DocumentRepository, InMemoryScriptStorageClient, CurrentUser]:
+def _context() -> tuple[DocumentRepository, DocumentRepository, CurrentUser]:
     database = DatabaseManager(":memory:")
     database.init_schema()
     repository = DocumentRepository(database)
     owner = CurrentUser("owner-1", "owner@example.test")
     repository.ensure_user(owner.user_id, owner.email, "Owner")
-    storage = InMemoryScriptStorageClient()
+    storage = repository
     _save_document(repository, storage, "doc-1", "Saved Document")
     return repository, storage, owner
 
 
 def _save_document(
     repository: DocumentRepository,
-    storage: InMemoryScriptStorageClient,
+    storage: DocumentRepository,
     document_id: str,
     title: str,
     *,
     vector: list[float] | None = None,
+    valence: list[int] | None = None,
 ) -> None:
     payload = _payload(document_id, "owner-1", title)
+    if valence is not None:
+        payload["emotion_arc"]["valence"] = valence
     if vector is not None:
         payload["emotion_arc"]["valence_vector"] = vector
-    stored = storage.write_structured_script(
-        document_id,
-        1,
-        payload,
-        if_generation_match=0,
-    )
-    storage.write_search_text(
-        document_id,
-        str(payload["source_fountain"]),
-        if_generation_match=0,
-    )
     repository.create_document(
         document_id,
         "owner-1",
         title,
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
         vector,
     )
 
 
 async def _list_documents(
     repository: DocumentRepository,
-    storage: InMemoryScriptStorageClient,
+    storage: DocumentRepository,
     settings: SimpleNamespace,
     owner: CurrentUser,
     **overrides: object,
@@ -262,6 +251,7 @@ async def test_valence_search_filters_dissimilar_documents_by_threshold() -> Non
         "doc-similar",
         "Similar Doc",
         vector=n_vector,
+        valence=[1, 7, 1, 7],
     )
     _save_document(
         repository,
@@ -269,6 +259,7 @@ async def test_valence_search_filters_dissimilar_documents_by_threshold() -> Non
         "doc-dissimilar",
         "Dissimilar Doc",
         vector=opposite_vector,
+        valence=[7, 1, 7, 1],
     )
 
     settings = SimpleNamespace(
@@ -361,15 +352,11 @@ async def test_character_set_edits_save_without_rewriting_orphaned_turning_point
         ],
     }
     payload["emotion_arc"]["characters"] = {"Retained speaker": [5], "Removed speaker": [3]}
-    stored = storage.write_structured_script(document_id, 1, payload, if_generation_match=0)
-    storage.write_search_text(document_id, str(payload["source_fountain"]), if_generation_match=0)
     repository.create_document(
         document_id,
         owner.user_id,
         "Character history",
-        stored.uri,
-        stored.generation,
-        stored.sha256,
+        payload,
     )
 
     edited = await update_document(
@@ -438,3 +425,33 @@ async def test_delete_document_soft_deletes_and_logs_deletion(
     with pytest.raises(ApiError) as missing_document:
         await get_document_detail("doc-1", repository, storage, owner)
     assert missing_document.value.code == ApiErrorCode.DOCUMENT_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_rename_from_history_activates_selected_content_and_preserves_other_title():
+    repo, storage, owner = _context()
+    original, _ = repo.read_structured_script("doc-1", 1)
+    second = {**original, "version_id": 2, "source_fountain": "INT. ROOM - NIGHT\n\nSecond."}
+    repo.update_document("doc-1", 1, "Second", second, new_content_version_id=2)
+
+    renamed = await update_document(
+        "doc-1", DocumentUpdateRequest(expected_version=2, base_version_id=1, title="Selected"),
+        repo, storage, owner, EMOTION_ARC_SETTINGS,
+    )
+    assert (renamed.version_id, renamed.title, renamed.source_fountain) == (1, "Selected", original["source_fountain"])
+    assert repo.get_document_version("doc-1", 2)["title"] == "Second"
+
+
+@pytest.mark.asyncio
+async def test_metadata_save_with_unchanged_ui_text_preserves_crlf_and_trailing_newline():
+    repo, storage, owner = _context()
+    payload = _payload("crlf", owner.user_id, "CRLF")
+    source = "Title: CRLF\r\n\r\nINT. ROOM - DAY #1#\r\n\r\nAction.\r\n"
+    payload["source_fountain"] = source
+    repo.create_document("crlf", owner.user_id, "CRLF", payload)
+    saved = await update_document(
+        "crlf", DocumentUpdateRequest(expected_version=1, fountain_text=source, metadata={"logline": "Changed"}),
+        repo, storage, owner, EMOTION_ARC_SETTINGS,
+    )
+    assert saved.version_id == 2
+    assert saved.source_fountain == source

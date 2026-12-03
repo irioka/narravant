@@ -20,6 +20,7 @@ from narravant.core.valence_vector import (
     ValenceVectorizationProfile,
     load_valence_vectorization_profile,
 )
+from narravant.db.migrations import DEFAULT_DATABASE_PATH
 from narravant.domain.import_duration import MAX_DURATION_MINUTES
 
 
@@ -303,7 +304,6 @@ class Settings:
 
     log_level: str
     sqlite_db_path: Path
-    local_storage_path: Path
     gemini_api_key: str
     gemini_model: str
     gemini_tts_model: str
@@ -442,13 +442,10 @@ class Settings:
 
     @classmethod
     def load(cls, backend_root: Path) -> Settings:
-        """Load required environment and YAML values without applying defaults.
+        """Load environment and YAML values.
 
         ``config.yaml`` lives under ``backend/``, while the project ``.env``
-        lives at the repository root.  Relative local-runtime paths therefore
-        resolve from the repository root as users naturally expect (for
-        example ``./runtime/storage`` is ``<repo>/runtime/storage``), not from
-        the backend package directory.
+        lives at the repository root, where relative library paths resolve.
         """
         config_path = backend_root / "config.yaml"
         try:
@@ -461,15 +458,11 @@ class Settings:
         if not isinstance(raw_config, dict):
             raise SettingsError(f"Required config file {config_path} must contain a mapping")
 
-        raw_db_path = _required_environment("SQLITE_DB_PATH")
-        db_path = Path(raw_db_path)
+        db_path = Path(os.getenv("SQLITE_DB_PATH", DEFAULT_DATABASE_PATH).strip())
+        if db_path == Path("."):
+            raise SettingsError("SQLITE_DB_PATH must name a database file")
         if not db_path.is_absolute():
             db_path = backend_root.parent / db_path
-
-        raw_storage_path = (os.getenv("LOCAL_STORAGE_PATH") or "").strip() or "runtime/storage"
-        storage_path = Path(raw_storage_path)
-        if not storage_path.is_absolute():
-            storage_path = backend_root.parent / storage_path
 
         gemini_api_key = _required_environment("GEMINI_API_KEY")
         gemini_section = _required_yaml_value(raw_config, "gemini")
@@ -577,7 +570,6 @@ class Settings:
         return cls(
             log_level=log_level,
             sqlite_db_path=db_path,
-            local_storage_path=storage_path,
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
             gemini_tts_model=gemini_tts_model,

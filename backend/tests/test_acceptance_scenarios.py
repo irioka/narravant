@@ -41,7 +41,6 @@ from narravant.services.tasks import EphemeralTaskEvents, TaskManager
 from narravant.services.tts import FakeTtsClient
 from narravant.services.voice_design import FakeVoiceDesignClient
 from narravant.services.voice_models import ProviderVoice
-from narravant.storage.gcs import InMemoryScriptStorageClient
 
 
 @pytest.fixture
@@ -54,12 +53,12 @@ def in_memory_db() -> DatabaseManager:
 
 
 @pytest.fixture
-def in_memory_storage() -> InMemoryScriptStorageClient:
-    return InMemoryScriptStorageClient()
+def in_memory_storage(in_memory_db: DatabaseManager) -> DocumentRepository:
+    return DocumentRepository(in_memory_db)
 
 
 @contextmanager
-def _playback_ws_env(db: DatabaseManager, storage: InMemoryScriptStorageClient, fake_tts: FakeTtsClient):
+def _playback_ws_env(db: DatabaseManager, storage: DocumentRepository, fake_tts: FakeTtsClient):
     """Wire the WebSocket playback route for tests.
 
     The playback WS route reads db/storage/settings from app.state and builds
@@ -152,7 +151,7 @@ async def _playback_ws_events(path: str, start_payload: dict[str, Any]) -> list[
 # Scenario A1: アップロードと自動生成（Google認証なし、ローカル完結）
 # ---------------------------------------------------------------------------
 def test_scenario_a1_upload_and_auto_generation_without_auth(
-    in_memory_db: DatabaseManager, in_memory_storage: InMemoryScriptStorageClient
+    in_memory_db: DatabaseManager, in_memory_storage: DocumentRepository
 ) -> None:
     """A1: Google認証なし・ローカル起動でファイルを取り込み、脚本・声の特徴・分析が生成される。"""
     repo = DocumentRepository(in_memory_db)
@@ -163,7 +162,6 @@ def test_scenario_a1_upload_and_auto_generation_without_auth(
 
     service = ImportService(
         repo,
-        in_memory_storage,
         tasks,
         drafts,
         analyzer,
@@ -231,7 +229,7 @@ def test_scenario_a1_upload_and_auto_generation_without_auth(
 # Scenario A2: 編集・保存・再読込（ローカル整合性・欠落なし）
 # ---------------------------------------------------------------------------
 def test_scenario_a2_edit_save_to_local_db_and_reload(
-    in_memory_db: DatabaseManager, in_memory_storage: InMemoryScriptStorageClient
+    in_memory_db: DatabaseManager, in_memory_storage: DocumentRepository
 ) -> None:
     """A2: 生成された脚本と声の特徴を編集し、DB保存後に再読込してもすべて保持される。"""
     repo = DocumentRepository(in_memory_db)
@@ -241,61 +239,55 @@ def test_scenario_a2_edit_save_to_local_db_and_reload(
     parsed = FountainParser.parse(initial_fountain)
 
     # 初期保存
-    in_memory_storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {
-                "title": "A2 Story",
-                "characters": ["HERO"],
-                "logline": "Log",
-                "synopsis": "Syn",
-                "theme_setting": "Th",
-            },
-            "source": {"filename": "a2.txt", "media_type": "text/plain", "sha256": "x" * 64},
-            "source_fountain": initial_fountain,
-            "scenes": [s.to_dict() for s in parsed.scenes],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": i,
-                        "label": f"TP{i}",
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": f"C{i}",
-                        "involved_characters": [],
-                        "reason": None,
-                    }
-                    for i in range(1, 6)
-                ],
-                "characters": [{"name": "HERO", "voice_traits": "力強い若者"}],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {"HERO": [4]},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "落ち着いた語り"},
-            "voice_assignments": [
-                {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "落ち着いた語り"},
-                {"speaker": "HERO", "voice_id": "voice_fake_hero", "voice_traits": "力強い若者"},
-            ],
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {
+            "title": "A2 Story",
+            "characters": ["HERO"],
+            "logline": "Log",
+            "synopsis": "Syn",
+            "theme_setting": "Th",
         },
-    )
+        "source": {"filename": "a2.txt", "media_type": "text/plain", "sha256": "x" * 64},
+        "source_fountain": initial_fountain,
+        "scenes": [s.to_dict() for s in parsed.scenes],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": i,
+                    "label": f"TP{i}",
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": f"C{i}",
+                    "involved_characters": [],
+                    "reason": None,
+                }
+                for i in range(1, 6)
+            ],
+            "characters": [{"name": "HERO", "voice_traits": "力強い若者"}],
+        },
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {"HERO": [4]},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "落ち着いた語り"},
+        "voice_assignments": [
+            {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "落ち着いた語り"},
+            {"speaker": "HERO", "voice_id": "voice_fake_hero", "voice_traits": "力強い若者"},
+        ],
+    }
     repo.create_document(
         document_id=doc_id,
         owner_user_id=LOCAL_USER_ID,
         title="A2 Story",
-        gcs_uri="mem://doc-a2/v1.json",
-        gcs_generation=1,
-        payload_sha256="hash-1",
+        structured=fixture_payload,
     )
 
     # 編集（台詞と声の割り当てを変更）してバージョン2として保存
@@ -309,14 +301,11 @@ def test_scenario_a2_edit_save_to_local_db_and_reload(
         {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "落ち着いた語り"},
         {"speaker": "HERO", "voice_id": "voice_fake_hero_updated", "voice_traits": "より決意ある若者"},
     ]
-    in_memory_storage.write_structured_script(doc_id, 2, updated_data)
     repo.update_document(
         document_id=doc_id,
         expected_version=1,
         title="A2 Story",
-        new_gcs_uri="mem://doc-a2/v2.json",
-        new_gcs_generation=2,
-        new_payload_sha256="hash-2",
+        structured=updated_data,
         new_content_version_id=2,
     )
 
@@ -343,9 +332,10 @@ def test_scenario_a3_native_json_export_and_import_roundtrip() -> None:
     """A3: Native JSON で Export し、それを Import しても声の特徴・割当・分析が失われない。"""
     original_payload = {
         "format": "narravant-native",
-        "format_version": 1,
+        "format_version": 2,
         "exported_at": "2026-09-28T12:00:00Z",
         "document": {
+            "pronunciation_dictionary": {"schema_version": 1, "initialization": "not_started", "entries": []},
             "title": "A3 Roundtrip",
             "source_fountain": (
                 "Title: A3 Roundtrip\n\nINT. STUDY - NIGHT #1#\n\nClock ticks.\n\n"
@@ -422,7 +412,7 @@ def test_scenario_a3_native_json_export_and_import_roundtrip() -> None:
 
     # 検証: 脚本・声の特徴・声の割当・分析が完全に復元される
     assert structured["document_id"] == "doc-a3"
-    assert structured["source_fountain"] == original_payload["document"]["source_fountain"].rstrip("\n")
+    assert structured["source_fountain"] == original_payload["document"]["source_fountain"]
     assert structured["narrator"] == {"voice_traits": "淡々としたハードボイルドな語り口"}
     assert structured["voice_assignments"] == [
         {
@@ -441,7 +431,7 @@ def test_scenario_a3_native_json_export_and_import_roundtrip() -> None:
 # Scenario A4: ナレーター → A → B → ナレーター の発話順再生（非永続）
 # ---------------------------------------------------------------------------
 def test_scenario_a4_four_utterance_multi_speaker_playback_order(
-    in_memory_db: DatabaseManager, in_memory_storage: InMemoryScriptStorageClient
+    in_memory_db: DatabaseManager, in_memory_storage: DocumentRepository
 ) -> None:
     """A4: ナレーター→A→B→ナレーターの順に4発話が各話者の声で順次再生される。"""
     repo = DocumentRepository(in_memory_db)
@@ -462,61 +452,55 @@ INT. SALON - NIGHT #1#
 二人は微笑み合った。
 """
     parsed = FountainParser.parse(fountain_text)
-    in_memory_storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {
-                "title": "Multi Speaker Test",
-                "characters": ["ナレーター", "ALICE", "BOB"],
-                "logline": "L",
-                "synopsis": "S",
-                "theme_setting": "T",
-            },
-            "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "a" * 64},
-            "source_fountain": fountain_text,
-            "scenes": [s.to_dict() for s in parsed.scenes],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": 1,
-                        "label": "Op",
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": "c",
-                        "involved_characters": [],
-                        "reason": None,
-                    }
-                ],
-                "characters": [],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "ナレーター声"},
-            "voice_assignments": [
-                {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "t-nar"},
-                {"speaker": "ALICE", "voice_id": "voice_fake_alice", "voice_traits": "t-alice"},
-                {"speaker": "BOB", "voice_id": "voice_fake_bob", "voice_traits": "t-bob"},
-            ],
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {
+            "title": "Multi Speaker Test",
+            "characters": ["ナレーター", "ALICE", "BOB"],
+            "logline": "L",
+            "synopsis": "S",
+            "theme_setting": "T",
         },
-    )
+        "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "a" * 64},
+        "source_fountain": fountain_text,
+        "scenes": [s.to_dict() for s in parsed.scenes],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": 1,
+                    "label": "Op",
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": "c",
+                    "involved_characters": [],
+                    "reason": None,
+                }
+            ],
+            "characters": [],
+        },
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "ナレーター声"},
+        "voice_assignments": [
+            {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "t-nar"},
+            {"speaker": "ALICE", "voice_id": "voice_fake_alice", "voice_traits": "t-alice"},
+            {"speaker": "BOB", "voice_id": "voice_fake_bob", "voice_traits": "t-bob"},
+        ],
+    }
     repo.create_document(
         document_id=doc_id,
         owner_user_id=LOCAL_USER_ID,
         title="Multi Speaker Test",
-        gcs_uri="mem://doc-a4/v1.json",
-        gcs_generation=1,
-        payload_sha256="hash-a4",
+        structured=fixture_payload,
     )
 
     fake_tts = FakeTtsClient()
@@ -550,7 +534,7 @@ INT. SALON - NIGHT #1#
 # Scenario A5: 途中失敗と失敗位置からの再試行
 # ---------------------------------------------------------------------------
 def test_scenario_a5_playback_failure_and_resume_from_failed_index(
-    in_memory_db: DatabaseManager, in_memory_storage: InMemoryScriptStorageClient
+    in_memory_db: DatabaseManager, in_memory_storage: DocumentRepository
 ) -> None:
     """A5: BOB の発話で失敗したとき停止し、同じ utterance index から再生できる。"""
     repo = DocumentRepository(in_memory_db)
@@ -571,61 +555,55 @@ INT. ROOM - DAY #1#
 地の文2。
 """
     parsed = FountainParser.parse(fountain_text)
-    in_memory_storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {
-                "title": "A5 Test",
-                "characters": ["ナレーター", "ALICE", "BOB"],
-                "logline": "L",
-                "synopsis": "S",
-                "theme_setting": "T",
-            },
-            "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "b" * 64},
-            "source_fountain": fountain_text,
-            "scenes": [s.to_dict() for s in parsed.scenes],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": 1,
-                        "label": "Op",
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": "c",
-                        "involved_characters": [],
-                        "reason": None,
-                    }
-                ],
-                "characters": [],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "nar"},
-            "voice_assignments": [
-                {"speaker": "ナレーター", "voice_id": "voice_fake_nar", "voice_traits": "t1"},
-                {"speaker": "ALICE", "voice_id": "voice_fake_alice", "voice_traits": "t2"},
-                {"speaker": "BOB", "voice_id": "voice_fake_bob", "voice_traits": "t3"},
-            ],
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {
+            "title": "A5 Test",
+            "characters": ["ナレーター", "ALICE", "BOB"],
+            "logline": "L",
+            "synopsis": "S",
+            "theme_setting": "T",
         },
-    )
+        "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "b" * 64},
+        "source_fountain": fountain_text,
+        "scenes": [s.to_dict() for s in parsed.scenes],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": 1,
+                    "label": "Op",
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": "c",
+                    "involved_characters": [],
+                    "reason": None,
+                }
+            ],
+            "characters": [],
+        },
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "nar"},
+        "voice_assignments": [
+            {"speaker": "ナレーター", "voice_id": "voice_fake_nar", "voice_traits": "t1"},
+            {"speaker": "ALICE", "voice_id": "voice_fake_alice", "voice_traits": "t2"},
+            {"speaker": "BOB", "voice_id": "voice_fake_bob", "voice_traits": "t3"},
+        ],
+    }
     repo.create_document(
         document_id=doc_id,
         owner_user_id=LOCAL_USER_ID,
         title="A5 Test",
-        gcs_uri="mem://doc-a5/v1.json",
-        gcs_generation=1,
-        payload_sha256="hash-a5",
+        structured=fixture_payload,
     )
 
     # Scene Heading が index 0 になるため、BOB は index 3。
@@ -662,7 +640,7 @@ INT. ROOM - DAY #1#
 # Scenario A6: 本文・声の編集が直後の再生に即時反映される
 # ---------------------------------------------------------------------------
 def test_scenario_a6_script_and_voice_edits_reflect_immediately(
-    in_memory_db: DatabaseManager, in_memory_storage: InMemoryScriptStorageClient
+    in_memory_db: DatabaseManager, in_memory_storage: DocumentRepository
 ) -> None:
     """A6: 本文や声の割当を編集した直後の再生は、最新の編集内容で再生される。"""
     repo = DocumentRepository(in_memory_db)
@@ -670,107 +648,95 @@ def test_scenario_a6_script_and_voice_edits_reflect_immediately(
 
     fountain_v1 = "Title: A6\n\nINT. ROOM - DAY #1#\n\n@ALICE\nOld line.\n"
     parsed_v1 = FountainParser.parse(fountain_v1)
-    in_memory_storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 1,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {"title": "A6", "characters": ["ALICE"], "logline": "L", "synopsis": "S", "theme_setting": "T"},
-            "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "c" * 64},
-            "source_fountain": fountain_v1,
-            "scenes": [s.to_dict() for s in parsed_v1.scenes],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": 1,
-                        "label": "Op",
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": "c",
-                        "involved_characters": [],
-                        "reason": None,
-                    }
-                ],
-                "characters": [],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "nar"},
-            "voice_assignments": [
-                {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "nar"},
-                {"speaker": "ALICE", "voice_id": "voice_fake_alice_old", "voice_traits": "old"},
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 1,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {"title": "A6", "characters": ["ALICE"], "logline": "L", "synopsis": "S", "theme_setting": "T"},
+        "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "c" * 64},
+        "source_fountain": fountain_v1,
+        "scenes": [s.to_dict() for s in parsed_v1.scenes],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": 1,
+                    "label": "Op",
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": "c",
+                    "involved_characters": [],
+                    "reason": None,
+                }
             ],
+            "characters": [],
         },
-    )
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "nar"},
+        "voice_assignments": [
+            {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "nar"},
+            {"speaker": "ALICE", "voice_id": "voice_fake_alice_old", "voice_traits": "old"},
+        ],
+    }
     repo.create_document(
         document_id=doc_id,
         owner_user_id=LOCAL_USER_ID,
         title="A6",
-        gcs_uri="mem://doc-a6/v1.json",
-        gcs_generation=1,
-        payload_sha256="hash-a6-1",
+        structured=fixture_payload,
     )
 
     # 編集して v2 に更新
     fountain_v2 = "Title: A6\n\nINT. ROOM - DAY #1#\n\n@ALICE\nNew brand-new line.\n"
     parsed_v2 = FountainParser.parse(fountain_v2)
-    in_memory_storage.write_structured_script(
-        document_id=doc_id,
-        version_id=2,
-        data={
-            "schema_version": 1,
-            "document_id": doc_id,
-            "version_id": 2,
-            "owner_user_id": LOCAL_USER_ID,
-            "metadata": {"title": "A6", "characters": ["ALICE"], "logline": "L", "synopsis": "S", "theme_setting": "T"},
-            "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "c" * 64},
-            "source_fountain": fountain_v2,
-            "scenes": [s.to_dict() for s in parsed_v2.scenes],
-            "analysis": {
-                "status": "completed",
-                "turning_points": [
-                    {
-                        "tp_number": 1,
-                        "label": "Op",
-                        "availability": "identified",
-                        "scene_number": 1,
-                        "change": "c",
-                        "involved_characters": [],
-                        "reason": None,
-                    }
-                ],
-                "characters": [],
-            },
-            "emotion_arc": {
-                "valence": [4],
-                "tension": [0],
-                "characters": {},
-                "scene_mapping": scene_mapping_payload(1, 36),
-                "valence_vector": [0.0] * 9 + [1.0],
-            },
-            "narrator": {"voice_traits": "nar"},
-            "voice_assignments": [
-                {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "nar"},
-                {"speaker": "ALICE", "voice_id": "voice_fake_alice_new", "voice_traits": "new"},
+    fixture_payload = {
+        "schema_version": 1,
+        "document_id": doc_id,
+        "version_id": 2,
+        "owner_user_id": LOCAL_USER_ID,
+        "metadata": {"title": "A6", "characters": ["ALICE"], "logline": "L", "synopsis": "S", "theme_setting": "T"},
+        "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "c" * 64},
+        "source_fountain": fountain_v2,
+        "scenes": [s.to_dict() for s in parsed_v2.scenes],
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": 1,
+                    "label": "Op",
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": "c",
+                    "involved_characters": [],
+                    "reason": None,
+                }
             ],
+            "characters": [],
         },
-    )
+        "emotion_arc": {
+            "valence": [4],
+            "tension": [0],
+            "characters": {},
+            "scene_mapping": scene_mapping_payload(1, 36),
+            "valence_vector": [0.0] * 9 + [1.0],
+        },
+        "narrator": {"voice_traits": "nar"},
+        "voice_assignments": [
+            {"speaker": "ナレーター", "voice_id": "voice_fake_narrator", "voice_traits": "nar"},
+            {"speaker": "ALICE", "voice_id": "voice_fake_alice_new", "voice_traits": "new"},
+        ],
+    }
     repo.update_document(
         document_id=doc_id,
         expected_version=1,
         title="A6",
-        new_gcs_uri="mem://doc-a6/v2.json",
-        new_gcs_generation=2,
-        new_payload_sha256="hash-a6-2",
+        structured=fixture_payload,
         new_content_version_id=2,
     )
 
@@ -794,25 +760,19 @@ def test_scenario_a6_script_and_voice_edits_reflect_immediately(
 # Scenario A7: 保存失敗・不正入力による上書き防止
 # ---------------------------------------------------------------------------
 def test_scenario_a7_storage_failure_and_conflict_handling(
-    in_memory_db: DatabaseManager, in_memory_storage: InMemoryScriptStorageClient
+    in_memory_db: DatabaseManager, in_memory_storage: DocumentRepository
 ) -> None:
     """A7: 保存失敗や不正フォーマットで既存の健全なデータが空上書き・破壊されない。"""
     repo = DocumentRepository(in_memory_db)
     doc_id = "doc-a7"
 
     initial_fountain = "Title: A7\n\nINT. ROOM - DAY #1#\n\nExisting text.\n"
-    in_memory_storage.write_structured_script(
-        document_id=doc_id,
-        version_id=1,
-        data={"schema_version": 1, "document_id": doc_id, "version_id": 1, "source_fountain": initial_fountain},
-    )
+    fixture_payload = {"schema_version": 1, "document_id": doc_id, "version_id": 1, "source_fountain": initial_fountain}
     repo.create_document(
         document_id=doc_id,
         owner_user_id=LOCAL_USER_ID,
         title="A7",
-        gcs_uri="mem://doc-a7/v1.json",
-        gcs_generation=1,
-        payload_sha256="hash-a7",
+        structured=fixture_payload,
     )
 
     # 1. 楽観ロック不一致（expected_version=99）で OptimisticLockError
@@ -821,9 +781,8 @@ def test_scenario_a7_storage_failure_and_conflict_handling(
             document_id=doc_id,
             expected_version=99,
             title="A7 Conflict",
-            new_gcs_uri="mem://doc-a7/v2.json",
-            new_gcs_generation=2,
-            new_payload_sha256="hash-conflict",
+            structured={**fixture_payload, "version_id": 2},
+            new_content_version_id=2,
         )
 
     # 既存の DB レコードとストレージデータが保たれていることを確認
@@ -905,7 +864,7 @@ INT. MARKET - DAY #1#
 # ---------------------------------------------------------------------------
 def test_scenario_a10_synthetic_quality_story_uses_two_voices_without_fixed_pauses(
     in_memory_db: DatabaseManager,
-    in_memory_storage: InMemoryScriptStorageClient,
+    in_memory_storage: DocumentRepository,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回想・伏線・年齢差・局所 pause・反応専用話者・演技変化を合成稿で確認する。"""

@@ -37,7 +37,6 @@ def _gemini_setting(config, path):
 @pytest.mark.parametrize(
     "missing_name",
     [
-        "SQLITE_DB_PATH",
         "GEMINI_API_KEY",
         "LOG_LEVEL",
     ],
@@ -63,7 +62,8 @@ def test_settings_resolves_relative_runtime_paths_from_repository_root(
 
     repository_root = BACKEND_ROOT.parent
     assert settings.sqlite_db_path == repository_root / "runtime/test.sqlite3"
-    assert settings.local_storage_path == repository_root / "runtime/storage"
+    monkeypatch.delenv("SQLITE_DB_PATH")
+    assert Settings.load(BACKEND_ROOT).sqlite_db_path == repository_root / "runtime/library/narravant.sqlite3"
 
 
 def test_source_trait_settings_reach_analyzer(monkeypatch):

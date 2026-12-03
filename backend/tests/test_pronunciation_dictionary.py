@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from narravant.api.documents import get_document_detail, update_document
 from narravant.api.schemas import DocumentUpdateRequest
 from narravant.domain.pronunciation import PronunciationDictionary
+from storage_fixtures import replace_fixture_payload
 from test_documents_api import EMOTION_ARC_SETTINGS, _context
 
 
@@ -29,11 +30,11 @@ async def test_document_load_excludes_invalid_entries_and_keeps_stored_content()
         },
     }
     original["pronunciation_dictionary"] = {**value, "entries": [good, invalid]}
-    written = storage.write_structured_script("doc-1", 1, original, if_generation_match=meta.generation)
+    replace_fixture_payload(repo, "doc-1", 1, original)
     detail = await get_document_detail("doc-1", repo, storage, owner)
     assert [e.surface for e in detail.pronunciation_dictionary.entries] == ["東海林"]
     assert storage.read_structured_script("doc-1", 1)[0] == original
-    assert storage.read_structured_script("doc-1", 1)[1].generation == written.generation
+    assert storage.read_structured_script("doc-1", 1)[1].generation == meta.generation
 
 
 def test_dictionary_accepts_document_scope_only():
@@ -162,15 +163,15 @@ async def test_old_document_read_and_title_save_do_not_migrate_storage():
     repo, storage, owner = _context()
     original, meta = storage.read_structured_script("doc-1", 1)
     original.pop("pronunciation_dictionary", None)
-    written = storage.write_structured_script("doc-1", 1, original, if_generation_match=meta.generation)
+    replace_fixture_payload(repo, "doc-1", 1, original)
     detail = await get_document_detail("doc-1", repo, storage, owner)
     assert not detail.pronunciation_dictionary.entries
-    assert storage.read_structured_script("doc-1", 1)[1].generation == written.generation
+    assert storage.read_structured_script("doc-1", 1)[1].generation == meta.generation
     saved = await update_document(
         "doc-1", DocumentUpdateRequest(expected_version=1, title="Renamed"), repo, storage, owner, EMOTION_ARC_SETTINGS
     )
     assert saved.version_id == 1
-    assert storage.read_structured_script("doc-1", 1)[1].generation == written.generation
+    assert storage.read_structured_script("doc-1", 1)[1].generation == meta.generation
 
 
 @pytest.mark.parametrize(

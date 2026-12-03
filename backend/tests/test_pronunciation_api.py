@@ -65,7 +65,7 @@ async def test_explicit_generation_private_ephemeral_result_and_cancel_cas(monke
     assert not tasks.ephemeral_events.has(accepted2.task_id)
 
 
-def test_native_v2_roundtrip_and_v1_rejects_dictionary():
+def test_native_v2_roundtrip_and_invalid_dictionary_rejection():
     from narravant.services.ingestion import ImportValidationError, native_exchange_to_v1
     from test_native_json_security import _imported, _native_payload
 
@@ -74,8 +74,8 @@ def test_native_v2_roundtrip_and_v1_rejects_dictionary():
     value["document"]["pronunciation_dictionary"] = dictionary()
     loaded = native_exchange_to_v1(json.dumps(value), "server-doc", "owner", _imported(), max_points=36)
     assert loaded["pronunciation_dictionary"] == value["document"]["pronunciation_dictionary"]
-    assert loaded["source_fountain"].strip() == value["document"]["source_fountain"].strip()
-    value["format_version"] = 1
+    assert loaded["source_fountain"] == value["document"]["source_fountain"]
+    value["document"]["pronunciation_dictionary"]["entries"][0]["language_code"] = "en-US"
     with pytest.raises(ImportValidationError):
         native_exchange_to_v1(json.dumps(value), "server-doc", "owner", _imported(), max_points=36)
 
