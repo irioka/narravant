@@ -39,13 +39,14 @@ const documentItem: DocumentItem = {
 
 function renderDocumentList(onRequestNavigate?: (id: string) => void, onBeforeNavigate?: () => void) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
+  render(
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
         <DocumentList onRequestNavigate={onRequestNavigate} onBeforeNavigate={onBeforeNavigate} />
       </QueryClientProvider>
     </MemoryRouter>,
   )
+  return queryClient
 }
 
 function rowForTitle(title: string): HTMLButtonElement {
@@ -72,9 +73,10 @@ describe('DocumentList', () => {
   it('rename の直前に最新 version を取得して title-only update を送る', async () => {
     vi.mocked(listDocuments).mockResolvedValue({ items: [documentItem], limit: 50, offset: 0, total: 1 })
     vi.mocked(getDocument).mockResolvedValue({ expected_version: 7 } as never)
-    vi.mocked(updateDocument).mockResolvedValue({ ...documentItem, expected_version: 8 } as never)
+    const saved = { ...documentItem, title: 'Renamed title', expected_version: 8 }
+    vi.mocked(updateDocument).mockResolvedValue(saved as never)
 
-    renderDocumentList()
+    const client = renderDocumentList()
 
     await screen.findByText('Original title')
     const row = rowForTitle('Original title')
@@ -82,14 +84,30 @@ describe('DocumentList', () => {
     const input = screen.getByRole('textbox', { name: 'Document title' })
     fireEvent.change(input, { target: { value: 'Renamed title' } })
     fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.blur(input)
 
     await waitFor(() => {
-      expect(getDocument).toHaveBeenCalledWith('document-1')
-      expect(updateDocument).toHaveBeenCalledWith('document-1', {
+      expect(getDocument).toHaveBeenCalledExactlyOnceWith('document-1')
+      expect(updateDocument).toHaveBeenCalledExactlyOnceWith('document-1', {
         expected_version: 7,
         title: 'Renamed title',
       })
+      expect(client.getQueryData(['document', 'document-1'])).toEqual(saved)
     })
+  })
+
+  it('refreshes automatically after a conflict and keeps the proposed title for retry', async () => {
+    vi.mocked(listDocuments).mockResolvedValue({ items: [documentItem], limit: 50, offset: 0, total: 1 })
+    vi.mocked(getDocument).mockResolvedValue({ expected_version: 7 } as never)
+    vi.mocked(updateDocument).mockRejectedValueOnce(new Error('Synthetic conflict'))
+    renderDocumentList()
+    fireEvent.doubleClick(await screen.findByText('Original title'))
+    const input = screen.getByRole('textbox', { name: 'Document title' })
+    fireEvent.change(input, { target: { value: 'Keep this title' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(listDocuments).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Document title' })).toBeEnabled())
+    expect(screen.getByRole('textbox', { name: 'Document title' })).toHaveValue('Keep this title')
   })
 
   it('幅変更後も見出し・データ行・rename 行が同じ grid を使う', async () => {

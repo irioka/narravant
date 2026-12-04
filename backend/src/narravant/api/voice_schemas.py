@@ -32,6 +32,13 @@ class VoiceListResponse(BaseModel):
     complete: bool
 
 
+class VoiceRegistryLabel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    voice_id: str
+    display_name: str | None
+
+
 class VoiceUsage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

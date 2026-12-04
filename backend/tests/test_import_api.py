@@ -292,8 +292,7 @@ async def test_background_import_allows_other_document_requests_before_release(m
         deps.get_storage_client: lambda: storage,
         deps.get_task_manager: lambda: tasks,
         deps.get_import_draft_store: lambda: service.drafts,
-        deps.get_document_analyzer: lambda: service.analyzer,
-        deps.get_narrative_adaptation_service: lambda: service.adapter,
+        deps.get_import_generation_clients: lambda: lambda: (service.analyzer, service.adapter),
         deps.get_settings: lambda: settings,
         deps.get_voice_design_client: lambda: provider,
         deps.get_db_manager: lambda: repository.db,
@@ -584,8 +583,6 @@ async def test_import_save_api_accepts_and_publishes_the_current_client_draft() 
         repository,
         tasks,
         service.drafts,
-        NoGeminiAnalyzer(),
-        NoGeminiAdapter(),
         settings,
         CurrentUser("owner-1", "owner@example.test"),
     )
@@ -2086,8 +2083,6 @@ async def test_import_and_save_pipeline_with_sqlite_library(tmp_path: Path) -> N
         repository,
         tasks,
         service.drafts,
-        analyzer,
-        adapter,
         settings,
         CurrentUser("owner-1", "owner@example.test"),
     )
@@ -2347,8 +2342,7 @@ async def test_shortening_options_and_endpoint_reject_invalid_forms_before_creat
             deps.get_storage_client: lambda: storage,
             deps.get_task_manager: lambda: tasks,
             deps.get_import_draft_store: lambda: service.drafts,
-            deps.get_document_analyzer: lambda: service.analyzer,
-            deps.get_narrative_adaptation_service: lambda: service.adapter,
+            deps.get_import_generation_clients: lambda: lambda: (service.analyzer, service.adapter),
             deps.get_settings: lambda: settings,
         }
     )

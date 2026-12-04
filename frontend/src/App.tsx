@@ -6,6 +6,7 @@ import { VoiceLibraryProvider } from '@/features/analysis/VoiceLibraryProvider'
 import { ImportSessionProvider } from '@/features/analysis/ImportSessionProvider'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { useDesktopCloseBridge } from '@/desktop/close'
 
 const AnalysisPageRoute = lazy(() => import('@/features/analysis/AnalysisPageRoute').then((module) => ({ default: module.AnalysisPageRoute })))
 const DemoAnalysisPage = lazy(() => import('@/features/analysis/DemoAnalysisPage').then((module) => ({ default: module.DemoAnalysisPage })))
@@ -17,6 +18,7 @@ const queryClient = new QueryClient({
 })
 
 export default function App() {
+  useDesktopCloseBridge()
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={350}>

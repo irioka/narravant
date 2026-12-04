@@ -14,16 +14,19 @@ from narravant.api.dependencies import (
     CurrentUser,
     get_current_user,
     get_document_repo,
+    get_local_voice_usage_service,
     get_tts_client,
     get_voice_design_client,
     get_voice_management_service,
     get_voice_naming_service,
     get_voice_registry_repo,
+    require_gemini_credentials,
 )
 from narravant.api.errors import ApiError, ApiErrorCode, ApiErrorEnvelope
-from narravant.api.voice_schemas import VoiceListResponse, VoiceSummary, VoiceUsageResponse
+from narravant.api.voice_schemas import VoiceListResponse, VoiceRegistryLabel, VoiceSummary, VoiceUsageResponse
 from narravant.db.database import DocumentRepository
 from narravant.db.voice_registry import VoiceRegistryRepository
+from narravant.services.gemini_access import GeminiAccessFailure, gemini_task_error
 from narravant.services.speech_segments import SegmentVoice, SpeechSegment
 from narravant.services.tts import TtsClient, TtsError
 from narravant.services.voice_design import VoiceDesignClient, VoiceDesignError
@@ -91,6 +94,11 @@ async def _create_voice(
     try:
         reservation = await naming_service.prepare_voice_name(owner_user_id, design_traits, language_code)
     except VoiceNamingError as exc:
+        if failure := gemini_task_error(exc):
+            raise ApiError(
+                exc.status_code, ApiErrorCode(failure["code"]), failure["message"],
+                {"operation": "voice_naming", "creation_started": False, "retryable": failure["retryable"]},
+            ) from exc
         raise ApiError(
             exc.status_code,
             ApiErrorCode.VALIDATION_ERROR,
@@ -157,10 +165,11 @@ async def _create_voice(
                     "音声生成サービスが一時的に利用できません。時間をおいて再試行してください。"
                 ),
             ) from exc
+        failure = GeminiAccessFailure.INVALID_KEY if exc.reason == "credentials" else None
         raise ApiError(
             status.HTTP_502_BAD_GATEWAY,
-            ApiErrorCode.VALIDATION_ERROR,
-            "Voice creation was rejected. The submitted description was not changed.",
+            ApiErrorCode(failure) if failure else ApiErrorCode.VALIDATION_ERROR,
+            failure.message if failure else "Voice creation was rejected. The submitted description was not changed.",
             {
                 "operation": "voice_design",
                 "reason": exc.reason,
@@ -256,6 +265,10 @@ async def _preview_voice(
         async for chunk in tts_client.synthesize_segment_stream(segment):
             chunks.append(chunk)
     except TtsError as exc:
+        if exc.access_failure is not None:
+            raise ApiError(
+                status.HTTP_502_BAD_GATEWAY, ApiErrorCode(exc.access_failure), exc.access_failure.message,
+            ) from exc
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     return Response(
         content=b"".join(chunks),
@@ -267,6 +280,7 @@ async def _preview_voice(
     "/{document_id}/voices",
     response_model=CreateVoiceResponse,
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def create_document_voice(
     document_id: str,
@@ -304,6 +318,7 @@ async def create_document_voice(
     "",
     response_model=CreateVoiceResponse,
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def create_draft_voice(
     request: CreateVoiceRequest,
@@ -351,6 +366,7 @@ def _is_voice_quota_error(message: str, provider_code: str | None = None) -> boo
 @router.post(
     "/{document_id}/voices/preview",
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def preview_document_voice(
     document_id: str,
@@ -372,6 +388,7 @@ async def preview_document_voice(
 @draft_router.post(
     "/preview",
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def preview_draft_voice(
     request: VoicePreviewRequest,
@@ -391,6 +408,7 @@ def _raise_voice_management_http_error(error: VoiceManagementError) -> None:
     "",
     response_model=VoiceListResponse,
     responses={code: schema for code, schema in VOICE_API_ERROR_RESPONSES.items() if code in {502, 503}},
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def list_stored_voices(
     service: Annotated[VoiceManagementService, Depends(get_voice_management_service)],
@@ -403,6 +421,18 @@ async def list_stored_voices(
         _raise_voice_management_http_error(exc)
 
 
+@draft_router.get("/registry", response_model=list[VoiceRegistryLabel])
+def list_voice_registry_labels(
+    registry: Annotated[VoiceRegistryRepository, Depends(get_voice_registry_repo)],
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> list[VoiceRegistryLabel]:
+    """Return saved display names without checking voice availability with Gemini."""
+    return [
+        VoiceRegistryLabel(voice_id=record.voice_id, display_name=record.display_name)
+        for record in registry.list(user.user_id)
+    ]
+
+
 @draft_router.get(
     "/{voice_id}/usages",
     response_model=VoiceUsageResponse,
@@ -410,7 +440,7 @@ async def list_stored_voices(
 )
 async def get_stored_voice_usages(
     voice_id: str,
-    service: Annotated[VoiceManagementService, Depends(get_voice_management_service)],
+    service: Annotated[VoiceManagementService, Depends(get_local_voice_usage_service)],
     user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> VoiceUsageResponse:
     """Return current-version document assignments that use this voice."""
@@ -424,6 +454,7 @@ async def get_stored_voice_usages(
     "/{voice_id}",
     response_model=VoiceSummary,
     responses=VOICE_API_ERROR_RESPONSES,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def get_stored_voice(
     voice_id: str,
@@ -441,6 +472,7 @@ async def get_stored_voice(
     "/{voice_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     responses={code: schema for code, schema in VOICE_API_ERROR_RESPONSES.items() if code in {404, 422, 502, 503}},
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def delete_stored_voice(
     voice_id: str,

@@ -6,6 +6,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from threading import RLock
 from time import monotonic, time
@@ -13,6 +14,8 @@ from typing import Any
 
 from narravant.db.database import TaskRepository
 from narravant.domain.tasks import TERMINAL_TASK_STATUSES, TaskStateError, TaskStatus, validate_transition
+
+TaskFailureDiagnostic = Callable[[str, str, bool, int | None], None]
 
 
 @dataclass(frozen=True)
@@ -73,10 +76,12 @@ class TaskManager:
         repository: TaskRepository,
         poll_interval_seconds: float = 0.25,
         ephemeral_events: EphemeralTaskEvents | None = None,
+        failure_diagnostic: TaskFailureDiagnostic | None = None,
     ) -> None:
         self.repository = repository
         self.poll_interval_seconds = poll_interval_seconds
         self.ephemeral_events = ephemeral_events or ephemeral_task_events
+        self.failure_diagnostic = failure_diagnostic
         self._import_completion_lock = self.ephemeral_events.completion_lock
 
     def create(self, owner_user_id: str, task_type: str, document_id: str | None, payload: dict[str, Any]) -> str:
@@ -89,16 +94,18 @@ class TaskManager:
         self._transition(task_id, TaskStatus.RUNNING)
 
     def request_cancel(self, task_id: str) -> None:
-        self._transition(task_id, TaskStatus.CANCEL_REQUESTED)
-        self.publish(
-            task_id,
-            "progress",
-            {"phase": "cancelling", "percentage": 0, "message": "キャンセルを要求しました。"},
-        )
+        event = ("progress", {"phase": "cancelling", "percentage": 0, "message": "キャンセルを要求しました。"})
+        try:
+            self._transition(task_id, TaskStatus.CANCEL_REQUESTED, event)
+        except TaskStateError:
+            # A worker can start the task between the snapshot and the write.
+            current = self.repository.get(task_id)
+            if current is None or TaskStatus(current["status"]) is not TaskStatus.RUNNING:
+                raise
+            self._transition(task_id, TaskStatus.CANCEL_REQUESTED, event)
 
     def complete(self, task_id: str, payload: dict[str, Any]) -> None:
-        self._transition(task_id, TaskStatus.COMPLETED)
-        self.publish(task_id, "completed", payload)
+        self._transition(task_id, TaskStatus.COMPLETED, ("completed", payload))
 
     def complete_import_draft(self, task_id: str, payload: dict[str, Any], ttl_seconds: int) -> bool:
         return self.complete_ephemeral_result(task_id, payload, ttl_seconds)
@@ -130,30 +137,27 @@ class TaskManager:
         if current is TaskStatus.RUNNING:
             self.complete(task_id, payload)
             return
-        if current is TaskStatus.CANCEL_REQUESTED and self.repository.transition(
-            task_id, TaskStatus.CANCEL_REQUESTED.value, TaskStatus.COMPLETED.value
+        if current is TaskStatus.CANCEL_REQUESTED and self.repository.transition_and_append_event(
+            task_id, TaskStatus.CANCEL_REQUESTED.value, TaskStatus.COMPLETED.value, "completed", payload
         ):
-            self.publish(task_id, "completed", payload)
             return
         raise TaskStateError(f"Cannot complete published task from {current}")
 
-    def fail(self, task_id: str, payload: dict[str, Any]) -> None:
-        self._transition(task_id, TaskStatus.FAILED)
-        self.publish(task_id, "error", payload)
+    def fail(self, task_id: str, payload: dict[str, Any], *, provider_status: int | None = None) -> None:
+        task_type = self._transition(task_id, TaskStatus.FAILED, ("error", payload))
+        code = payload.get("code")
+        if self.failure_diagnostic is not None and isinstance(code, str):
+            # Diagnostics are best-effort after the task state and its error event are committed.
+            with suppress(Exception):
+                self.failure_diagnostic(task_type, code, payload.get("retryable") is True, provider_status)
 
     def cancel(self, task_id: str, message: str) -> None:
-        self._transition(task_id, TaskStatus.CANCELLED)
-        self.publish(task_id, "cancelled", {"message": message})
+        self._transition(task_id, TaskStatus.CANCELLED, ("cancelled", {"message": message}))
 
     def recover_interrupted(self) -> list[str]:
-        task_ids = self.repository.fail_interrupted()
-        for task_id in task_ids:
-            self.publish(
-                task_id,
-                "error",
-                {"code": "PROCESS_RESTARTED", "message": "サーバー再起動のため処理を中断しました。", "retryable": True},
-            )
-        return task_ids
+        return self.repository.fail_interrupted(
+            {"code": "PROCESS_RESTARTED", "message": "サーバー再起動のため処理を中断しました。", "retryable": True},
+        )
 
     def publish(self, task_id: str, event_type: str, payload: dict[str, Any]) -> int:
         return self.repository.append_event(task_id, event_type, payload)
@@ -180,8 +184,8 @@ class TaskManager:
         last_activity = monotonic()
         while True:
             with self._import_completion_lock:
-                events = self.events_after(task_id, cursor)
                 task = self.repository.get(task_id)
+                events = self.events_after(task_id, cursor)
                 completed_import_without_payload = (
                     task is not None
                     and TaskStatus(task["status"]) is TaskStatus.COMPLETED
@@ -213,14 +217,21 @@ class TaskManager:
                 yield ": heartbeat\n\n"
             await asyncio.sleep(self.poll_interval_seconds)
 
-    def _transition(self, task_id: str, target: TaskStatus) -> None:
+    def _transition(
+        self, task_id: str, target: TaskStatus, event: tuple[str, dict[str, Any]] | None = None,
+    ) -> str:
         task = self.repository.get(task_id)
         if task is None:
             raise KeyError(task_id)
         current = TaskStatus(task["status"])
         validate_transition(current, target)
-        if not self.repository.transition(task_id, current.value, target.value):
+        if event is None:
+            changed = self.repository.transition(task_id, current.value, target.value)
+        else:
+            changed = self.repository.transition_and_append_event(task_id, current.value, target.value, *event)
+        if not changed:
             raise TaskStateError(f"Concurrent task state change for {task_id}")
+        return task["task_type"]
 
     @staticmethod
     def _format_event(event: PersistedTaskEvent) -> str:

@@ -60,6 +60,42 @@ class WebSocketTestSession:
         return event
 
 
+async def test_desktop_playback_uses_the_key_at_each_start_on_the_same_socket(test_setup, monkeypatch):
+    from narravant.api import playback
+
+    _, doc_id, fake_tts = test_setup
+    settings = app.state.settings
+    observed_keys = []
+
+    def build_tts(runtime_settings):
+        observed_keys.append(runtime_settings.gemini_api_key)
+        return fake_tts
+
+    monkeypatch.setattr(app.state, "desktop_mode", True, raising=False)
+    monkeypatch.setattr(app.state, "credential_update_pending", False, raising=False)
+    monkeypatch.setattr(playback, "_build_tts_client", build_tts)
+    app.state.settings = SimpleNamespace(**(vars(settings) | {"gemini_api_key": None}))
+
+    async with connect_websocket(f"/api/v1/documents/{doc_id}/playback") as socket:
+        assert observed_keys == []
+        app.state.settings = SimpleNamespace(**(vars(settings) | {"gemini_api_key": "synthetic-first"}))
+        await socket.send_json({"action": "start", "scene_number": 1})
+        event = await socket.receive_json()
+        assert event["event"] == "utterance_start"
+        assert observed_keys == ["synthetic-first"]
+
+        app.state.credential_update_pending = True
+        while event["event"] != "playback_complete":
+            assert event["event"] != "error"
+            event = await socket.receive_json()
+
+        app.state.settings = SimpleNamespace(**(vars(settings) | {"gemini_api_key": "synthetic-next"}))
+        app.state.credential_update_pending = False
+        await socket.send_json({"action": "start", "scene_number": 2})
+        assert (await socket.receive_json())["event"] == "utterance_start"
+        assert observed_keys == ["synthetic-first", "synthetic-next"]
+
+
 @asynccontextmanager
 async def connect_websocket(path: str):
     incoming: asyncio.Queue = asyncio.Queue()

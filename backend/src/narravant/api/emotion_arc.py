@@ -16,6 +16,7 @@ from narravant.api.dependencies import (
     get_settings,
     get_storage_client,
     get_task_manager,
+    require_gemini_credentials,
 )
 from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.api.schemas import (
@@ -107,7 +108,10 @@ async def get_emotion_arc_similarities(
 
 
 @router.post(
-    "/{doc_id}/emotion-arc/reanalyze", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED
+    "/{doc_id}/emotion-arc/reanalyze",
+    response_model=TaskAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def reanalyze_emotion_arc(
     doc_id: str,
@@ -159,6 +163,7 @@ async def reanalyze_emotion_arc(
     "/import/{import_task_id}/emotion-arc/reanalyze",
     response_model=TaskAcceptedResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_gemini_credentials)],
 )
 async def reanalyze_import_draft_emotion_arc(
     import_task_id: str,

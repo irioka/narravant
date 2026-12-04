@@ -848,30 +848,46 @@ class TaskRepository:
             row = conn.execute("SELECT * FROM background_tasks WHERE task_id = ?", (task_id,)).fetchone()
         return dict(row) if row else None
 
+    @staticmethod
+    def _transition(conn: sqlite3.Connection, task_id: str, expected_status: str, status: str) -> bool:
+        cursor = conn.execute(
+            "UPDATE background_tasks SET status = ?, updated_at = ? WHERE task_id = ? AND status = ?",
+            (status, now_utc_iso(), task_id, expected_status),
+        )
+        return cursor.rowcount == 1
+
     def transition(self, task_id: str, expected_status: str, status: str) -> bool:
         with self.db.session() as conn:
-            cursor = conn.execute(
-                "UPDATE background_tasks SET status = ?, updated_at = ? WHERE task_id = ? AND status = ?",
-                (status, now_utc_iso(), task_id, expected_status),
-            )
-            return cursor.rowcount == 1
+            return self._transition(conn, task_id, expected_status, status)
+
+    def transition_and_append_event(
+        self, task_id: str, expected_status: str, status: str, event_type: str, payload: dict[str, Any],
+    ) -> bool:
+        with self.db.immediate_session() as conn:
+            if not self._transition(conn, task_id, expected_status, status):
+                return False
+            self._append_event(conn, task_id, event_type, payload)
+        return True
+
+    @staticmethod
+    def _append_event(conn: sqlite3.Connection, task_id: str, event_type: str, payload: dict[str, Any]) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(event_id), 0) + 1 FROM task_events WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        next_id = int(row[0])
+        conn.execute(
+            """
+            INSERT INTO task_events (task_id, event_id, event_type, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (task_id, next_id, event_type, json.dumps(payload), now_utc_iso()),
+        )
+        return next_id
 
     def append_event(self, task_id: str, event_type: str, payload: dict[str, Any]) -> int:
-        with self.db.session() as conn:
-            next_id = int(
-                conn.execute(
-                    "SELECT COALESCE(MAX(event_id), 0) + 1 FROM task_events WHERE task_id = ?",
-                    (task_id,),
-                ).fetchone()[0]
-            )
-            conn.execute(
-                """
-                INSERT INTO task_events (task_id, event_id, event_type, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (task_id, next_id, event_type, json.dumps(payload), now_utc_iso()),
-            )
-        return next_id
+        with self.db.immediate_session() as conn:
+            return self._append_event(conn, task_id, event_type, payload)
 
     def events_after(self, task_id: str, event_id: int) -> list[dict[str, Any]]:
         with self.db.session() as conn:
@@ -880,9 +896,9 @@ class TaskRepository:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def fail_interrupted(self) -> list[str]:
-        """Mark work that cannot resume after a process restart as failed."""
-        with self.db.session() as conn:
+    def fail_interrupted(self, payload: dict[str, Any]) -> list[str]:
+        """Record interrupted work and its replayable terminal event together."""
+        with self.db.immediate_session() as conn:
             rows = conn.execute(
                 "SELECT task_id FROM background_tasks WHERE status IN ('queued', 'running', 'cancel_requested')"
             ).fetchall()
@@ -895,4 +911,6 @@ class TaskRepository:
                 """,
                 (now_utc_iso(),),
             )
+            for task_id in task_ids:
+                self._append_event(conn, task_id, "error", payload)
         return task_ids

@@ -4,13 +4,13 @@
 
 [日本語](README.ja.md)
 
-Version: **0.10.0** — see [CHANGELOG.md](CHANGELOG.md).
+Version: **0.11.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 NARRAVANT is a lightweight, local-first application that uses AI to turn novels and screenplays into [Fountain](https://fountain.io/) audiobook scripts with **narration, character dialogue, and acting directions**, then reads them aloud with Gemini TTS.
 
 NARRAVANT plans and writes novel adaptations with the original **events, character states, and foreshadowing** in view. It also automatically generates delivery instructions for **Gemini 3.8 Flash TTS's style field and inline tags**. Existing screenplays keep their story and scene order while their narration, dialogue, and delivery notation are prepared for reading.
 
-**One Gemini API key covers script generation, voice design, and speech.** After installing the app, add your key to the supplied local configuration and run it on your computer. The app uses SQLite for local storage; no GPU, local model download, or separate database server is required. Gemini API calls are billed separately.
+**One Gemini API key covers script generation, voice design, and speech.** The app uses SQLite for local storage. It runs without a GPU, a local model download, or a separate database server. Gemini API calls are billed separately.
 
 Story analysis includes a synopsis, five turning points, and an emotional arc. Background music and sound effects are not supported.
 
@@ -34,10 +34,9 @@ https://github.com/user-attachments/assets/857be910-ec02-4969-8bbf-928e0b68de57
 - **Shortened editions** — Set an estimated playback limit and optionally specify what to keep or omit when generating a shortened edition. The completion dialog shows the estimated duration or explains when it cannot be estimated.
 - **Context-aware performance review** — After import and analysis, review the completed script against the full story context and add short acting directions or inline tags where useful. Preserve spoken text, speakers, and scene order. Playback sends sustained directions through `speechMetadata.style`, supports delivery changes within a turn, and retains all 40 recommended inline tag spellings.
 - **Narrator delivery** — Enter a temporary narrator delivery beside Scene number, then start playback. Local scene directions take precedence. The setting is not saved, and its input and Clear button are disabled during playback. Character dialogue keeps its own delivery.
-- **Lightweight local setup** — One Gemini Developer API key, a local Python service, and a browser UI. SQLite stores your work locally.
 - **Story analysis** — Generate and keep a synopsis, five turning points, and an emotional arc from the uploaded work.
 - **Voice design** — Ground character voice traits in the original novel or screenplay, retaining age impressions, timbre and accent even when introductions are omitted from the generated script. Edit voice qualities and default delivery separately in English or Japanese, create a voice with Gemini, and assign it per speaker. Gemini retains stateful custom voices for one year after their last use; using a voice for TTS resets this period ([Google's guide](https://ai.google.dev/gemini-api/docs/generate-content/speech-generation)).
-- **Reusable voices** — Open Manage Voices from the title bar to inspect your voice library. Preview candidates with the current Check text before assigning them. New voices receive trait-based names that take existing names into account, and character editors show the assigned Gemini Voice name.
+- **Reusable voices** — Open Manage Voices from the toolbar to inspect your voice library. Preview candidates with the current Check text before assigning them. New voices receive trait-based names that take existing names into account, and character editors show the assigned Gemini Voice name.
 - **Playback intervals** — Adjust scene, speaker-change, and narrator-sentence pauses for the next Play. These settings last only while the document stays open.
 - **Pronunciation Dictionary** — Maintain pronunciations per document with Japanese kana, English letter spelling (`A P I`), or English respelling (`NAS-uh`). Non-Native import proposes initial entries; you can regenerate, add, edit, or delete them. Confirmed entries are always used for playback, while `{{word|pronunciation}}` takes priority for that occurrence. Changes affect only the TTS copy and do not guarantee every reading or intonation.
 - **Real-time playback** — Synthesize each utterance in script order with Gemini TTS and stream it over WebSocket. Generated audio is not stored; playback is regenerated each time.
@@ -48,18 +47,21 @@ https://github.com/user-attachments/assets/857be910-ec02-4969-8bbf-928e0b68de57
 
 - **Backend** — Python 3.12+, FastAPI, SQLite (with `sqlite-vec` for valence similarity search), Google Gemini (analysis, Voice Design, and TTS).
 - **Frontend** — React 19, TypeScript, Vite, Tailwind CSS, i18next (English / Japanese).
+- **Desktop** — Electron.
 - **Tooling** — `uv` for the backend, `npm` for the frontend, `make` targets for setup, run, test, and lint.
 
-## Prerequisites
+## Setup and Getting Started
+
+### Web version
+
+#### Prerequisites
 
 - **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/).
 - **Node.js 24** (see `.nvmrc`) and `npm`.
 - **`make`** (used by the setup and run commands below).
 - A **Google Gemini Developer API key** with billing enabled.
 
-## Setup and Getting Started
-
-### 1. Environment Configuration (.env)
+#### 1. Environment Configuration (.env)
 Copy `.env.example` to `.env` and configure the required environment variables:
 ```bash
 cp .env.example .env
@@ -73,41 +75,51 @@ For the supplied local setup, keep the other defaults and replace the `GEMINI_AP
 > **API Billing Notice**
 > Calling the Gemini APIs (screenplay analysis, custom Voice Design, and TTS speech generation) will incur billable usage on your Google Cloud / Google AI Studio account. There is no in-app cost estimator or billing UI; please monitor your usage in the Google AI Studio console.
 
-### 2. Startup (Two Processes)
+#### 2. Startup (Two Processes)
 Start the backend (FastAPI on port 8000) and frontend (Vite on port 5173) together:
 
 ```bash
 # Initialize dependencies
 make init
 
-# Start both development servers
+# Start the backend and frontend
 make run
 ```
 Open `http://localhost:5173` in your browser.
 
 To run each process separately, use `make dev-backend` (FastAPI on port 8000) and `make dev-frontend` (Vite on port 5173).
 
-### 3. Basic Usage
+### Desktop version
+
+Download from [GitHub Releases](https://github.com/irioka/narravant/releases). The packages include the runtime.
+
+- **Windows 11 x64** — Extract the entire ZIP and run `NARRAVANT.exe` from the extracted folder. The executable is unsigned, so Windows may show a SmartScreen warning on first launch.
+- **macOS (Apple silicon)** — Open the DMG and drag NARRAVANT to Applications. See the release notes for the tested macOS versions.
+
+Enter your Gemini API key in Settings. The operating system protects the key. You can open, edit, save, and export local works without a key.
+
+## Basic Usage
 
 1. **Import** a novel or screenplay (`.txt`, `.pdf`, `.fountain`, `.fdx`, or Native JSON). You can close progress and work on another document while Import runs. Return through the Import icon and choose **Open result** when ready. NARRAVANT confirms before replacing unsaved edits or stopping playback.
 2. **Review the analysis** — synopsis, five turning points, and the emotional arc. Edit and save as needed.
-3. **Design or reuse voices** — write voice traits for the narrator and each character, generate voices with Gemini, or preview and assign an existing voice. Use Manage Voices in the title bar to inspect the library.
+3. **Design or reuse voices** — write voice traits for the narrator and each character, generate voices with Gemini, or preview and assign an existing voice. Use Manage Voices in the toolbar to inspect the library.
 4. **Play** — once all speakers have voices, start real-time playback from the current paragraph using the current script and voice assignments, even before Save. The editor highlights and auto-scrolls to the spoken text.
 5. **Export / import** via Native JSON to move a work between local databases.
 
-Use **en / ja** to change the UI language.
+To change the UI language, use **en / ja** in the web version or **View → Language** in the desktop version.
 
 ## Development
 
 - `make test` — run backend (`pytest`) and frontend (`vitest`) tests.
 - `make lint` — run `ruff` (backend) and the frontend linter.
-- `make clean` — remove local virtualenv, `node_modules`, build output, and the local database.
+- `make clean` — remove the backend virtual environment and the frontend dependencies and build output.
 
 ## Project Structure
 
 ```
 backend/    FastAPI service: API, analysis/adaptation, Voice Design, TTS, local storage
 frontend/   React + Vite web client (analysis workbench, playback, bilingual UI)
+desktop/    Electron host and desktop packaging
 VERSION     Single source of truth for the release version
 ```
 

@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { ApiClientError } from '@/api/client'
 import { discardImportDraft, getImportGenerationOptions, importDocument, shortenDocument } from '@/api/documents'
 import { cancelTask, streamTaskProgress, type TaskProgressCursor } from '@/api/tasks'
+import { useDesktopCloseGuard } from '@/desktop/close'
+import { isGeminiCredentialError } from '@/i18n/errors'
 import { createImportSession, isImportTerminal, reduceImportSession, type ImportSession, type ImportSessionAction, type ImportSessionActions } from './import-session'
 
 import { ImportDialog } from './ImportDialog'
@@ -77,7 +79,8 @@ export function ImportSessionProvider({ children }: { children: ReactNode }) {
       void subscribe(operationId, accepted.task_id)
       if (state.current.cancelIntent) await sendCancel(operationId, accepted.task_id)
     } catch (error) {
-      const knownRejected = error instanceof ApiClientError && error.status >= 400 && error.status < 500
+      const knownRejected = error instanceof ApiClientError
+        && (isGeminiCredentialError(error.code) || (error.status >= 400 && error.status < 500))
       const failure = { kind: 'start' as const, code: error instanceof ApiClientError ? error.code : 'IMPORT_FAILED' }
       if (knownRejected) dispatch({ type: 'taskFailed', operationId, failure, finishedAt: Date.now() })
       else dispatch({ type: 'disconnected', operationId, failure })
@@ -200,6 +203,19 @@ export function ImportSessionProvider({ children }: { children: ReactNode }) {
     },
     acknowledgeTerminal() { if (state.current.operationId) dispatch({ type: 'acknowledge', operationId: state.current.operationId }) },
   }), [begin, dispatch, loadOptions, sendCancel, setComposer, subscribe])
+  useDesktopCloseGuard(
+    session.pendingResult ? 'importResult' : session.phase !== 'idle' && !isImportTerminal(session) ? 'importRunning' : undefined,
+    undefined,
+    async () => {
+      const current = state.current
+      if (current.pendingResult && current.operationId) return actions.discardResult(current.operationId)
+      if (current.operationId && !isImportTerminal(current) && !current.cancelIntent) {
+        dispatch({ type: 'cancelIntent', operationId: current.operationId })
+        if (current.taskId) await sendCancel(current.operationId, current.taskId)
+      }
+      return true
+    },
+  )
   return (
     <ImportContext.Provider value={{ session, actions }}>
       {children}

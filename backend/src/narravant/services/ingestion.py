@@ -62,6 +62,7 @@ from narravant.domain.import_duration import (
     GenerationReason,
 )
 from narravant.domain.tasks import TERMINAL_TASK_STATUSES, TaskStateError, TaskStatus
+from narravant.services.gemini_access import gemini_task_error
 from narravant.services.import_duration import estimate_duration, make_duration_limit
 from narravant.services.narrative_adaptation import (
     AdaptationResult,
@@ -542,8 +543,8 @@ class ImportService:
         repository: DocumentRepository,
         tasks: TaskManager,
         drafts: ImportDraftStore,
-        analyzer: DocumentAnalyzer,
-        adapter: NarrativeAdapter,
+        analyzer: DocumentAnalyzer | None,
+        adapter: NarrativeAdapter | None,
         *,
         generation_defaults: GenerationDefaults,
         shortening_max_source_characters: int,
@@ -649,6 +650,10 @@ class ImportService:
                     max_points=self.emotion_arc_max_points,
                 )
             else:
+                if self.analyzer is None:
+                    raise RuntimeError("Generation requires an analyzer")
+                if self.adapter is None and imported.extension in {".txt", ".pdf"}:
+                    raise RuntimeError("Text and PDF classification require an adaptation service")
                 deadline = monotonic() + self.processing_timeout_seconds
                 source_language: SourceLanguage = "und"
                 title = None
@@ -717,6 +722,8 @@ class ImportService:
                     over_limit = estimate.total_ms is not None and estimate.total_ms > policy.limit.max_seconds * 1000
                     needs_reconstruction = over_limit or bool(policy.instructions)
                     if needs_reconstruction:
+                        if self.adapter is None:
+                            raise RuntimeError("Reconstruction requires an adaptation service")
                         known_source_speakers = parsed_source.dialogue_character_names()
                         self._ensure_not_cancelled(task_id)
                         adaptation_result = self.adapter.adapt_script(
@@ -951,6 +958,9 @@ class ImportService:
         except ImportValidationError as exc:
             self._fail(task_id, exc.code, str(exc), retryable=False)
         except NarrativeAdaptationError as exc:
+            if failure := gemini_task_error(exc):
+                self._fail(task_id, **failure)
+                return
             context = exc.context or {}
             logger.error(
                 "Import adaptation error task_id=%s code=%s reason=%s phase=%s scene_number=%s "
@@ -1010,7 +1020,9 @@ class ImportService:
                 context={"reason": "output_language_mismatch"},
             )
         except Exception as exc:
-            if is_transient_vertex_error(exc):
+            if failure := gemini_task_error(exc):
+                self._fail(task_id, **failure)
+            elif is_transient_vertex_error(exc):
                 logger.error(
                     "Import task failed task_id=%s error_code=%s retryable=true",
                     task_id,
@@ -1019,7 +1031,9 @@ class ImportService:
                 message = (
                     VERTEX_RATE_LIMIT_MESSAGE if getattr(exc, "code", None) == 429 else VERTEX_TEMPORARY_SERVICE_MESSAGE
                 )
-                self._fail(task_id, "IMPORT_FAILED", message, retryable=True)
+                metadata = safe_vertex_error_metadata(exc)
+                self._fail(task_id, "IMPORT_FAILED", message, retryable=True,
+                           provider_status=metadata.code if metadata else None)
             else:
                 # 例外本文には原文・中間計画が含まれ得るため、安全なメタデータだけを記録する。
                 error_metadata = safe_vertex_error_metadata(exc)
@@ -1039,6 +1053,7 @@ class ImportService:
                     "IMPORT_FAILED",
                     "文書のImportまたは分析に失敗しました。",
                     retryable=False,
+                    provider_status=error_metadata.code if error_metadata else None,
                 )
 
     def _route_text_import(
@@ -1210,6 +1225,7 @@ class ImportService:
     def _fail(
         self, task_id: str, code: str, message: str, *, retryable: bool,
         context: dict[str, object] | None = None,
+        provider_status: int | None = None,
     ) -> None:
         task = self.tasks.repository.get(task_id)
         if task is not None and TaskStatus(task["status"]) is TaskStatus.COMPLETED:
@@ -1218,7 +1234,7 @@ class ImportService:
             payload = {"code": code, "message": message, "retryable": retryable}
             if context is not None:
                 payload["context"] = context
-            self.tasks.fail(task_id, payload)
+            self.tasks.fail(task_id, payload, provider_status=provider_status)
         self.drafts.discard(task_id)
 
     def _stream_reporter(self, task_id: str, phase: str, percentage: int) -> ProgressReporter:

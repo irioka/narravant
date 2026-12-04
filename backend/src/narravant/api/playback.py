@@ -17,6 +17,7 @@ from narravant.api.dependencies import (
     LOCAL_USER_EMAIL,
     LOCAL_USER_ID,
     CurrentUser,
+    gemini_credential_error,
     get_current_user,
     get_settings,
 )
@@ -155,9 +156,6 @@ async def document_playback_websocket(
 
     # WebSocket routes cannot use the HTTP `Request`-based dependency accessors,
     # so resolve connection-scoped resources directly from app.state here.
-    settings = websocket.app.state.settings
-    tts_client = _build_tts_client(settings)
-
     doc = None
     storage = None
     # 未保存の再生は、この接続の下書きだけを使い、DB・ストレージに触れない。
@@ -191,6 +189,7 @@ async def document_playback_websocket(
         narrator_style: str | None,
         pauses: dict[str, int],
         start_source_offset: int | None,
+        settings: Settings,
     ) -> None:
         nonlocal coordinator
         try:
@@ -227,7 +226,7 @@ async def document_playback_websocket(
                     allow_current_assignment=draft is None,
                 )
 
-            coordinator = TtsPlaybackCoordinator(tts_client=tts_client, **pauses)
+            coordinator = TtsPlaybackCoordinator(tts_client=_build_tts_client(settings), **pauses)
             events = buffer_window.stream(coordinator.run_stream(plan.utterances))
             async with aclosing(events):
                 async for ev in events:
@@ -300,6 +299,7 @@ async def document_playback_websocket(
                                 "scene_number": ev["scene_number"],
                                 "utterance_index": ev["utterance_index"],
                                 "message": ev["message"],
+                                **({"code": ev["code"]} if "code" in ev else {}),
                             }
                         )
                     elif ev_type == "playback_complete":
@@ -377,6 +377,18 @@ async def document_playback_websocket(
                         }
                     )
                     continue
+                settings = websocket.app.state.settings
+                credential_error = gemini_credential_error(websocket.app.state, settings)
+                if credential_error is not None:
+                    await websocket.send_json({
+                        "event": "error",
+                        "code": credential_error.code,
+                        "message": credential_error.message,
+                        "scene_number": None,
+                        "utterance_index": None,
+                    })
+                    await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+                    return
                 logger.info(
                     "Playback started buffer_window=%d buffer_seconds=%d",
                     buffer_window.max_items,
@@ -390,6 +402,7 @@ async def document_playback_websocket(
                         request.narrator_style,
                         resolve_playback_pauses(request, settings),
                         request.start_source_offset,
+                        settings,
                     )
                 )
 

@@ -102,12 +102,14 @@ def inspect_database(path: Path, schema_sql: str) -> int | None:
 
 
 @contextmanager
-def open_inspected_copy(path: Path, schema_sql: str) -> Iterator[sqlite3.Connection | None]:
+def open_inspected_copy(
+    path: Path, schema_sql: str, *, scratch_directory: Path | None = None
+) -> Iterator[sqlite3.Connection | None]:
     """Keep the accepted snapshot available to readers without opening the source for recovery."""
     with ExitStack() as snapshot:
         for attempt in range(3):
             try:
-                conn = _open_stable_copy(path, schema_sql, snapshot)
+                conn = _open_stable_copy(path, schema_sql, snapshot, scratch_directory)
                 if conn is None and attempt:
                     raise RuntimeError("SQLite library disappeared during inspection.")
                 break
@@ -160,7 +162,9 @@ def _check_wal_header(path: Path) -> None:
         raise RuntimeError("Invalid SQLite WAL header checksum.")
 
 
-def _open_stable_copy(path: Path, schema_sql: str, snapshot: ExitStack) -> sqlite3.Connection | None:
+def _open_stable_copy(
+    path: Path, schema_sql: str, snapshot: ExitStack, scratch_directory: Path | None
+) -> sqlite3.Connection | None:
     parts = {suffix: Path(str(path) + suffix) for suffix in ("", "-wal", "-journal")}
     before = {suffix: _file_state(part) for suffix, part in parts.items()}
     shm = _file_state(Path(str(path) + "-shm"))
@@ -176,7 +180,7 @@ def _open_stable_copy(path: Path, schema_sql: str, snapshot: ExitStack) -> sqlit
         uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True)) as source:
             _require_supported_version(source)
-    directory = snapshot.enter_context(TemporaryDirectory(prefix="narravant-inspect-"))
+    directory = snapshot.enter_context(TemporaryDirectory(dir=scratch_directory, prefix="narravant-inspect-"))
     copy = Path(directory) / "library.sqlite3"
     for suffix, part in parts.items():
         if before[suffix] is not None:

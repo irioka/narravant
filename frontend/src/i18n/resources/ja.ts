@@ -1,7 +1,7 @@
 export const ja = {
   common: {
     language: { label: '言語', english: '英語', japanese: '日本語', switchToEnglish: '英語に切り替える', switchToJapanese: '日本語に切り替える' },
-    actions: { add: '追加', cancel: 'キャンセル', clear: 'クリア', close: '閉じる', delete: '削除', discard: '破棄', edit: '編集', export: '書き出し', import: '取り込み', ok: 'OK', reanalyze: '再分析', remove: '削除', retry: '再試行', save: '保存', search: '検索', send: '送信', share: '共有' },
+    actions: { add: '追加', cancel: 'キャンセル', clear: 'クリア', close: '閉じる', delete: '削除', discard: '破棄', edit: '編集', export: '書き出し', import: '取り込み', ok: 'OK', reanalyze: '再分析', remove: '削除', retry: '再試行', save: '保存', search: '検索', send: '送信', settings: '設定', share: '共有' },
     loading: { page: '読み込み中…', document: '文書を読み込み中…' },
     account: { label: 'アカウント', logout: 'ログアウト' },
     app: { brand: 'NARRAVANT', markAlt: '分析レンズ付きの製本された脚本' },
@@ -10,7 +10,7 @@ export const ja = {
     search: { ariaLabel: 'タイトルで検索', placeholder: '文書タイトルで検索', valencePattern: 'Valenceパターン', sortHint: 'クリックで並べ替え、Shift+クリックで複数列を並べ替えます。' },
     table: { title: 'タイトル', owner: '所有者', shared: '共有数', savedAt: '保存日時', version: 'バージョン', valence: 'Valence', comparisonSource: '{{title}}をValence比較元にする', documentMenu: '{{title}}のメニュー' },
     list: { rename: '名前を変更', renameAria: '「{{title}}」の名前を変更', titleInputAria: '文書タイトル', saveRename: 'タイトルを保存', cancelRename: 'キャンセル', sortBy: '{{column}}で並べ替え', resizeColumn: '{{column}}列の幅を変更' },
-    states: { loadFailed: '文書一覧を読み込めませんでした。APIが起動しているか確認してください。', renameFailed: 'タイトルを変更できませんでした。最新の状態を読み込んでから再試行してください。', noMatches: '条件に一致する文書はありません。', loadingMore: '読み込み中…' },
+    states: { loadFailed: '文書一覧を読み込めませんでした。APIが起動しているか確認してください。', renameFailed: 'タイトルを変更できませんでした。もう一度お試しください。', noMatches: '条件に一致する文書はありません。', loadingMore: '読み込み中…' },
     preview: { title: '概要', loadFailed: '概要を読み込めませんでした。', select: '文書を選択して分析を表示します。', openWorkbench: '分析ワークベンチを開く' },
     delete: { title: '文書を削除しますか？', description: '「{{title}}」は完全に削除されます。' },
     toast: { deleted: '文書を削除しました。', unavailable: 'この文書は利用できなくなりました。' },
@@ -195,6 +195,7 @@ export const ja = {
     a11y: { expand: '{{label}}を開く', edit: '{{label}}を編集', view: '{{label}}を表示' },
     import: { defaultTitle: '無題のドキュメント' },
     runtime: {
+      saveConflict: '別の操作で保存済みの作品が更新されました。編集中の内容は残っています。必要なら、書き出してから作品を開き直してください。',
       reanalyzeIncompleteTitle: '再分析結果を受信できませんでした。',
       reanalyzeIncompleteMessage: '再分析の完了payloadが不完全です。',
       reanalyzeConnectionTitle: '再分析の進捗接続が切断されました。',
@@ -206,7 +207,7 @@ export const ja = {
   },
   importExport: {
     import: { begin: '脚本を取り込んで開始します。', description: '.fountain、.txt、.pdf、.fdx、またはNative JSON（.json）の脚本を取り込んで分析を開始します。', blocked: '現在の状態では取り込みを開始できません。', startFailed: '取り込みを開始できませんでした。' },
-    export: { title: '書き出し', description: '出力フォーマットを選択してください。', nativeUnavailable: '脚本本文の編集後にNative JSONを書き出すには再分析が必要です。', fountain: 'Fountain（.fountain）', native: 'Native JSON（.json）' },
+    export: { title: '書き出し', description: '出力フォーマットを選択してください。', nativeUnavailable: '脚本本文の編集後にNative JSONを書き出すには再分析が必要です。', fountain: 'Fountain（.fountain）', native: 'Native JSON（.json）', failed: 'ファイルを書き出せませんでした。' },
     progress: { importTitle: '取り込みと分析を実行中', reanalyzeTitle: '感情アークを再分析中', description: '現在の{{operation}}タスクの進捗です。', taskProgress: 'タスク進捗', startTime: '開始時刻', elapsedTime: '経過時間', receivedCharacters: 'Gemini受信文字数', cancelling: 'キャンセル中…', completed: '完了', cancelled: 'キャンセル済み' },
     phase: { pronunciation_dictionary: '発音候補を作成中…', queued: '待機中', cancelling: 'キャンセル中…', structuring: 'Native JSONを検証中…', classifying: '入力を分類中…', reading: '原稿を読み込み中…', buildingPlotGraph: '因果プロットグラフを構築中…', planning: '脚色アウトラインを計画中…', writing: 'シーンを作成中…', verifying: '整合性を検証中…', analyzing: '構造と感情アークを分析中…', completed: '完了', cancelled: 'キャンセル済み' },
   },
@@ -267,6 +268,10 @@ export const ja = {
       },
     },
     codes: {
+      GEMINI_KEY_REQUIRED: '設定で Gemini API キーを登録してください。',
+      GEMINI_KEY_UPDATING: 'Gemini API キーを更新しています。しばらくしてから再試行してください。',
+      GEMINI_KEY_INVALID: 'Gemini API キーが無効です。設定したキーを確認してください。',
+      GEMINI_UNREACHABLE: 'Gemini に接続できません。ネットワークを確認して再試行してください。',
       UNSUPPORTED_NATIVE_V1: 'Native JSON v1 は対応を終了しました。0.9.0 などの旧版で取り込み、Native JSON v2 で書き出してから、もう一度取り込んでください。',
       VALIDATION_ERROR: '入力内容を確認してください。', EMPTY_FILE: '選択したファイルは空です。', FILE_TOO_LARGE: '選択したファイルはサイズ上限を超えています。', UNSUPPORTED_MEDIA_TYPE: '.fountain、.txt、.pdf、.fdx、Native JSON（.json）のいずれかを選択してください。', INVALID_ENCODING: 'ファイルの文字コードを安全に読み取れませんでした。', MALFORMED_FDX: 'FDXファイルの形式が不正です。', MALFORMED_PDF: 'PDFファイルが不正か、読み取れません。', INVALID_NATIVE_DOCUMENT: 'このファイルは有効なNARRAVANT Native JSON文書ではありません。', PROCESS_RESTARTED: 'サーバー再起動のため処理を中断しました。もう一度実行してください。', UNAUTHENTICATED: '続行するには、もう一度ログインしてください。', AUTHENTICATION_UNAVAILABLE: '認証サービスを一時的に利用できません。時間を置いて再試行してください。', ACCOUNT_BINDING_CONFLICT: 'このアカウントは自動で関連付けできません。管理者へ問い合わせてください。', DOCUMENT_NOT_FOUND: 'この文書は利用できなくなりました。', TASK_NOT_FOUND: 'このタスクは利用できなくなりました。', NOT_FOUND: '対象が見つかりませんでした。', FORBIDDEN: 'この操作を実行する権限がありません。', CONFLICT: '別の操作でデータが変更されました。最新の内容を読み込んで再試行してください。', DOCUMENT_CONTENT_MISSING: '文書本文の正本を利用できません。管理者へ問い合わせてください。', CONTRACT_MISMATCH: 'サーバー応答が想定した契約と一致しませんでした。', VOICE_NOT_FOUND: '作成済みの声が見つかりません。', VOICE_PROVIDER_UNAVAILABLE: 'Gemini の声を確認できません。時間をおいて再試行してください。', VOICE_PROVIDER_PERMISSION_DENIED: 'Gemini Voices API の操作が許可されませんでした。', VOICE_REGISTRY_SYNC_FAILED: 'Gemini 上の声は削除されましたが、ローカル一覧を同期できませんでした。', VOICE_USAGE_UNAVAILABLE: '利用先を完全に確認できないため、声を削除できません。', VOICE_EXPIRED: 'この声の有効期限が切れています。別の声を割り当ててください。', VOICE_UNAVAILABLE: 'この声を確認できません。もう一度読み込んでください。', INTERNAL_ERROR: '内部エラーが発生しました。時間を置いて再試行してください。', IMPORT_FAILED: '取り込みまたは分析に失敗しました。ファイルを確認して再試行してください。', IMPORT_FAILED_retryable: '取り込みまたは分析で一時的なエラーが発生しました。時間を置いて同じファイルを再度取り込んでください。', REANALYSIS_FAILED: '感情アークの再分析に失敗しました。再試行してください。', SOURCE_CLASSIFICATION_INCONCLUSIVE: '入力原稿が脚本か散文かを判定できませんでした。', ADAPTATION_VERIFICATION_FAILED: '脚色結果が整合性検証を通過しませんでした。', INVALID_SCRIPT_STRUCTURE: '脚本の場面または発話の構造が不正です。', SSE_CONNECTION_FAILED: '進捗接続を開始できませんでした。', SSE_DISCONNECTED: '処理完了前に接続が切断されました。', HTTP_ERROR: 'リクエストを完了できませんでした。', DOCUMENTS_LOAD_FAILED: '文書一覧を読み込めませんでした。APIが起動しているか確認してください。', DOCUMENT_OVERVIEW_LOAD_FAILED: '概要を読み込めませんでした。', SAVE_FAILED: '変更を保存できませんでした。', DELETE_FAILED: '文書を削除できませんでした。', DISCARD_FAILED: '下書きを破棄できませんでした。', IMPORT_BLOCKED: '現在の状態では取り込みを開始できません。', REANALYSIS_RESULT_INVALID: '再分析の結果が不正です。', SHARING_SAVE_FAILED: '共有設定を保存できませんでした。再読み込みして再試行してください。', STORAGE_READ_FAILED: '保存された設定を読み込めませんでした。', STORAGE_WRITE_FAILED: '設定を保存できませんでした。',
     },

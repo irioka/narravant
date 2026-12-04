@@ -1,0 +1,26 @@
+{
+  "node": "22.23.2",
+  "electron": {
+    "version": "45.6.0",
+    "win-x64": "db3d574a51ccedc5b113002b364a9f5d89def2764dc42f9c3bbcf4fb49759ce9",
+    "mac-arm64": "991f1fd0f39a7583f5699db441b706972b9dc8a7bfebf729f0ce1de8e4f49a41"
+  },
+  "windows": {
+    "python": "3.12.10",
+    "pyinstaller": "6.19.0",
+    "pyinstaller-hooks-contrib": "2026.10",
+    "altgraph": "0.17.5",
+    "packaging": "26.3",
+    "pefile": "2024.8.26",
+    "pywin32-ctypes": "0.2.3",
+    "setuptools": "84.2.1",
+    "nsis": "3.09"
+  },
+  "macPreview": {
+    "python": "3.12.16",
+    "archiveSha256": "36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65",
+    "minimumSystemVersion": "14.0",
+    "zapp": "1.7.1",
+    "zappLinuxX64Sha256": "7ddd2945ed0ad6ac7822796a516daa3df8b4b76fdfa3dc1ad17d7f610796d7ef"
+  }
+}

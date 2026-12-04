@@ -15,6 +15,7 @@ from narravant.api.voice_schemas import (
 from narravant.db.database import DocumentRepository
 from narravant.db.voice_names import VoiceNameRepository
 from narravant.db.voice_registry import VoiceRegistryRepository
+from narravant.services.gemini_access import GeminiAccessFailure
 from narravant.services.voice_design import VoiceDesignClient, VoiceDesignError
 from narravant.services.voice_models import (
     ProviderVoice,
@@ -41,11 +42,14 @@ _EXPIRING_SOON = timedelta(days=30)
 class VoiceManagementError(Exception):
     """Safe, typed error that the voice API can translate to an HTTP response."""
 
-    def __init__(self, code: str, status_code: int, message: str) -> None:
+    def __init__(
+        self, code: str, status_code: int, message: str, *, access_failure: GeminiAccessFailure | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
         self.message = message
+        self.access_failure = access_failure
 
 
 class VoiceManagementService:
@@ -53,7 +57,7 @@ class VoiceManagementService:
 
     def __init__(
         self,
-        provider: VoiceDesignClient,
+        provider: VoiceDesignClient | None,
         registry: VoiceRegistryRepository,
         documents: DocumentRepository,
         storage: ScriptStorageClient,
@@ -61,12 +65,18 @@ class VoiceManagementService:
         local_owner_id: str,
         owner_locks: dict[str, asyncio.Lock] | None = None,
     ) -> None:
-        self.provider = provider
+        self._provider = provider
         self.registry = registry
         self.documents = documents
         self.storage = storage
         self.local_owner_id = local_owner_id
         self.owner_locks = owner_locks if owner_locks is not None else {}
+
+    @property
+    def provider(self) -> VoiceDesignClient:
+        if self._provider is None:
+            raise RuntimeError("This voice operation requires provider access")
+        return self._provider
 
     def _lock(self, owner_user_id: str) -> asyncio.Lock:
         return self.owner_locks.setdefault(owner_user_id, asyncio.Lock())
@@ -636,6 +646,12 @@ class VoiceManagementService:
     def _provider_error(self, error: VoiceDesignError, *, deleting: bool = False) -> VoiceManagementError:
         if self._is_not_found(error):
             return VoiceManagementError("VOICE_NOT_FOUND", 404, "作成済みの声が見つかりません。")
+        if error.reason == "credentials":
+            failure = GeminiAccessFailure.INVALID_KEY
+            return VoiceManagementError(failure.value, 502, failure.message, access_failure=failure)
+        if error.provider_code == "NETWORK_ERROR":
+            failure = GeminiAccessFailure.UNREACHABLE
+            return VoiceManagementError(failure.value, 503, failure.message, access_failure=failure)
         if error.provider_status == 403 or error.provider_code in {"PERMISSION_DENIED", "FORBIDDEN"}:
             return VoiceManagementError(
                 "VOICE_PROVIDER_PERMISSION_DENIED",
@@ -643,7 +659,6 @@ class VoiceManagementService:
                 "Gemini Voices API の操作が許可されませんでした。",
             )
         if error.provider_status in {502, 503, 504} or error.provider_code in {
-            "NETWORK_ERROR",
             "UNAVAILABLE",
             "DEADLINE_EXCEEDED",
         }:

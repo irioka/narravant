@@ -18,6 +18,7 @@ from google.genai._gaos import errors as gaos_errors
 from google.genai._gaos.lib import compat_errors
 
 from narravant.core.settings import Settings
+from narravant.services.gemini_access import rejected_gemini_key
 from narravant.services.voice_design_errors import (
     VoiceDesignFailureReason,
     classify_voice_design_failure,
@@ -225,6 +226,8 @@ def _sdk_error_code(exc: compat_errors.APIError) -> str | None:
             return code
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
+        if rejected_gemini_key(exc.status_code, body):
+            return "API_KEY_INVALID"
         error = body.get("error")
         if isinstance(error, dict):
             code = error.get("status")
@@ -553,6 +556,8 @@ def _provider_error_code(response: httpx.Response) -> str | None:
         payload = response.json()
     except ValueError:
         return None
+    if rejected_gemini_key(response.status_code, payload):
+        return "API_KEY_INVALID"
     if not isinstance(payload, dict):
         return None
     error = payload.get("error")

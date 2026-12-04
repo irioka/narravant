@@ -8,6 +8,7 @@ import {
   deleteDocument,
   discardImportDraft,
   getDocument,
+  getVersion,
   getVersions,
   getImportGenerationOptions,
   importDocument,
@@ -23,11 +24,12 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { createLocaleRuntime, LocaleProvider } from '@/i18n/LocaleProvider'
 import { AnalysisPage } from './AnalysisPage'
 import { ImportSessionProvider } from './ImportSessionProvider'
+import { VoiceLibraryProvider } from './VoiceLibraryProvider'
 
 import { durationAssumptions, startImportFromDialog, testImportOptions } from './import-test-helpers'
 vi.mock('@/api/documents', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/documents')>(),
-  deleteDocument: vi.fn(), discardImportDraft: vi.fn(), getDocument: vi.fn(), getVersions: vi.fn(),
+  deleteDocument: vi.fn(), discardImportDraft: vi.fn(), getDocument: vi.fn(), getVersion: vi.fn(), getVersions: vi.fn(),
   getImportGenerationOptions: vi.fn(), importDocument: vi.fn(), reanalyzeImportDraftEmotionArc: vi.fn(), saveImportDraft: vi.fn(), shortenDocument: vi.fn(), updateDocument: vi.fn(),
 }))
 vi.mock('@/api/tasks', () => ({ streamTaskProgress: vi.fn(), cancelTask: vi.fn() }))
@@ -41,9 +43,10 @@ vi.mock('./DocumentList', async () => {
   }
 })
 vi.mock('./AnalysisTabsPanel', () => ({
-  AnalysisTabsPanel: ({ onReanalyze }: { onReanalyze?: () => void }) => onReanalyze
-    ? <button onClick={onReanalyze}>Open Emotional Arc reanalysis</button>
-    : null,
+  AnalysisTabsPanel: ({ onReanalyze, onSelectVersion }: { onReanalyze?: () => void; onSelectVersion: (version: number) => void }) => <>
+    {onReanalyze && <button onClick={onReanalyze}>Open Emotional Arc reanalysis</button>}
+    <button type="button" onClick={() => onSelectVersion(1)}>Open version 1</button>
+  </>,
 }))
 vi.mock('@/components/NarravantHeader', () => ({
   NarravantHeader: ({ actions }: { actions: ReactNode }) => <TooltipProvider><header>{actions}</header></TooltipProvider>,
@@ -107,10 +110,10 @@ function renderPage(path: string) {
     <QueryClientProvider client={client}><TooltipProvider>
       <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}>
         <MemoryRouter initialEntries={[path]}>
-          <ImportSessionProvider><Routes>
+          <VoiceLibraryProvider><ImportSessionProvider><Routes>
             <Route path="/analysis/new" element={<AnalysisPage />} />
             <Route path="/analysis/:documentId" element={<AnalysisPage />} />
-          </Routes></ImportSessionProvider>
+          </Routes></ImportSessionProvider></VoiceLibraryProvider>
         </MemoryRouter>
       </LocaleProvider>
     </TooltipProvider></QueryClientProvider>,
@@ -131,6 +134,136 @@ beforeEach(() => {
 })
 
 beforeEach(() => vi.mocked(getImportGenerationOptions).mockResolvedValue(testImportOptions))
+
+it('keeps desktop toolbar actions visible and opens the same dialogs as the native menu', async () => {
+  const setDocumentMenu = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('narravantDesktop', { setDocumentMenu })
+  const labels = ['短縮版を生成', '書き出し', '削除']
+  try {
+    const empty = renderPage('/analysis/new')
+    for (const name of labels) expect(screen.getByRole('button', { name })).toBeDisabled()
+    expect(setDocumentMenu).toHaveBeenLastCalledWith({ save: false, shorten: false, exportable: false, removable: false })
+    empty.unmount()
+    empty.client.clear()
+
+    const active = renderPage('/analysis/existing-document')
+    await screen.findByRole('textbox', { name: '脚本本文' })
+    for (const name of labels) expect(screen.getByRole('button', { name })).toBeEnabled()
+    expect(setDocumentMenu).toHaveBeenLastCalledWith({ save: false, shorten: true, exportable: true, removable: true })
+
+    fireEvent.click(screen.getByRole('button', { name: '短縮版を生成' }))
+    expect(await screen.findByRole('dialog', { name: '短縮版を生成' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'キャンセル' }))
+
+    fireEvent.click(screen.getByRole('button', { name: '書き出し' }))
+    expect(await screen.findByRole('dialog', { name: '書き出し' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
+
+    fireEvent.click(screen.getByRole('button', { name: '削除' }))
+    expect(await screen.findByRole('alertdialog', { name: '文書を削除しますか？' })).toBeVisible()
+    expect(deleteDocument).not.toHaveBeenCalled()
+    active.client.clear()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('exports a saved title change on the same version while retaining unsaved text', async () => {
+  const exportDocument = vi.fn().mockResolvedValue('saved')
+  vi.stubGlobal('narravantDesktop', { exportDocument })
+  try {
+    const { client } = renderPage('/analysis/existing-document')
+    const editor = await screen.findByRole('textbox', { name: '脚本本文' })
+    const draftText = savedDocument.source_fountain + '\nUnsaved synthetic sentence.'
+    fireEvent.change(editor, { target: { value: draftText } })
+    act(() => {
+      client.setQueryData(['document', savedDocument.document_id], {
+        ...savedDocument, title: 'Renamed title', expected_version: savedDocument.expected_version + 1,
+      })
+    })
+    expect(editor).toHaveValue(draftText)
+    fireEvent.click(screen.getByRole('button', { name: '書き出し' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Fountain（.fountain）' }))
+    await waitFor(() => expect(exportDocument).toHaveBeenCalledExactlyOnceWith('Renamed_title.fountain', 'fountain', draftText))
+    client.clear()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('keeps a newer rename when an earlier body save response arrives last', async () => {
+  let finishSave!: (saved: DocumentDetail) => void
+  vi.mocked(updateDocument).mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+  const { client } = renderPage('/analysis/existing-document')
+  const editor = await screen.findByRole('textbox', { name: '脚本本文' })
+  const draftText = savedDocument.source_fountain + '\nSaved synthetic sentence.'
+  fireEvent.change(editor, { target: { value: draftText } })
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(updateDocument).toHaveBeenCalledTimes(1))
+  const earlierSave = {
+    ...savedDocument, source_fountain: draftText, version_id: 2, current_version_id: 2, expected_version: 2,
+  }
+  const laterRename = { ...earlierSave, title: 'Renamed after save', expected_version: 3 }
+  const key = ['document', savedDocument.document_id]
+  await act(async () => {
+    client.setQueryData(key, laterRename)
+    finishSave(earlierSave)
+  })
+  expect(client.getQueryData(key)).toEqual(laterRename)
+  expect(editor).toHaveValue(draftText)
+  client.clear()
+})
+
+it('preserves an unsaved draft and its revision when a rename refresh brings a different content version', async () => {
+  const { client } = renderPage('/analysis/existing-document')
+  const editor = await screen.findByRole('textbox', { name: '脚本本文' })
+  const draftText = savedDocument.source_fountain + '\nKeep this unsaved draft.'
+  fireEvent.change(editor, { target: { value: draftText } })
+  await act(async () => {
+    client.setQueryData(['document', savedDocument.document_id], {
+      ...savedDocument, title: 'Current saved title', expected_version: 3, current_version_id: 2, version_id: 2,
+      source_fountain: 'Title: Current saved title\n\nINT. OTHER ROOM - DAY #1#\n\nNewer saved body.',
+    })
+  })
+  expect(editor).toHaveValue(draftText)
+  vi.mocked(updateDocument).mockRejectedValueOnce(Object.assign(new Error('Synthetic conflict'), { status: 409 }))
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(updateDocument).toHaveBeenCalledWith(savedDocument.document_id, expect.objectContaining({
+    expected_version: 1, base_version_id: 1, fountain_text: draftText,
+  })))
+  expect(editor).toHaveValue(draftText)
+  client.clear()
+})
+
+it('does not advance the revision of a historical draft if its current version changes elsewhere', async () => {
+  const historical = {
+    ...savedDocument, current_version_id: 2, expected_version: 2,
+    source_fountain: savedDocument.source_fountain + '\nHistorical synthetic sentence.',
+  }
+  vi.mocked(getDocument).mockResolvedValueOnce({ ...savedDocument, version_id: 2, current_version_id: 2, expected_version: 2 })
+  vi.mocked(getVersion).mockResolvedValueOnce(historical)
+  const { client } = renderPage('/analysis/existing-document')
+  await screen.findByRole('textbox', { name: '脚本本文' })
+  fireEvent.click(screen.getByRole('button', { name: 'Open version 1' }))
+  await waitFor(() => expect(getVersion).toHaveBeenCalledWith(savedDocument.document_id, 1))
+  const editor = await screen.findByRole('textbox', { name: '脚本本文' })
+  await waitFor(() => expect(editor).toHaveValue(historical.source_fountain))
+  const draftText = historical.source_fountain + '\nKeep this historical draft.'
+  fireEvent.change(editor, { target: { value: draftText } })
+  await act(async () => {
+    client.setQueryData(['document', savedDocument.document_id, 'version', 1], {
+      ...historical, current_version_id: 3, expected_version: 4,
+    })
+    // Wait for the query observer to deliver the refreshed history entry before saving.
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+  })
+  vi.mocked(updateDocument).mockRejectedValueOnce(Object.assign(new Error('Synthetic conflict'), { status: 409 }))
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(updateDocument).toHaveBeenCalledWith(savedDocument.document_id, expect.objectContaining({
+    expected_version: 2, base_version_id: 1, fountain_text: draftText,
+  })))
+  client.clear()
+})
 
 describe('Import後、Save前の操作', () => {
   it('Import完了が表示中の未保存編集を上書きしない', async () => {

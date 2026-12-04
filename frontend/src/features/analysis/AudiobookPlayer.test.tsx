@@ -747,6 +747,24 @@ describe('AudiobookPlayer', () => {
       start_utterance_index: 2,
     })
   })
+  it('localizes the missing desktop API key and opens settings from the playback error', async () => {
+    const openSettings = vi.fn().mockResolvedValue(true)
+    window.narravantDesktop = { openSettings, exportDocument: vi.fn(), onCloseRequest: vi.fn() }
+    try {
+      renderPlayer({ documentId: 'offline', isPlaying: false, onPlayingChange: vi.fn(), scenes })
+      fireEvent.click(screen.getByRole('button', { name: '再生開始' }))
+      await waitFor(() => expect(MockWebSocket.instances[0]?.sentMessages).toHaveLength(1))
+      act(() => MockWebSocket.instances[0].emitMessage({
+        event: 'error', code: 'GEMINI_KEY_REQUIRED', message: 'Backend message', scene_number: null, utterance_index: null,
+      }))
+      expect(await screen.findByText('設定で Gemini API キーを登録してください。')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '失敗位置から再試行' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '設定' }))
+      expect(openSettings).toHaveBeenCalledOnce()
+    } finally {
+      delete window.narravantDesktop
+    }
+  })
   it('音声の実際の終了後だけ消費ACKを送り、重複終了では送らない', async () => {
     renderPlayer({ documentId: 'ack', isPlaying: false, onPlayingChange: vi.fn(), scenes })
     fireEvent.click(screen.getByRole('button', { name: '再生開始' }))

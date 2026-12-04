@@ -1,0 +1,6 @@
+{
+  "maxFileBytes": 1048576,
+  "fileCount": 4,
+  "retentionDays": 14,
+  "level": "INFO"
+}

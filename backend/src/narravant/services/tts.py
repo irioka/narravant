@@ -17,6 +17,7 @@ import httpx
 from narravant.core.gemini_safety import DEFAULT_SAFETY_THRESHOLD, gemini_safety_settings
 from narravant.core.playback_timing import PlaybackTimingCursor
 from narravant.core.settings import Settings
+from narravant.services.gemini_access import GeminiAccessFailure, rejected_gemini_key
 from narravant.services.playback import PlannedUtterance
 from narravant.services.pronunciation import prepare_pronunciation_segment
 from narravant.services.speech_segments import (
@@ -52,9 +53,29 @@ def _extract_audio_chunks(sse_data_payload: str) -> Iterator[bytes]:
 class TtsError(Exception):
     """Exception raised when speech synthesis fails."""
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, access_failure: GeminiAccessFailure | None = None,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.access_failure = access_failure
+
+
+async def _rejected_tts_key(response: httpx.Response) -> bool:
+    if response.status_code == 401:
+        return True
+    if response.status_code not in {400, 403}:
+        return False
+    body = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=4096):
+        body.extend(chunk)
+        if len(body) > 16_384:
+            return False
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError):
+        return False
+    return rejected_gemini_key(response.status_code, payload)
 
 
 class TtsClient(Protocol):
@@ -176,12 +197,14 @@ class GeminiTtsClient:
             try:
                 async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
                     async with client.stream(
-                        "POST", url, params={"key": self._api_key, "alt": "sse"}, json=body
+                        "POST", url, params={"alt": "sse"}, headers={"x-goog-api-key": self._api_key}, json=body
                     ) as response:
                         if response.status_code != 200:
-                            detail = (await response.aread()).decode("utf-8", "replace")
+                            if await _rejected_tts_key(response):
+                                failure = GeminiAccessFailure.INVALID_KEY
+                                raise TtsError(failure.message, access_failure=failure)
                             raise TtsError(
-                                f"Gemini TTS failed ({response.status_code}): {detail[:500]}",
+                                f"Gemini TTS failed ({response.status_code})",
                                 retryable=response.status_code in TRANSIENT_TTS_STATUS_CODES,
                             )
                         async for line in response.aiter_lines():
@@ -198,14 +221,16 @@ class GeminiTtsClient:
                 if not exc.retryable or received_audio or attempt >= self._max_attempts:
                     raise
                 last_error = exc
-            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            except (httpx.TimeoutException, httpx.ConnectError):
+                failure = GeminiAccessFailure.UNREACHABLE
                 if received_audio or attempt >= self._max_attempts:
-                    raise TtsError(f"Network error calling Gemini TTS: {exc}") from exc
-                last_error = TtsError(f"Network error calling Gemini TTS: {exc}", retryable=True)
-            except httpx.RequestError as exc:
-                raise TtsError(f"Network error calling Gemini TTS: {exc}") from exc
-            except Exception as exc:
-                raise TtsError(f"Gemini TTS streaming failed: {exc}") from exc
+                    raise TtsError(failure.message, access_failure=failure) from None
+                last_error = TtsError(failure.message, retryable=True, access_failure=failure)
+            except httpx.RequestError:
+                failure = GeminiAccessFailure.UNREACHABLE
+                raise TtsError(failure.message, access_failure=failure) from None
+            except Exception:
+                raise TtsError("Gemini TTS streaming failed") from None
 
             logger.warning(
                 "Transient Gemini TTS failure; retrying attempt=%d/%d",
@@ -392,11 +417,13 @@ class TtsPlaybackCoordinator:
                 self._stopped = True
                 return
             except Exception as exc:
+                failure = exc.access_failure if isinstance(exc, TtsError) else None
                 yield {
                     "type": "error",
                     "scene_number": utterance.scene_number,
                     "utterance_index": utterance.utterance_index,
                     "message": str(exc),
+                    **({"code": failure.value} if failure else {}),
                 }
                 return
 

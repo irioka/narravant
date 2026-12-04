@@ -9,6 +9,7 @@ from narravant.core.fountain import FountainParser
 from narravant.core.valence_vector import default_valence_vectorizer
 from narravant.db.database import DocumentRepository
 from narravant.domain.tasks import TaskStatus
+from narravant.services.gemini_access import gemini_task_error
 from narravant.services.ingestion import (
     DocumentAnalyzer,
     ImportDraft,
@@ -145,10 +146,11 @@ class ImportDraftReanalysisService:
                     "retryable": True,
                 },
             )
-        except Exception:
+        except Exception as exc:
             self.tasks.fail(
                 task_id,
-                {"code": "REANALYSIS_FAILED", "message": "Valenceの再分析に失敗しました。", "retryable": True},
+                gemini_task_error(exc)
+                or {"code": "REANALYSIS_FAILED", "message": "Valenceの再分析に失敗しました。", "retryable": True},
             )
 
     def _get_active_draft(self, import_task_id: str, owner_user_id: str, payload: dict[str, Any]) -> ImportDraft:
@@ -311,10 +313,11 @@ class ReanalysisService:
                     "retryable": True,
                 },
             )
-        except Exception:
+        except Exception as exc:
             self.tasks.fail(
                 task_id,
-                {"code": "REANALYSIS_FAILED", "message": "Valenceの再分析に失敗しました。", "retryable": True},
+                gemini_task_error(exc)
+                or {"code": "REANALYSIS_FAILED", "message": "Valenceの再分析に失敗しました。", "retryable": True},
             )
 
     def _cancel_requested(self, task_id: str) -> bool:

@@ -7,7 +7,7 @@ import type { PlaybackPauseOverrides } from '@/api/playback'
 import type { DocumentDetail, Scene } from '@/api/contracts'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { localizeUiError, type KnownErrorCode } from '@/i18n/errors'
+import { isGeminiAccessError, localizeUiError } from '@/i18n/errors'
 import { base64ToUint8Array, pcm16ToAudioBuffer } from './audio-decoder'
 import { type PlaybackStartPosition } from './fountain-scenes'
 
@@ -61,6 +61,7 @@ export function AudiobookPlayer({
   stopSignal,
 }: AudiobookPlayerProps) {
   const { t } = useTranslation(['analysis'])
+  const { t: tCommon } = useTranslation('common')
   const { t: tErrors } = useTranslation('errors')
   const [status, setStatus] = useState<PlaybackStatus>('idle')
   const [pauseSetting, setPauseSetting] = useState<{ documentId: string; value?: PlaybackPauseOverrides }>({ documentId })
@@ -71,7 +72,7 @@ export function AudiobookPlayer({
   const narratorStyle = deliverySetting.documentId === documentId ? deliverySetting.value : ''
   const deliveryTooLong = Array.from(narratorStyle).length > 500
   const playbackActive = isPlaying || status === 'generating' || status === 'playing'
-  const [errorMessage, setErrorMessage] = useState<string>()
+  const [playbackError, setPlaybackError] = useState<{ message: string; code?: string }>()
   const [failedPosition, setFailedPosition] = useState<{ scene: number; utterance: number; sourceOffset?: number }>()
   const [currentSpeaker, setCurrentSpeaker] = useState<string>()
   const [currentSceneNumber, setCurrentSceneNumber] = useState<number>()
@@ -189,7 +190,7 @@ export function AudiobookPlayer({
     wsRef.current = null
     stopAudio()
     setStatus('error')
-    setErrorMessage(message)
+    setPlaybackError({ message })
     if (resume) {
       setFailedPosition({ scene: resume.sceneNumber, utterance: resume.utteranceIndex, sourceOffset: resume.sourceOffset })
     }
@@ -313,7 +314,7 @@ export function AudiobookPlayer({
     stopAudio()
     // ボタン操作中に出力を起動する。音声の到着まで待つと再生制限に掛かる場合がある。
     getAudioContext()
-    setErrorMessage(undefined)
+    setPlaybackError(undefined)
     setFailedPosition(undefined)
     setStatus('generating')
     onPlayingChange(true)
@@ -462,11 +463,12 @@ export function AudiobookPlayer({
           terminalReceived = true
           stopAudio()
           setStatus('error')
-          const errorMessage = typeof msg.code === 'string' && msg.code.startsWith('VOICE_')
-            ? localizeUiError(tErrors, { code: msg.code as KnownErrorCode }).message
+          const code = typeof msg.code === 'string' ? msg.code : undefined
+          const message = code && (code.startsWith('VOICE_') || isGeminiAccessError(code))
+            ? localizeUiError(tErrors, { code }).message
             : msg.code === 'pronunciation_preflight_failed' ? t('analysis:dictionary.preflightFailed') : msg.message || t('analysis:player.genericError')
-          setErrorMessage(errorMessage)
-          if (msg.scene_number !== undefined && msg.utterance_index !== undefined) {
+          setPlaybackError({ message, code })
+          if (typeof msg.scene_number === 'number' && typeof msg.utterance_index === 'number') {
             setFailedPosition({
               scene: Number(msg.scene_number),
               utterance: Number(msg.utterance_index),
@@ -691,15 +693,20 @@ export function AudiobookPlayer({
         </div>
       )}
 
-      {status === 'error' && errorMessage && (
+      {status === 'error' && playbackError && (
         <div className="mt-1 flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-xs text-destructive">
           <AlertCircle className="mt-0.5 size-4 shrink-0" />
           <div className="text-xs leading-5">
-            {errorMessage}
+            <p role="alert">{playbackError.message}</p>
             {failedPosition && (
               <span className="ml-1 font-mono text-[11px]">
                 {t('analysis:player.failedPosition', { scene: failedPosition.scene, utterance: failedPosition.utterance + 1 })}
               </span>
+            )}
+            {playbackError.code === 'GEMINI_KEY_REQUIRED' && window.narravantDesktop && (
+              <Button className="mt-1" onClick={() => { void window.narravantDesktop?.openSettings() }} size="xs" variant="outline">
+                {tCommon('actions.settings')}
+              </Button>
             )}
           </div>
         </div>

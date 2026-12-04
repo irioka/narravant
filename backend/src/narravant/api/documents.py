@@ -16,11 +16,13 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
 from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from narravant.api.authorization import (
     authorize_document_read,
@@ -29,14 +31,15 @@ from narravant.api.authorization import (
 )
 from narravant.api.dependencies import (
     CurrentUser,
+    ImportGenerationClients,
     get_current_user,
-    get_document_analyzer,
     get_document_repo,
     get_import_draft_store,
-    get_narrative_adaptation_service,
+    get_import_generation_clients,
     get_settings,
     get_storage_client,
     get_task_manager,
+    require_gemini_credentials,
 )
 from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.api.schemas import (
@@ -101,9 +104,9 @@ def _import_service(
     repo: DocumentRepository,
     manager: TaskManager,
     drafts: ImportDraftStore,
-    analyzer: DocumentAnalyzer,
-    adapter: NarrativeAdapter,
     settings: Settings,
+    analyzer: DocumentAnalyzer | None = None,
+    adapter: NarrativeAdapter | None = None,
 ) -> ImportService:
     from narravant.services.performance_review import PerformanceReviewConfig, PerformanceReviewService
 
@@ -133,7 +136,7 @@ def _import_service(
                 window_max_characters=settings.gemini_performance_context_window_max_characters,
                 parallel_scenes=2,
             ),
-        ),
+        ) if analyzer is not None else None,
     )
 
 
@@ -214,7 +217,20 @@ def _duration_form_value(raw: str) -> int:
         raise ApiError(422, ApiErrorCode.VALIDATION_ERROR, "時間は1〜1440の整数で入力してください。") from None
 
 
-@router.post("/import", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
+async def _require_generated_import_credentials(request: Request) -> None:
+    if not getattr(request.app.state, "desktop_mode", False):
+        return
+    upload = (await request.form()).get("file")
+    if isinstance(upload, StarletteUploadFile) and Path(upload.filename or "").suffix.lower() != ".json":
+        await require_gemini_credentials(request)
+
+
+@router.post(
+    "/import",
+    response_model=TaskAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(_require_generated_import_credentials)],
+)
 async def import_document(
     file: Annotated[
         UploadFile,
@@ -232,8 +248,7 @@ async def import_document(
     repo: Annotated[DocumentRepository, Depends(get_document_repo)],
     manager: Annotated[TaskManager, Depends(get_task_manager)],
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
-    analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
-    adapter: Annotated[NarrativeAdapter, Depends(get_narrative_adaptation_service)],
+    generation_clients: Annotated[ImportGenerationClients, Depends(get_import_generation_clients)],
     max_duration_minutes: Annotated[str | None, Form()] = None,
     instructions: Annotated[str, Form(description="Optional story preferences for non-Native imports.")] = "",
 ) -> TaskAcceptedResponse:
@@ -250,14 +265,23 @@ async def import_document(
     except ImportValidationError as exc:
         raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
     imported, content = await _read_import_upload(file, settings)
-    service = _import_service(repo, manager, drafts, analyzer, adapter, settings)
+    if imported.extension == ".json":
+        service = _import_service(repo, manager, drafts, settings)
+    else:
+        analyzer, adapter = generation_clients()
+        service = _import_service(repo, manager, drafts, settings, analyzer, adapter)
     policy = GenerationPolicy("import", make_duration_limit(minutes, service.generation_defaults.profile), instructions)
     task_id = service.start(user.user_id, imported)
     background_tasks.add_task(service.run, task_id, content, options=GenerationOptions(policy))
     return TaskAcceptedResponse(task_id=task_id, task_type="document_import")
 
 
-@router.post("/shorten", response_model=TaskAcceptedResponse, status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/shorten",
+    response_model=TaskAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_gemini_credentials)],
+)
 async def shorten_document(
     file: Annotated[UploadFile, File(description="Current script as UTF-8 Fountain.")],
     source_title: Annotated[str, Form()],
@@ -268,8 +292,7 @@ async def shorten_document(
     repo: Annotated[DocumentRepository, Depends(get_document_repo)],
     manager: Annotated[TaskManager, Depends(get_task_manager)],
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
-    analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
-    adapter: Annotated[NarrativeAdapter, Depends(get_narrative_adaptation_service)],
+    generation_clients: Annotated[ImportGenerationClients, Depends(get_import_generation_clients)],
     instructions: Annotated[str, Form()] = "",
 ) -> TaskAcceptedResponse:
     minutes = _duration_form_value(target_duration_minutes)
@@ -279,7 +302,8 @@ async def shorten_document(
     except ImportValidationError as exc:
         raise ApiError(exc.status_code, ApiErrorCode(exc.code), str(exc)) from exc
     imported, content = await _read_import_upload(file, settings, shortening=True)
-    service = _import_service(repo, manager, drafts, analyzer, adapter, settings)
+    analyzer, adapter = generation_clients()
+    service = _import_service(repo, manager, drafts, settings, analyzer, adapter)
     policy = GenerationPolicy(
         "shorten",
         make_duration_limit(minutes, service.generation_defaults.profile),
@@ -297,13 +321,11 @@ async def save_import_draft(
     repo: Annotated[DocumentRepository, Depends(get_document_repo)],
     manager: Annotated[TaskManager, Depends(get_task_manager)],
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
-    analyzer: Annotated[DocumentAnalyzer, Depends(get_document_analyzer)],
-    adapter: Annotated[NarrativeAdapter, Depends(get_narrative_adaptation_service)],
     settings: Annotated[Settings, Depends(get_settings)],
     user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> ImportSaveResponse:
     """Atomically publish the current client-side Import draft selected by Save."""
-    service = _import_service(repo, manager, drafts, analyzer, adapter, settings)
+    service = _import_service(repo, manager, drafts, settings)
     try:
         document_id, version_id, expected_version = service.save(task_id, user.user_id, payload)
     except OptimisticLockError as exc:

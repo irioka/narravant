@@ -7,8 +7,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLocaleRuntime, LocaleProvider } from '@/i18n/LocaleProvider'
 import { NarravantHeader } from './NarravantHeader'
 
-vi.mock('@/api/voices', () => ({ listVoices: vi.fn().mockResolvedValue({ voices: [], complete: true }) }))
-afterEach(cleanup)
+vi.mock('@/api/voices', () => ({
+  listVoices: vi.fn().mockResolvedValue({ voices: [], complete: true }),
+  listVoiceRegistryLabels: vi.fn().mockResolvedValue([]),
+}))
+afterEach(() => {
+  cleanup()
+  delete window.narravantDesktop
+})
 
 describe('NarravantHeader', () => {
   it('shows the canonical application version beside the brand and keeps actions on the left', () => {
@@ -39,4 +45,19 @@ describe('NarravantHeader', () => {
     fireEvent.click(screen.getByRole('button', { name: '閉じる' }))
     await waitFor(() => expect(trigger).toHaveFocus())
   })
+
+  it('keeps Import, Manage Voices and Settings in the desktop toolbar without the language control', () => {
+    const openSettings = vi.fn().mockResolvedValue(undefined)
+    window.narravantDesktop = { openSettings, exportDocument: vi.fn(), onCloseRequest: vi.fn() }
+    render(<LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'en' })}><VoiceLibraryProvider>
+      <NarravantHeader actions={<button type="button">Import</button>} />
+    </VoiceLibraryProvider></LocaleProvider>)
+
+    expect(screen.getByRole('button', { name: 'Import' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Manage Voices' })).toBeEnabled()
+    expect(screen.queryByRole('group', { name: 'Language' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    expect(openSettings).toHaveBeenCalledOnce()
+  })
+
 })

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -26,6 +28,25 @@ from narravant.domain.import_duration import MAX_DURATION_MINUTES
 
 class SettingsError(RuntimeError):
     """Raised when a required startup setting is missing or invalid."""
+
+
+class DesktopConfigError(SettingsError):
+    """A user configuration error with diagnostics safe to display."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        setting: str | None = None,
+        position: tuple[int, int] | None = None,
+    ) -> None:
+        self.setting = setting
+        self.line, self.column = position or (None, None)
+        if setting:
+            message = f"{message} ({setting})"
+        if position:
+            message = f"{message} at line {self.line}, column {self.column}"
+        super().__init__(message)
 
 
 LOG_LEVEL_NAMES = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
@@ -68,6 +89,179 @@ _PROCESS_SETTING_PATHS = {
     "verification_max_output_tokens": ("operation_settings", "verify_scene", "max_output_tokens"),
     "verification_max_attempts": ("operation_settings", "verify_scene", "max_attempts"),
 }
+
+
+class _DesktopConfigMapping(dict[str, Any]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.locations: dict[str, tuple[int, int]] = {}
+
+
+class _DesktopYamlLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_desktop_mapping(loader: _DesktopYamlLoader, node: yaml.MappingNode) -> Iterator[_DesktopConfigMapping]:
+    if not isinstance(node, yaml.MappingNode):
+        raise DesktopConfigError("Expected a YAML mapping", position=_yaml_position(node.start_mark))
+
+    mapping = _DesktopConfigMapping()
+    yield mapping
+    for key_node, value_node in node.value:
+        position = _yaml_position(key_node.start_mark)
+        key = loader.construct_object(key_node)
+        if not isinstance(key, str):
+            raise DesktopConfigError("YAML setting names must be strings", position=position)
+        if key in mapping:
+            raise DesktopConfigError("Duplicate YAML setting", position=position)
+        mapping.locations[key] = position
+        mapping[key] = loader.construct_object(value_node)
+
+
+_DesktopYamlLoader.add_constructor("tag:yaml.org,2002:map", _construct_desktop_mapping)
+
+
+def _yaml_position(mark: yaml.Mark) -> tuple[int, int]:
+    return mark.line + 1, mark.column + 1
+
+
+def _read_desktop_overrides(config_path: Path) -> _DesktopConfigMapping | None:
+    try:
+        source = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise DesktopConfigError("Unable to read the user configuration") from None
+
+    loader = None
+    try:
+        loader = _DesktopYamlLoader(source)
+        node = loader.get_single_node()
+        if node is None or node.start_mark.index == node.end_mark.index:
+            return None
+        result = loader.construct_document(node)
+        if not isinstance(result, _DesktopConfigMapping):
+            raise DesktopConfigError("Expected a YAML mapping", position=_yaml_position(node.start_mark))
+        return result
+    except yaml.reader.ReaderError as exc:
+        offset = exc.position
+        position = (source.count("\n", 0, offset) + 1, offset - source.rfind("\n", 0, offset))
+        raise DesktopConfigError("Invalid YAML", position=position) from None
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        position = _yaml_position(mark) if mark is not None else (1, 1)
+        raise DesktopConfigError("Invalid YAML", position=position) from None
+    except (RecursionError, TypeError, ValueError, OverflowError):
+        raise DesktopConfigError("Invalid YAML", position=(1, 1)) from None
+    finally:
+        if loader is not None:
+            loader.dispose()
+
+
+_DESKTOP_MODEL_OVERRIDES = ("gemini", "model_overrides")
+_DESKTOP_OPERATIONS = ("gemini", "operation_settings")
+_DESKTOP_SHORT_SCRIPT = (*_DESKTOP_OPERATIONS, "screenplay_analysis", "short_script")
+_DESKTOP_OPTIONAL_OPERATION_FIELDS = {"model": "", "thinking_level": "", "max_output_tokens": 1}
+_DESKTOP_OPTIONAL_SHORT_SCRIPT_FIELDS = {"max_scenes": 1, "max_characters": 1, "model": "", "thinking_level": ""}
+_DESKTOP_PROHIBITED_MODEL_KEYS = {
+    "apikey",
+    "geminiapikey",
+    "googleapikey",
+    "credentials",
+    "token",
+    "secret",
+    "baseurl",
+    "endpoint",
+    "host",
+    "port",
+    "database",
+    "databasepath",
+    "sqlitedbpath",
+}
+
+
+def _merge_desktop_overrides(
+    defaults: dict[str, Any],
+    overrides: _DesktopConfigMapping,
+    path: tuple[str, ...],
+    locations: dict[str, tuple[int, int]],
+) -> dict[str, Any]:
+    allowed = defaults
+    is_operation = len(path) == 3 and path[:2] == _DESKTOP_OPERATIONS
+    if is_operation:
+        allowed = {**defaults, **_DESKTOP_OPTIONAL_OPERATION_FIELDS}
+    elif path[:2] == _DESKTOP_MODEL_OVERRIDES and len(path) == 3:
+        allowed = {key: 1 for key in _OVERRIDE_LIMIT_KEYS}
+    elif path == _DESKTOP_SHORT_SCRIPT:
+        allowed = {**_DESKTOP_OPTIONAL_SHORT_SCRIPT_FIELDS, **defaults}
+    merged = defaults.copy()
+
+    for key, value in overrides.items():
+        position = overrides.locations[key]
+        if path == _DESKTOP_MODEL_OVERRIDES:
+            canonical_key = key.casefold().replace("_", "").replace("-", "")
+            if not key.strip() or key != key.strip() or canonical_key in _DESKTOP_PROHIBITED_MODEL_KEYS:
+                raise DesktopConfigError("Unsupported YAML setting", setting=".".join(path), position=position)
+            default = defaults.get(key, {})
+        elif key in allowed:
+            default = allowed[key]
+        else:
+            label = ".".join(_DESKTOP_MODEL_OVERRIDES if path[:2] == _DESKTOP_MODEL_OVERRIDES else path)
+            raise DesktopConfigError("Unsupported YAML setting", setting=label or None, position=position)
+
+        item_path = (*path, key)
+        label = ".".join(_DESKTOP_MODEL_OVERRIDES if item_path[:2] == _DESKTOP_MODEL_OVERRIDES else item_path)
+        locations.setdefault(label, position)
+        if item_path == _DESKTOP_SHORT_SCRIPT:
+            if value is None:
+                merged[key] = None
+                continue
+            default = default or {}
+        if value is None and is_operation and key in {"model", "thinking_level"}:
+            merged[key] = None
+        elif isinstance(default, dict):
+            if not isinstance(value, _DesktopConfigMapping):
+                raise DesktopConfigError("Expected a YAML mapping", setting=label, position=position)
+            if value:
+                merged[key] = _merge_desktop_overrides(default, value, item_path, locations)
+        elif not _desktop_scalar_is_valid(default, value, item_path):
+            raise DesktopConfigError("Invalid setting value", setting=label, position=position)
+        else:
+            merged[key] = value
+
+    return merged
+
+
+def _desktop_scalar_is_valid(default: Any, value: Any, path: tuple[str, ...]) -> bool:
+    if path[0] == "valence_vectorization" and path[-1] in {"value_min", "value_max"}:
+        return type(value) is int or (type(value) is float and math.isfinite(value))
+    if type(default) is float:
+        if type(value) not in {int, float} or (type(value) is float and not math.isfinite(value)):
+            return False
+        if path[0] == "valence_search" or path == ("file_import", "txt_minimum_confidence"):
+            return 0 <= value <= 1
+        return True
+    if type(value) is not type(default):
+        return False
+    if type(default) is int:
+        minimum = 0 if path[0] == "playback" and path[-1].endswith("_duration_ms") else 1
+        return value >= minimum
+    return True
+
+
+def _desktop_semantic_error(exc: Exception, locations: dict[str, tuple[int, int]]) -> DesktopConfigError:
+    # Shared validators sometimes echo a value. Recover only a known setting name.
+    message = str(exc).removeprefix("Required config.yaml key ").removeprefix("Invalid ")
+    candidates = sorted(locations, key=len, reverse=True)
+    setting = next(
+        (path for path in candidates if message.startswith((f"{path} ", f"{path}:", f"{path}."))),
+        next(iter(locations)),
+    )
+    if message.startswith((f"{setting}:", f"{setting}.")):
+        children = [path for path in locations if path.startswith(f"{setting}.")]
+        if len(children) == 1:
+            setting = children[0]
+    return DesktopConfigError("Invalid setting value", setting=setting, position=locations[setting])
 
 
 def _required_environment(name: str) -> str:
@@ -304,7 +498,7 @@ class Settings:
 
     log_level: str
     sqlite_db_path: Path
-    gemini_api_key: str
+    gemini_api_key: str | None
     gemini_model: str
     gemini_tts_model: str
     gemini_safety_threshold: str
@@ -441,11 +635,19 @@ class Settings:
         )
 
     @classmethod
-    def load(cls, backend_root: Path) -> Settings:
+    def load(
+        cls,
+        backend_root: Path,
+        *,
+        desktop_database: Path | None = None,
+        desktop_key: str | None = None,
+        desktop_config: Path | None = None,
+    ) -> Settings:
         """Load environment and YAML values.
 
         ``config.yaml`` lives under ``backend/``, while the project ``.env``
         lives at the repository root, where relative library paths resolve.
+        A desktop profile can supply a separate partial YAML configuration.
         """
         config_path = backend_root / "config.yaml"
         try:
@@ -458,13 +660,36 @@ class Settings:
         if not isinstance(raw_config, dict):
             raise SettingsError(f"Required config file {config_path} must contain a mapping")
 
-        db_path = Path(os.getenv("SQLITE_DB_PATH", DEFAULT_DATABASE_PATH).strip())
-        if db_path == Path("."):
-            raise SettingsError("SQLITE_DB_PATH must name a database file")
-        if not db_path.is_absolute():
-            db_path = backend_root.parent / db_path
+        overrides = None
+        if desktop_database is not None and desktop_config is not None:
+            overrides = _read_desktop_overrides(desktop_config)
+        if not overrides:
+            return cls._from_config(raw_config, backend_root, desktop_database, desktop_key)
 
-        gemini_api_key = _required_environment("GEMINI_API_KEY")
+        locations: dict[str, tuple[int, int]] = {}
+        merged = _merge_desktop_overrides(raw_config, overrides, (), locations)
+        try:
+            return cls._from_config(merged, backend_root, desktop_database, desktop_key)
+        except (SettingsError, ValueError, TypeError, OverflowError) as exc:
+            raise _desktop_semantic_error(exc, locations) from None
+
+    @classmethod
+    def _from_config(
+        cls,
+        raw_config: dict[str, Any],
+        backend_root: Path,
+        desktop_database: Path | None,
+        desktop_key: str | None,
+    ) -> Settings:
+        db_path = desktop_database
+        gemini_api_key = desktop_key
+        if db_path is None:
+            db_path = Path(os.getenv("SQLITE_DB_PATH", DEFAULT_DATABASE_PATH).strip())
+            if db_path == Path("."):
+                raise SettingsError("SQLITE_DB_PATH must name a database file")
+            if not db_path.is_absolute():
+                db_path = backend_root.parent / db_path
+            gemini_api_key = _required_environment("GEMINI_API_KEY")
         gemini_section = _required_yaml_value(raw_config, "gemini")
         if not isinstance(gemini_section, dict):
             raise SettingsError("gemini must be a mapping")
@@ -509,7 +734,7 @@ class Settings:
         if not 0.0 <= valence_similarity_threshold <= 1.0:
             raise SettingsError("valence_search.similarity_threshold must be between 0.0 and 1.0")
 
-        log_level = _required_environment("LOG_LEVEL").upper()
+        log_level = "WARNING" if desktop_database is not None else _required_environment("LOG_LEVEL").upper()
         if log_level not in LOG_LEVEL_NAMES:
             raise SettingsError("LOG_LEVEL must be a standard Python log level")
         positive_gemini_integers = {

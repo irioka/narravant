@@ -1,10 +1,76 @@
 """Task state machine and persisted-event contract tests."""
 
+import sqlite3
 from threading import Event, Thread, Timer
 
 import pytest
 
 from narravant.db.database import DatabaseManager, TaskRepository
+
+
+@pytest.mark.parametrize("diagnostic_fails", [False, True])
+def test_import_failure_reports_diagnostics_after_the_terminal_event_commits(tmp_path, diagnostic_fails) -> None:
+    from narravant.db.database import DocumentRepository
+    from narravant.services.tasks import TaskManager
+
+    db = DatabaseManager(str(tmp_path / "tasks.sqlite3"))
+    db.init_schema()
+    DocumentRepository(db).ensure_user("synthetic", "synthetic@example.test", "Synthetic")
+    repo = TaskRepository(db)
+    reported = []
+
+    def report(task_type, code, retryable, provider_status):
+        assert repo.get(task_id)["status"] == "failed"
+        assert repo.events_after(task_id, 0)[-1]["event_type"] == "error"
+        reported.append((task_type, code, retryable, provider_status))
+        if diagnostic_fails:
+            raise RuntimeError("Synthetic diagnostic error")
+
+    manager = TaskManager(repo, failure_diagnostic=report)
+    task_id = manager.create("synthetic", "document_import", None, {})
+    manager.start(task_id)
+    manager.fail(
+        task_id, {"code": "IMPORT_FAILED", "message": "Private test text", "retryable": False}, provider_status=404,
+    )
+    assert reported == [("document_import", "IMPORT_FAILED", False, 404)]
+
+
+async def test_cancel_terminal_event_is_atomic_and_live_stream_does_not_miss_it(tmp_path, monkeypatch) -> None:
+    from narravant.db.database import DocumentRepository
+    from narravant.services.tasks import TaskManager
+
+    db = DatabaseManager(str(tmp_path / "tasks.sqlite3"))
+    db.init_schema()
+    DocumentRepository(db).ensure_user("synthetic", "synthetic@example.test", "Synthetic")
+    repo = TaskRepository(db)
+    manager = TaskManager(repo, poll_interval_seconds=0)
+    task_id = manager.create("synthetic", "document_import", None, {})
+    manager.start(task_id)
+    manager.request_cancel(task_id)
+    with db.session() as conn:
+        conn.execute("""
+            CREATE TRIGGER reject_cancelled BEFORE INSERT ON task_events WHEN NEW.event_type='cancelled'
+            BEGIN SELECT RAISE(ABORT,'synthetic insert failure'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic insert failure"):
+        manager.cancel(task_id, "Synthetic")
+    assert repo.get(task_id)["status"] == "cancel_requested"
+    with db.session() as conn:
+        conn.execute("DROP TRIGGER reject_cancelled")
+
+    read_events = manager.events_after
+
+    def cancel_after_first_read(task, cursor):
+        events = read_events(task, cursor)
+        monkeypatch.setattr(manager, "events_after", read_events)
+        manager.cancel(task, "Synthetic")
+        return events
+
+    monkeypatch.setattr(manager, "events_after", cancel_after_first_read)
+    live = [frame async for frame in manager.stream(task_id, 2, 1)]
+    replay = [frame async for frame in manager.stream(task_id, 2, 1)]
+    assert live == replay
+    assert sum("event: cancelled" in frame for frame in live) == 1
 
 
 @pytest.mark.asyncio
@@ -335,6 +401,17 @@ def test_startup_recovery_marks_inflight_task_failed_and_persists_retryable_erro
     manager = TaskManager(repo)
     task_id = manager.create("u-1", "upload", None, {})
     manager.start(task_id)
+
+    with db.session() as conn:
+        conn.execute("""
+            CREATE TRIGGER reject_recovery BEFORE INSERT ON task_events WHEN NEW.event_type='error'
+            BEGIN SELECT RAISE(ABORT,'synthetic recovery interruption'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic recovery interruption"):
+        manager.recover_interrupted()
+    assert repo.get(task_id)["status"] == "running"
+    with db.session() as conn:
+        conn.execute("DROP TRIGGER reject_recovery")
 
     assert manager.recover_interrupted() == [task_id]
     assert repo.get(task_id)["status"] == "failed"

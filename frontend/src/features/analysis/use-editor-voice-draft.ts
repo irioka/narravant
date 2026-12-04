@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 
 import { ApiClientError } from '@/api/client'
 import { createVoice, deleteVoice, VOICE_LIMIT_EXCEEDED, type VoiceSummary } from '@/api/voices'
+import { isGeminiCredentialError, localizeUiError, toUiError } from '@/i18n/errors'
 import { upsertVoiceAssignment, voiceLibraryKey, type VoiceAssignment } from './voice-assignments'
 import { useVoiceLibrary } from './VoiceLibraryProvider'
 import { voiceCreationFailure, type VoiceCreationFailure } from './voice-creation-errors'
@@ -19,6 +20,7 @@ export function useEditorVoiceDraft({ assignments, documentId, isDraft, onCreati
   onDeleted: (voiceId: string) => void
 }) {
   const { t } = useTranslation('analysis')
+  const { t: tErrors } = useTranslation('errors')
   const { rememberCreatedVoice } = useVoiceLibrary()
   const [pending, setPending] = useState<VoiceAssignment>()
   const pendingRef = useRef<VoiceAssignment | undefined>(undefined)
@@ -30,6 +32,11 @@ export function useEditorVoiceDraft({ assignments, documentId, isDraft, onCreati
   const [cancelling, setCancelling] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [error, setError] = useState('')
+
+  const reportDeleteError = (cause: unknown) => {
+    const detail = toUiError(cause, 'HTTP_ERROR')
+    setError(isGeminiCredentialError(detail.code) ? localizeUiError(tErrors, detail).message : t('voices.temporaryDeleteFailed'))
+  }
 
   const updatePending = (value?: VoiceAssignment) => {
     pendingRef.current = value
@@ -60,8 +67,8 @@ export function useEditorVoiceDraft({ assignments, documentId, isDraft, onCreati
       try {
         await action()
         return true
-      } catch {
-        setError(t('voices.temporaryDeleteFailed'))
+      } catch (cause) {
+        reportDeleteError(cause)
         return false
       } finally {
         running.current = undefined
@@ -86,7 +93,9 @@ export function useEditorVoiceDraft({ assignments, documentId, isDraft, onCreati
       if (result.voice_id && !protectedIds.current.has(voiceLibraryKey(result.voice_id))) generated.current = assignment
       updatePending(assignment)
     } catch (cause) {
-      if (cause instanceof ApiClientError && cause.code === VOICE_LIMIT_EXCEEDED) onLimitExceeded()
+      const detail = toUiError(cause, 'HTTP_ERROR')
+      if (isGeminiCredentialError(detail.code)) setError(localizeUiError(tErrors, detail).message)
+      else if (cause instanceof ApiClientError && cause.code === VOICE_LIMIT_EXCEEDED) onLimitExceeded()
       else onCreationFailed(voiceCreationFailure(cause, speaker))
     } finally {
       setGenerating(false)
@@ -109,8 +118,8 @@ export function useEditorVoiceDraft({ assignments, documentId, isDraft, onCreati
       await deleteGenerated()
       updatePending(undefined)
       onClose()
-    } catch {
-      setError(t('voices.temporaryDeleteFailed'))
+    } catch (cause) {
+      reportDeleteError(cause)
     } finally {
       closing.current = false
       setCancelling(false)

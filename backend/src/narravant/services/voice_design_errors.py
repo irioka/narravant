@@ -18,6 +18,7 @@ PROVIDER_CODES = frozenset(
     {
         "INVALID_ARGUMENT",
         "UNAUTHENTICATED",
+        "API_KEY_INVALID",
         "PERMISSION_DENIED",
         "RESOURCE_EXHAUSTED",
         "UNAVAILABLE",
@@ -47,10 +48,10 @@ def classify_voice_design_failure(
     if transport_failed:
         return "transport_unknown"
     status = safe_provider_status(status)
+    if status == 401 or code in {"UNAUTHENTICATED", "API_KEY_INVALID"}:
+        return "credentials"
     if status == 400 or code == "INVALID_ARGUMENT":
         return "invalid_argument"
-    if status == 401 or code == "UNAUTHENTICATED":
-        return "credentials"
     if status == 403 or code == "PERMISSION_DENIED":
         return "permission_denied"
     if status == 429 or code == "RESOURCE_EXHAUSTED":

@@ -5,6 +5,16 @@ import { API_ERROR_CODES, FRONTEND_ERROR_CODES, SSE_ERROR_CODES } from './catalo
 
 export type FrontendErrorCode = (typeof FRONTEND_ERROR_CODES)[number]
 export type KnownErrorCode = (typeof API_ERROR_CODES)[number] | (typeof SSE_ERROR_CODES)[number] | FrontendErrorCode
+export type GeminiCredentialErrorCode = 'GEMINI_KEY_REQUIRED' | 'GEMINI_KEY_UPDATING' | 'GEMINI_KEY_INVALID'
+export type GeminiAccessErrorCode = GeminiCredentialErrorCode | 'GEMINI_UNREACHABLE'
+
+export function isGeminiCredentialError(code: unknown): code is GeminiCredentialErrorCode {
+  return code === 'GEMINI_KEY_REQUIRED' || code === 'GEMINI_KEY_UPDATING' || code === 'GEMINI_KEY_INVALID'
+}
+
+export function isGeminiAccessError(code: unknown): code is GeminiAccessErrorCode {
+  return isGeminiCredentialError(code) || code === 'GEMINI_UNREACHABLE'
+}
 
 export interface UiErrorDescriptor {
   code: string
@@ -22,7 +32,7 @@ const titleByCode: Partial<Record<KnownErrorCode, 'input' | 'signIn' | 'auth' | 
   VALIDATION_ERROR: 'input', EMPTY_FILE: 'input', FILE_TOO_LARGE: 'input', UNSUPPORTED_MEDIA_TYPE: 'input', INVALID_ENCODING: 'input', MALFORMED_FDX: 'input', MALFORMED_PDF: 'input', INVALID_NATIVE_DOCUMENT: 'input', UNSUPPORTED_NATIVE_V1: 'input', SOURCE_CLASSIFICATION_INCONCLUSIVE: 'input', ADAPTATION_VERIFICATION_FAILED: 'input', INVALID_SCRIPT_STRUCTURE: 'input',
   UNAUTHENTICATED: 'signIn', AUTHENTICATION_UNAVAILABLE: 'auth', ACCOUNT_BINDING_CONFLICT: 'auth',
   DOCUMENT_NOT_FOUND: 'document', DOCUMENT_CONTENT_MISSING: 'document', NOT_FOUND: 'document',
-  SSE_CONNECTION_FAILED: 'connection', SSE_DISCONNECTED: 'connection',
+  SSE_CONNECTION_FAILED: 'connection', SSE_DISCONNECTED: 'connection', GEMINI_UNREACHABLE: 'connection',
 }
 
 const allCodes = new Set<string>([...API_ERROR_CODES, ...SSE_ERROR_CODES, ...FRONTEND_ERROR_CODES])

@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 
-import type { DocumentItem } from '@/api/contracts'
+import type { DocumentDetail, DocumentItem } from '@/api/contracts'
 import { getDocument, listDocuments, updateDocument } from '@/api/documents'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -111,6 +111,7 @@ export function DocumentList({ activeDocumentId, onBeforeNavigate, onRequestNavi
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<DocumentSortTerm>()
   const [editingId, setEditingId] = useState<string>()
+  const editingRef = useRef<string | undefined>(undefined)
   const [titleDraft, setTitleDraft] = useState('')
   const [columnWidths, setColumnWidths] = useState<ColumnWidths>(readColumnWidths)
   const sentinelRef = useRef<HTMLDivElement>(null)
@@ -140,25 +141,51 @@ export function DocumentList({ activeDocumentId, onBeforeNavigate, onRequestNavi
 
   const renameMutation = useMutation({
     mutationFn: async ({ document, title }: { document: DocumentItem; title: string }) => {
-      // The list can remain mounted while a Save or voice assignment advances
-      // the optimistic-lock counter. Fetch the current document state
-      // state immediately before renaming instead of submitting a stale value.
+      // A Save can advance the revision while the list is still mounted.
       const latest = await getDocument(document.document_id)
       return updateDocument(document.document_id, { expected_version: latest.expected_version, title })
     },
-    onSuccess: async () => {
+    onSuccess: async (saved, { document }) => {
+      const key = ['document', document.document_id]
+      await queryClient.cancelQueries({ queryKey: key, exact: true })
+      queryClient.setQueryData<DocumentDetail>(key, current =>
+        current && current.expected_version > saved.expected_version ? current : saved)
       setEditingId(undefined)
-      await queryClient.invalidateQueries({ queryKey: ['documents'] })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['documents'] }),
+        queryClient.invalidateQueries({ queryKey: [...key, 'versions'] }),
+        queryClient.invalidateQueries({ queryKey: [...key, 'version'] }),
+      ])
     },
-    onError: () => toast.error(t('states.renameFailed')),
+    onError: async (_error, { document }) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['documents'] }),
+        queryClient.invalidateQueries({ queryKey: ['document', document.document_id] }),
+      ])
+      editingRef.current = document.document_id
+      toast.error(t('states.renameFailed'))
+    },
   })
 
-  const startRename = (document: DocumentItem) => { onBeforeNavigate?.(); setEditingId(document.document_id); setTitleDraft(document.title) }
+  const startRename = (document: DocumentItem) => {
+    if (renameMutation.isPending) return
+    onBeforeNavigate?.()
+    editingRef.current = document.document_id
+    setEditingId(document.document_id)
+    setTitleDraft(document.title)
+  }
   const commitRename = (document: DocumentItem) => {
+    if (editingRef.current !== document.document_id) return
+    // Disabling the input after Enter can dispatch blur before the save completes.
+    editingRef.current = undefined
     onBeforeNavigate?.()
     const title = titleDraft.trim()
     if (!title || title === document.title) { setEditingId(undefined); return }
     renameMutation.mutate({ document, title })
+  }
+  const cancelRename = () => {
+    editingRef.current = undefined
+    setEditingId(undefined)
   }
 
   useEffect(() => {
@@ -183,7 +210,7 @@ export function DocumentList({ activeDocumentId, onBeforeNavigate, onRequestNavi
       {documentsQuery.isError && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{t('states.loadFailed')}</p>}
       {!documentsQuery.isPending && !documentsQuery.isError && documents.length === 0 && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{t('states.noMatches')}</p>}
       {documents.map((document) => editingId === document.document_id
-        ? <div className="grid w-full items-center gap-2 border-b px-3 py-1.5" key={document.document_id} style={{ gridTemplateColumns }}><Input aria-label={t('list.titleInputAria')} autoFocus className="h-6 min-w-0 text-xs" disabled={renameMutation.isPending} onBlur={() => commitRename(document)} onChange={(event) => setTitleDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') commitRename(document); if (event.key === 'Escape') setEditingId(undefined) }} value={titleDraft} /><span /><span /></div>
+        ? <div className="grid w-full items-center gap-2 border-b px-3 py-1.5" key={document.document_id} style={{ gridTemplateColumns }}><Input aria-label={t('list.titleInputAria')} autoFocus className="h-6 min-w-0 text-xs" disabled={renameMutation.isPending} onBlur={() => commitRename(document)} onChange={(event) => setTitleDraft(event.target.value)} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === 'Enter') commitRename(document); if (event.key === 'Escape') cancelRename() }} value={titleDraft} /><span /><span /></div>
         : <button className={`grid w-full items-center gap-2 border-b px-3 py-2 text-left text-xs hover:bg-accent/50 ${activeDocumentId === document.document_id ? 'bg-accent/70' : ''}`} key={document.document_id} onClick={() => { if (onRequestNavigate) onRequestNavigate(document.document_id); else { onBeforeNavigate?.(); navigate(`/analysis/${document.document_id}`) } }} onDoubleClick={(event) => { event.preventDefault(); startRename(document) }} style={{ gridTemplateColumns }} type="button"><span className="min-w-0 truncate font-medium">{document.title}</span><span className="min-w-0 truncate font-mono text-[10px] text-muted-foreground">v{document.version_id}</span><span className="min-w-0 truncate font-mono text-[10px] tabular-nums text-muted-foreground">{document.is_saved ? formatDate(document.updated_at) : '----/--/-- --:--'}</span></button>)}
       <div ref={sentinelRef} />{isFetchingNextPage && <p className="px-3 py-2 text-center text-xs text-muted-foreground">{t('states.loadingMore')}</p>}
     </div></div></ScrollArea>

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * NARRAVANT API
  * Intelligent screenplay analysis and narrative arc workbench API
- * OpenAPI spec version: 0.10.0
+ * OpenAPI spec version: 0.11.0
  */
 import * as zod from 'zod';
 
@@ -1332,6 +1332,17 @@ export const PreviewDraftVoiceApiV1VoicesPreviewPostBody = zod.object({
 }).describe('Request payload to synthesize a short sample line with an existing voice.')
 
 export const PreviewDraftVoiceApiV1VoicesPreviewPostResponse = zod.unknown()
+
+
+/**
+ * Return saved display names without checking voice availability with Gemini.
+ * @summary List Voice Registry Labels
+ */
+export const ListVoiceRegistryLabelsApiV1VoicesRegistryGetResponseItem = zod.object({
+  "display_name": zod.union([zod.string(),zod.null()]),
+  "voice_id": zod.string()
+})
+export const ListVoiceRegistryLabelsApiV1VoicesRegistryGetResponse = zod.array(ListVoiceRegistryLabelsApiV1VoicesRegistryGetResponseItem)
 
 
 /**

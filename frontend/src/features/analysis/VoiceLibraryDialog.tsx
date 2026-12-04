@@ -1,5 +1,5 @@
 import { AlertTriangle, ChevronDown, LoaderCircle, Play, RefreshCw, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -76,6 +76,7 @@ export function VoiceLibraryDialog({ preview, onCloseAutoFocus, open, onOpenChan
   const [busyVoiceId, setBusyVoiceId] = useState<string>()
   const [error, setError] = useState('')
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const selectionCountId = useId()
   const [deleteTargets, setDeleteTargets] = useState<{ voice: VoiceSummary; usages: VoiceUsageList }[]>([])
   const [deleting, setDeleting] = useState(false)
   const deleteInFlight = useRef(false)
@@ -294,10 +295,13 @@ export function VoiceLibraryDialog({ preview, onCloseAutoFocus, open, onOpenChan
         {loading && voices.length === 0 && <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><LoaderCircle className="size-4 animate-spin" />{t('analysis:voices.libraryLoading')}</p>}
         {!loading && voices.length === 0 && !error && <p className="text-sm text-muted-foreground">{t('analysis:voices.libraryEmpty')}</p>}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="flex items-center gap-2 text-sm">
-            <input aria-checked={allChecked ? true : checkedIds.size > 0 ? 'mixed' : false} checked={allChecked} className="size-4" disabled={blocked || voices.length === 0} onChange={() => setCheckedIds(allChecked ? new Set() : new Set(voices.map((voice) => voice.voice_id)))} ref={(element) => { if (element) element.indeterminate = !allChecked && checkedIds.size > 0 }} type="checkbox" />
-            {t('analysis:voices.selectAll')}
-          </label>
+          <div className="flex items-center gap-2 text-sm">
+            <label className="flex items-center gap-2">
+              <input aria-checked={allChecked ? true : checkedIds.size > 0 ? 'mixed' : false} aria-describedby={selectionCountId} checked={allChecked} className="size-4" disabled={blocked || voices.length === 0} onChange={() => setCheckedIds(allChecked ? new Set() : new Set(voices.map((voice) => voice.voice_id)))} ref={(element) => { if (element) element.indeterminate = !allChecked && checkedIds.size > 0 }} type="checkbox" />
+              {t('analysis:voices.selectAll')}
+            </label>
+            <span className="tabular-nums text-muted-foreground" id={selectionCountId}>({checkedIds.size}/{voices.length})</span>
+          </div>
           <Button disabled={blocked || checkedIds.size === 0} onClick={() => { void prepareDelete() }} size="sm" variant="destructive">
             {busyVoiceId ? <LoaderCircle className="animate-spin" /> : <Trash2 />}{t('analysis:voices.deleteSelected', { count: checkedIds.size })}
           </Button>

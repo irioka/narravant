@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, Request, status
+from starlette.datastructures import State
 
+from narravant.api.errors import ApiError, ApiErrorCode
 from narravant.core.settings import Settings
 from narravant.db.database import (
     DatabaseManager,
@@ -15,7 +18,7 @@ from narravant.db.database import (
 )
 from narravant.db.voice_names import VoiceNameRepository
 from narravant.db.voice_registry import VoiceRegistryRepository
-from narravant.services.ingestion import ImportDraftStore
+from narravant.services.ingestion import DocumentAnalyzer, ImportDraftStore, NarrativeAdapter
 from narravant.services.narrative_adaptation import (
     NarrativeAdaptationConfig,
     NarrativeAdaptationService,
@@ -33,6 +36,7 @@ if TYPE_CHECKING:
 LOCAL_USER_ID = "local-user"
 LOCAL_USER_EMAIL = "local@narravant.local"
 LOCAL_USER_DISPLAY_NAME = "Local User"
+ImportGenerationClients = Callable[[], tuple[DocumentAnalyzer, NarrativeAdapter]]
 
 
 @dataclass(frozen=True)
@@ -42,8 +46,38 @@ class CurrentUser:
     display_name: str = ""
 
 
-def get_settings(request: Request) -> Settings:
-    return request.app.state.settings
+async def get_settings(request: Request) -> Settings:
+    return getattr(request.state, "gemini_operation_settings", None) or request.app.state.settings
+
+
+def gemini_credential_error(state: State, settings: Settings) -> ApiError | None:
+    """Return a safe admission error when desktop credentials cannot be used yet."""
+    if not getattr(state, "desktop_mode", False):
+        return None
+    if getattr(state, "credential_update_pending", False):
+        return ApiError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            ApiErrorCode.GEMINI_KEY_UPDATING,
+            "Gemini API キーを更新しています。しばらくしてから再試行してください。",
+        )
+    if not settings.gemini_api_key:
+        return ApiError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            ApiErrorCode.GEMINI_KEY_REQUIRED,
+            "設定で Gemini API キーを登録してください。",
+        )
+    return None
+
+
+async def require_gemini_credentials(request: Request) -> None:
+    state = request.app.state
+    if not getattr(state, "desktop_mode", False):
+        return
+    settings = state.settings
+    error = gemini_credential_error(state, settings)
+    if error is not None:
+        raise error
+    request.state.gemini_operation_settings = settings
 
 
 def get_db_manager(request: Request) -> DatabaseManager:
@@ -79,10 +113,15 @@ def get_task_repo(
 
 
 def get_task_manager(
+    request: Request,
     repository: Annotated[TaskRepository, Depends(get_task_repo)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TaskManager:
-    return TaskManager(repository, settings.sse_poll_interval_milliseconds / 1000)
+    return TaskManager(
+        repository,
+        settings.sse_poll_interval_milliseconds / 1000,
+        failure_diagnostic=getattr(request.app.state, "task_failure_diagnostic", None),
+    )
 
 
 def get_import_draft_store(
@@ -108,7 +147,7 @@ def get_narrative_adaptation_service(
     settings: Annotated[Settings, Depends(get_settings)],
     analyzer: Annotated[VertexDocumentAnalyzer, Depends(get_document_analyzer)],
 ) -> NarrativeAdaptationService:
-    """Construct the real Vertex-backed narrative adaptation service; tests inject a synthetic implementation."""
+    """Construct the adaptation service from the admitted operation settings."""
     config = NarrativeAdaptationConfig(
         text_reader_source_unit_max_characters=settings.gemini_text_reader_source_unit_max_characters,
         text_reader_source_unit_overlap_characters=settings.gemini_text_reader_source_unit_overlap_characters,
@@ -125,6 +164,17 @@ def get_narrative_adaptation_service(
         parallel_verification_scenes=2,
     )
     return NarrativeAdaptationService(analyzer, config)
+
+
+def get_import_generation_clients(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ImportGenerationClients:
+    """Defer construction of AI clients until the import is known to need them."""
+    def build() -> tuple[DocumentAnalyzer, NarrativeAdapter]:
+        analyzer = get_document_analyzer(settings)
+        return analyzer, get_narrative_adaptation_service(settings, analyzer)
+
+    return build
 
 
 def get_current_user(
@@ -174,6 +224,15 @@ def get_voice_naming_service(
     db: Annotated[DatabaseManager, Depends(get_db_manager)],
 ) -> VoiceNamingService:
     return VoiceNamingService(client, management, VoiceNameRepository(db))
+
+
+def get_local_voice_usage_service(
+    registry: Annotated[VoiceRegistryRepository, Depends(get_voice_registry_repo)],
+    documents: Annotated[DocumentRepository, Depends(get_document_repo)],
+    storage: Annotated[ScriptStorageClient, Depends(get_storage_client)],
+) -> VoiceManagementService:
+    """Inspect saved voice assignments without resolving a Gemini client."""
+    return VoiceManagementService(None, registry, documents, storage, local_owner_id=LOCAL_USER_ID)
 
 
 def get_tts_client(

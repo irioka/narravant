@@ -79,6 +79,10 @@
           "VOICE_USAGE_UNAVAILABLE",
           "VOICE_EXPIRED",
           "VOICE_UNAVAILABLE",
+          "GEMINI_KEY_REQUIRED",
+          "GEMINI_KEY_UPDATING",
+          "GEMINI_KEY_INVALID",
+          "GEMINI_UNREACHABLE",
           "INTERNAL_ERROR"
         ],
         "title": "ApiErrorCode",
@@ -2339,6 +2343,32 @@
         "title": "VoicePreviewRequest",
         "type": "object"
       },
+      "VoiceRegistryLabel": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "voice_id": {
+            "title": "Voice Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "voice_id",
+          "display_name"
+        ],
+        "title": "VoiceRegistryLabel",
+        "type": "object"
+      },
       "VoiceSummary": {
         "additionalProperties": false,
         "properties": {
@@ -2530,7 +2560,7 @@
   "info": {
     "description": "Intelligent screenplay analysis and narrative arc workbench API",
     "title": "NARRAVANT API",
-    "version": "0.10.0"
+    "version": "0.11.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -5337,6 +5367,102 @@
           }
         },
         "summary": "Preview Draft Voice",
+        "tags": [
+          "voices"
+        ]
+      }
+    },
+    "/api/v1/voices/registry": {
+      "get": {
+        "description": "Return saved display names without checking voice availability with Gemini.",
+        "operationId": "list_voice_registry_labels_api_v1_voices_registry_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/VoiceRegistryLabel"
+                  },
+                  "title": "Response List Voice Registry Labels Api V1 Voices Registry Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "List Voice Registry Labels",
         "tags": [
           "voices"
         ]

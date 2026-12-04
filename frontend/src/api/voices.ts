@@ -5,6 +5,7 @@ import {
   GetStoredVoiceApiV1VoicesVoiceIdGetResponse,
   GetStoredVoiceUsagesApiV1VoicesVoiceIdUsagesGetResponse,
   ListStoredVoicesApiV1VoicesGetResponse,
+  ListVoiceRegistryLabelsApiV1VoicesRegistryGetResponse,
 } from './generated/contracts'
 import { z } from 'zod'
 
@@ -85,6 +86,10 @@ export async function createVoice(
 
 export function listVoices(fetcher?: typeof fetch): Promise<VoiceList> {
   return apiRequest('/api/v1/voices', ListStoredVoicesApiV1VoicesGetResponse, { fetcher })
+}
+
+export function listVoiceRegistryLabels(signal?: AbortSignal) {
+  return apiRequest('/api/v1/voices/registry', ListVoiceRegistryLabelsApiV1VoicesRegistryGetResponse, { signal })
 }
 
 export function getVoice(voiceId: string, fetcher?: typeof fetch): Promise<VoiceSummary> {

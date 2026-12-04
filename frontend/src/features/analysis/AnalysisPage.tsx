@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
-import { FileInput, FileOutput, Save, Sparkles, Trash2 } from 'lucide-react'
+import { FileInput, FileOutput, Save, Scissors, Sparkles, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Group, Panel, Separator } from 'react-resizable-panels'
@@ -17,8 +17,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { useDesktopCloseGuard } from '@/desktop/close'
+import { DesktopAbout } from '@/desktop/DesktopAbout'
+import { useLocale } from '@/i18n/LocaleProvider'
 import { isDocumentAccessRevoked, removeDocumentAccessCache } from '@/features/documents/document-access'
-import { localizeUiError } from '@/i18n/errors'
+import { isGeminiAccessError, localizeUiError, toUiError } from '@/i18n/errors'
 import { AnalysisContent, type AnalysisDraftUpdate } from './AnalysisContent'
 import { AnalysisTabsPanel } from './AnalysisTabsPanel'
 import { AudiobookPlayer } from './AudiobookPlayer'
@@ -29,6 +32,7 @@ import { countSceneHeadings, createUtteranceRangeLookup, playbackStartAtOffset, 
 import { useImportSession } from './ImportSessionProvider'
 import { ImportAction } from './ImportAction'
 import { ShortenAction } from './ShortenAction'
+import { normalizeShorteningTitle } from './generation-input'
 import { ImportTaskDialog } from './ImportTaskDialog'
 import { createImportedDraftState, type AnalysisDraftState as DraftState } from './analysis-draft'
 import { clearTextRangeMeasurement, scrollTextRangeIntoView } from './script-scroll'
@@ -36,6 +40,7 @@ import { TaskProgressDialog, type TaskProgressState } from './TaskProgressDialog
 import { ValenceSimilarityDialog } from './ValenceSimilarityDialog'
 import { missingVoiceSpeakers } from './voice-assignments'
 import { applyReanalysisArc } from './reanalyze-draft'
+import { useVoiceLibrary } from './VoiceLibraryProvider'
 
 interface RuntimeErrorState { title: string; message: string }
 
@@ -48,7 +53,19 @@ function isDraftForRoute(draft: DraftState | undefined, documentId: string | und
   return Boolean(draft && (draft.base.document_id === documentId || (!documentId && draft.importTaskId)))
 }
 
+function hasUnsavedChanges({ value, base, pendingCurrentVersionId }: DraftState): boolean {
+  if (!value.is_saved || pendingCurrentVersionId !== undefined) return true
+  const editable = ({
+    title, source_fountain, metadata, analysis, emotion_arc, narrator, voice_assignments, pronunciation_dictionary,
+  }: DocumentDetail) => ({
+    title, source_fountain, metadata, analysis, emotion_arc, narrator, voice_assignments, pronunciation_dictionary,
+  })
+  return JSON.stringify(editable(value)) !== JSON.stringify(editable(base))
+}
+
 function apiErrorMessage(t: TFunction<'errors'>, error: unknown, fallback: string): string {
+  const detail = toUiError(error, 'HTTP_ERROR')
+  if (isGeminiAccessError(detail.code)) return localizeUiError(t, detail).message
   if (error instanceof Error && 'status' in error) {
     const status = (error as Error & { status: number }).status
     if (status === 404) return localizeUiError(t, { code: 'DOCUMENT_NOT_FOUND' }).message
@@ -63,7 +80,7 @@ function IconAction({ children, label, onClick, destructive = false, disabled = 
 }
 
 // Keep the list and panels mounted during loading to preserve scroll across document changes.
-function AnalysisLayout({ documentId, onBeforeNavigate, onRequestNavigate, actions, tabs, editor, content, children }: {
+function AnalysisLayout({ documentId, onBeforeNavigate, onRequestNavigate, actions = <ImportAction />, tabs, editor, content, children }: {
   documentId?: string
   onBeforeNavigate: () => void
   onRequestNavigate?: (documentId: string) => void
@@ -73,7 +90,7 @@ function AnalysisLayout({ documentId, onBeforeNavigate, onRequestNavigate, actio
   content?: React.ReactNode
   children?: React.ReactNode
 }) {
-  return <main className="flex h-svh min-w-[1180px] flex-col overflow-hidden bg-background">
+  return <main className={`flex h-svh flex-col overflow-hidden bg-background ${window.narravantDesktop ? 'min-w-0' : 'min-w-[1180px]'}`}>
     <NarravantHeader actions={actions} />
     <WorkbenchPanels
       left={<Group className="h-full" orientation="vertical">
@@ -91,6 +108,8 @@ function AnalysisLayout({ documentId, onBeforeNavigate, onRequestNavigate, actio
 export function AnalysisPage() {
   const { t } = useTranslation(['analysis', 'common', 'importExport', 'errors'])
   const { t: errorT } = useTranslation('errors')
+  const { openManagement } = useVoiceLibrary()
+  const { setLocale } = useLocale()
   const defaultImportTitle = t('analysis:import.defaultTitle')
   const { documentId } = useParams()
   const navigate = useNavigate()
@@ -100,6 +119,7 @@ export function AnalysisPage() {
   const [similarityOpen, setSimilarityOpen] = useState(false)
   const [reanalyzeOpen, setReanalyzeOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
   const [deletedDocumentId, setDeletedDocumentId] = useState<string>()
   const activeDocumentId = documentId && documentId !== deletedDocumentId ? documentId : undefined
   const [selectedVersionId, setSelectedVersionId] = useState<number>()
@@ -177,7 +197,7 @@ export function AnalysisPage() {
         return getDocument(published.document_id)
       }
       return updateDocument(documentId!, {
-        expected_version: documentQuery.data!.expected_version,
+        expected_version: draft.base.expected_version,
         base_version_id: draft.base.version_id,
         title: draft.value.title,
         fountain_text: draft.value.source_fountain,
@@ -190,18 +210,27 @@ export function AnalysisPage() {
       })
     },
     onSuccess: async (saved) => {
+      const key = ['document', saved.document_id]
+      await queryClient.cancelQueries({ queryKey: key, exact: true })
+      const latest = queryClient.setQueryData<DocumentDetail>(key, current =>
+        current && current.expected_version > saved.expected_version ? current : saved) ?? saved
       setSelectedVersionId(undefined)
-      setDraftState({ base: structuredClone(saved), value: structuredClone(saved) })
-      queryClient.setQueryData(['document', saved.document_id], saved)
+      setDraftState({ base: structuredClone(latest), value: structuredClone(latest) })
       await queryClient.invalidateQueries({ queryKey: ['document', documentId, 'versions'] })
       await queryClient.invalidateQueries({ queryKey: ['documents'] })
       if (!documentId) navigate(`/analysis/${saved.document_id}`, { replace: true })
       toast.success('Changes saved.')
     },
-    onError: (error) => { const saveFailed = localizeUiError(errorT, { code: 'SAVE_FAILED' }).message; setRuntimeError({ title: saveFailed, message: apiErrorMessage(errorT, error, saveFailed) }) },
+    onError: (error) => {
+      const saveFailed = localizeUiError(errorT, { code: 'SAVE_FAILED' }).message
+      const message = window.narravantDesktop && error instanceof Error && 'status' in error && error.status === 409
+        ? t('analysis:runtime.saveConflict') : apiErrorMessage(errorT, error, saveFailed)
+      setRuntimeError({ title: saveFailed, message })
+    },
   })
 
-  const requestSave = () => {
+  const { mutate: saveDraft } = saveMutation
+  const requestSave = useCallback(() => {
     if (hasActiveTask) return
     stopPlayback()
     const draft = isDraftForRoute(draftState, documentId) ? draftState : undefined
@@ -210,8 +239,8 @@ export function AnalysisPage() {
       setImportTitleOpen(true)
       return
     }
-    saveMutation.mutate()
-  }
+    saveDraft()
+  }, [hasActiveTask, stopPlayback, draftState, documentId, defaultImportTitle, saveDraft])
 
   const confirmImportSave = () => {
     const title = importTitle.trim()
@@ -317,7 +346,8 @@ export function AnalysisPage() {
               ? { ...current, cancelRequestPending: false, terminal: 'error' }
               : current,
           )
-          setRuntimeError({ title: localizeUiError(errorT, { code: 'REANALYSIS_FAILED' }).message, message: error.message })
+          const message = isGeminiAccessError(error.code) ? localizeUiError(errorT, { code: error.code }).message : error.message
+          setRuntimeError({ title: localizeUiError(errorT, { code: 'REANALYSIS_FAILED' }).message, message })
         },
         onCancelled: () => {
           setTaskProgress((current) =>
@@ -345,17 +375,47 @@ export function AnalysisPage() {
   useEffect(() => {
     if (!loadedDocument) return
     queueMicrotask(() => setDraftState((current) => {
-      if (current?.base.document_id === loadedDocument.document_id && current.base.version_id === loadedDocument.version_id) return current
+      if (current?.base.document_id === loadedDocument.document_id) {
+        const sameVersion = current.base.version_id === loadedDocument.version_id
+        const sameCurrentVersion = current.base.current_version_id === loadedDocument.current_version_id
+        if ((!sameVersion || !sameCurrentVersion) &&
+            current.pendingCurrentVersionId === selectedVersionId && hasUnsavedChanges(current)) return current
+        if (sameVersion) {
+          if (current.importTaskId || loadedDocument.expected_version <= current.base.expected_version) return current
+          // Renaming advances the revision counter without creating a content version.
+          const { title, expected_version, current_version_id } = loadedDocument
+          return {
+            ...current,
+            base: { ...current.base, title, expected_version, current_version_id },
+            value: {
+              ...current.value, expected_version, current_version_id,
+              title: current.value.title === current.base.title ? title : current.value.title,
+            },
+          }
+        }
+      }
       return { base: structuredClone(loadedDocument), value: structuredClone(loadedDocument), pendingCurrentVersionId: selectedVersionId }
     }))
   }, [loadedDocument, selectedVersionId])
   const activeDraftState = isDraftForRoute(draftState, activeDocumentId) ? draftState : undefined
   const document = activeDraftState?.value ?? loadedDocument
-  const isDirty = useMemo(() => {
-    const editableDraft = activeDraftState && { title: activeDraftState.value.title, source_fountain: activeDraftState.value.source_fountain, metadata: activeDraftState.value.metadata, analysis: activeDraftState.value.analysis, emotion_arc: activeDraftState.value.emotion_arc, narrator: activeDraftState.value.narrator, voice_assignments: activeDraftState.value.voice_assignments, pronunciation_dictionary: activeDraftState.value.pronunciation_dictionary }
-    const editableBase = activeDraftState && { title: activeDraftState.base.title, source_fountain: activeDraftState.base.source_fountain, metadata: activeDraftState.base.metadata, analysis: activeDraftState.base.analysis, emotion_arc: activeDraftState.base.emotion_arc, narrator: activeDraftState.base.narrator, voice_assignments: activeDraftState.base.voice_assignments, pronunciation_dictionary: activeDraftState.base.pronunciation_dictionary }
-    return Boolean(activeDraftState && (!activeDraftState.value.is_saved || JSON.stringify(editableDraft) !== JSON.stringify(editableBase) || activeDraftState.pendingCurrentVersionId !== undefined))
-  }, [activeDraftState])
+  const isDirty = useMemo(() => Boolean(activeDraftState && hasUnsavedChanges(activeDraftState)), [activeDraftState])
+  useDesktopCloseGuard(
+    isDirty ? 'draft' : undefined,
+    document?.capabilities.can_edit && !saveMutation.isPending && !hasActiveTask ? async () => {
+      try {
+        const title = activeDraftState?.importTaskId
+          ? (importTitleOpen ? importTitle.trim() : activeDraftState.value.title.trim()) || defaultImportTitle
+          : undefined
+        await saveMutation.mutateAsync(title)
+        return true
+      } catch {
+        return false
+      }
+    } : undefined,
+  )
+  useDesktopCloseGuard(isPlaybackActive ? 'playback' : undefined, undefined, () => { stopPlayback(); return true })
+  useDesktopCloseGuard(hasActiveTask || saveMutation.isPending ? 'busy' : undefined)
   const updateDraft = (update: AnalysisDraftUpdate & Partial<Pick<DocumentDetail, 'emotion_arc' | 'source_fountain'>>) => {
     if (isPlaybackActive) stopPlayback()
     setDraftState((current) => current && isDraftForRoute(current, documentId) ? { ...current, value: { ...current.value, ...update, metadata: update.metadata ?? current.value.metadata, analysis: update.analysis ?? current.value.analysis, emotion_arc: update.emotion_arc ?? current.value.emotion_arc, source_fountain: update.source_fountain ?? current.value.source_fountain } } : current)
@@ -411,6 +471,57 @@ export function AnalysisPage() {
   const interactionBlocked = interaction?.documentId === document?.document_id && (interaction?.busy || interaction?.editorOpen)
   const applicationBlocked = Boolean(saveMutation.isPending || reanalyzeMutation.isPending || hasActiveTask || interactionBlocked || importTitleOpen || reanalyzeOpen || deleteMutation.isPending)
   const switchBlocked = applicationBlocked || switchPending
+  const canSaveDraft = Boolean(document?.capabilities.can_edit && isDirty && !isPlaybackActive && !hasActiveTask)
+  const canSaveFromMenu = canSaveDraft && !switchBlocked
+  const canShorten = Boolean(document?.source_fountain.trim()) && importSession.phase === 'idle' && !switchBlocked
+  const canExport = Boolean(document) && !switchBlocked
+  const canDelete = Boolean(document?.capabilities.can_delete) && !switchBlocked
+  const draftTaskId = activeDraftState?.importTaskId
+  const openShortening = useCallback(() => {
+    if (!canShorten || !document) return
+    const normalized = normalizeShorteningTitle(document.title)
+    importActions.openShortening({
+      sourceKey: draftTaskId ?? String(document.document_id) + ':' + document.version_id,
+      title: normalized === '' ? defaultImportTitle : normalized ?? document.title,
+      sourceFountain: document.source_fountain,
+    })
+  }, [canShorten, document, draftTaskId, defaultImportTitle, importActions])
+  const openExport = useCallback(() => { stopPlayback(); setExportOpen(true) }, [stopPlayback])
+  const openDelete = useCallback(() => { stopPlayback(); setDeleteOpen(true) }, [stopPlayback])
+  useEffect(() => {
+    void window.narravantDesktop?.setDocumentMenu?.({ save: canSaveFromMenu, shorten: canShorten,
+      exportable: canExport, removable: canDelete })
+  }, [canSaveFromMenu, canShorten, canExport, canDelete])
+  useEffect(() => window.narravantDesktop?.onMenuAction?.(action => {
+    switch (action) {
+      case 'en':
+      case 'ja':
+        setLocale(action)
+        return
+      case 'voices':
+        openManagement()
+        return
+      case 'about':
+        setAboutOpen(true)
+        return
+      case 'import':
+        if (importSession.phase === 'idle') importActions.openImport()
+        else importActions.show()
+        return
+      case 'save':
+        if (canSaveFromMenu) requestSave()
+        return
+      case 'shorten':
+        openShortening()
+        return
+      case 'export':
+        if (canExport) openExport()
+        return
+      case 'delete':
+        if (canDelete) openDelete()
+    }
+  }), [setLocale, openManagement, importSession.phase, importActions, canSaveFromMenu, requestSave,
+    openShortening, canExport, openExport, canDelete, openDelete])
   const currentSnapshot = useRef({ documentId, draft: activeDraftState, switchBlocked: applicationBlocked, operationId: importSession.operationId })
   useEffect(() => {
     currentSnapshot.current = { documentId, draft: activeDraftState, switchBlocked: applicationBlocked, operationId: importSession.operationId }
@@ -493,10 +604,16 @@ export function AnalysisPage() {
     if (taskProgress?.terminal) setTaskProgress(undefined)
   }, [taskProgress?.terminal])
 
-  const withImportDialog = (workspace: React.ReactNode) => <>{workspace}{importDialog}</>
-  if (!activeDocumentId && !document) return withImportDialog(<AnalysisLayout {...emptyAnalysisLayoutProps(t('importExport:import.begin'))}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
-  if (!document && (documentQuery.isPending || (selectedVersionId !== undefined && versionQuery.isPending))) return withImportDialog(<AnalysisLayout actions={<ImportAction />} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="grid h-full place-items-center text-sm text-muted-foreground">Loading document…</div>}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
-  if ((!activeDraftState && (documentQuery.isError || (selectedVersionId !== undefined && versionQuery.isError))) || !document) return withImportDialog(<AnalysisLayout actions={<ImportAction />} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="text-center"><p className="text-sm text-muted-foreground">Unable to load document.</p><Button asChild className="mt-4" variant="outline"><Link to="/analysis/new">{t('common:actions.retry')}</Link></Button></div>}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
+  const withImportDialog = (workspace: React.ReactNode) => <>{workspace}{importDialog}{aboutOpen && <DesktopAbout onClose={() => setAboutOpen(false)} />}</>
+  const desktopActions = window.narravantDesktop && <>
+    <ImportAction />
+    <IconAction disabled={!canShorten} label={t('analysis:generation.shorten')} onClick={openShortening}><Scissors /></IconAction>
+    <IconAction disabled={!canExport} label={t('importExport:export.title')} onClick={openExport}><FileOutput /></IconAction>
+    <IconAction disabled={!canDelete} destructive label={t('common:actions.delete')} onClick={openDelete}><Trash2 /></IconAction>
+  </>
+  if (!activeDocumentId && !document) return withImportDialog(<AnalysisLayout {...emptyAnalysisLayoutProps(t('importExport:import.begin'))} actions={desktopActions}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
+  if (!document && (documentQuery.isPending || (selectedVersionId !== undefined && versionQuery.isPending))) return withImportDialog(<AnalysisLayout actions={desktopActions} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="grid h-full place-items-center text-sm text-muted-foreground">Loading document…</div>}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
+  if ((!activeDraftState && (documentQuery.isError || (selectedVersionId !== undefined && versionQuery.isError))) || !document) return withImportDialog(<AnalysisLayout actions={desktopActions} documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })} editor={<div className="text-center"><p className="text-sm text-muted-foreground">Unable to load document.</p><Button asChild className="mt-4" variant="outline"><Link to="/analysis/new">{t('common:actions.retry')}</Link></Button></div>}><TaskProgressDialog now={progressClock} onCancel={cancelActiveTask} onDismiss={dismissTaskProgress} task={taskProgress} /><RuntimeErrorDialog error={runtimeError} onDismiss={() => setRuntimeError(undefined)} /></AnalysisLayout>)
 
   const canReanalyze = !selectedVersionId
     && document.analysis.status === 'completed'
@@ -508,13 +625,13 @@ export function AnalysisPage() {
     && !taskProgress
 
   return withImportDialog(<AnalysisLayout documentId={documentId} onBeforeNavigate={stopPlayback} onRequestNavigate={(targetId) => requestSwitch({ targetId })}
-    actions={<><ImportAction /><ShortenAction
+    actions={desktopActions ?? <><ImportAction /><ShortenAction
       sourceKey={activeDraftState?.importTaskId ?? String(document.document_id) + ':' + document.version_id}
       title={document.title}
       sourceFountain={document.source_fountain}
-    /><IconAction label={t('importExport:export.title')} onClick={() => { stopPlayback(); setExportOpen(true) }}><FileOutput /></IconAction><IconAction disabled={!document.capabilities.can_delete} destructive label={t('common:actions.delete')} onClick={() => { stopPlayback(); setDeleteOpen(true) }}><Trash2 /></IconAction></>}
+    /><IconAction label={t('importExport:export.title')} onClick={openExport}><FileOutput /></IconAction><IconAction disabled={!document.capabilities.can_delete} destructive label={t('common:actions.delete')} onClick={openDelete}><Trash2 /></IconAction></>}
     tabs={<AnalysisTabsPanel importTaskId={activeDraftState?.importTaskId} activeSceneNumber={activeSceneNumber} document={document} onDraftChange={!isPlaybackActive ? updateDraft : undefined} onOpenSimilarities={() => setSimilarityOpen(true)} onReanalyze={canReanalyze ? () => setReanalyzeOpen(true) : undefined} onSceneSelect={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} onSelectVersion={selectHistoryVersion} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} versions={versionsQuery.data?.items ?? []} />}
-    editor={<EditorPane activeScene={selectedScene} editable={Boolean(document.capabilities.can_edit && !isPlaybackActive)} isSaving={saveMutation.isPending} onChange={(source_fountain) => updateDraft({ source_fountain })} onCursorPositionChange={(position) => setPlaybackStart(position ? { ...position, documentId: document.document_id } : undefined)} onSave={requestSave} isPlaybackActive={isPlaybackActive} player={(onPositionChange) => <AudiobookPlayer documentId={document.document_id} draft={activeDraftState?.importTaskId || isDirty || playbackStart?.sourceOffset !== undefined ? { source_fountain: document.source_fountain, voice_assignments: document.voice_assignments ?? [], pronunciation_dictionary: document.pronunciation_dictionary } : undefined} isPlaying={isPlaybackActive} onBeforePlay={() => { const missing = missingVoiceSpeakers(document); if (missing.length > 0) { setMissingVoices(missing); return false } return true }} onPlaybackPositionChange={onPositionChange} onPlayingChange={setIsPlaybackActive} onSceneJump={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} playbackStart={playbackStart?.documentId === document.document_id ? playbackStart : undefined} scenes={document.scenes} stopSignal={playbackStopVersion} />} saveEnabled={Boolean(document.capabilities.can_edit && isDirty && !isPlaybackActive && !hasActiveTask)} sceneJumpVersion={sceneJumpVersion} value={document.source_fountain} />}
+    editor={<EditorPane activeScene={selectedScene} editable={Boolean(document.capabilities.can_edit && !isPlaybackActive)} isSaving={saveMutation.isPending} onChange={(source_fountain) => updateDraft({ source_fountain })} onCursorPositionChange={(position) => setPlaybackStart(position ? { ...position, documentId: document.document_id } : undefined)} onSave={requestSave} isPlaybackActive={isPlaybackActive} player={(onPositionChange) => <AudiobookPlayer documentId={document.document_id} draft={activeDraftState?.importTaskId || isDirty || playbackStart?.sourceOffset !== undefined ? { source_fountain: document.source_fountain, voice_assignments: document.voice_assignments ?? [], pronunciation_dictionary: document.pronunciation_dictionary } : undefined} isPlaying={isPlaybackActive} onBeforePlay={() => { const missing = missingVoiceSpeakers(document); if (missing.length > 0) { setMissingVoices(missing); return false } return true }} onPlaybackPositionChange={onPositionChange} onPlayingChange={setIsPlaybackActive} onSceneJump={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} playbackStart={playbackStart?.documentId === document.document_id ? playbackStart : undefined} scenes={document.scenes} stopSignal={playbackStopVersion} />} saveEnabled={canSaveDraft} sceneJumpVersion={sceneJumpVersion} value={document.source_fountain} />}
     content={<AnalysisContent onInteractionStateChange={setInteraction} document={document} isDraft={Boolean(activeDraftState?.importTaskId)} onDraftChange={!isPlaybackActive ? updateDraft : undefined} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} />}
   >
     <ValenceSimilarityDialog items={similaritiesQuery.data?.items.map((item) => ({ label: item.name, value: item.percentage.toFixed(2) })) ?? []} onOpenChange={setSimilarityOpen} open={similarityOpen} />
@@ -545,7 +662,6 @@ function ImportTitleDialog({ isPending, onConfirm, onOpenChange, onTitleChange, 
 
 function emptyAnalysisLayoutProps(beginPrompt: string) {
   return {
-    actions: <ImportAction />,
     onBeforeNavigate: () => undefined,
     tabs: <section className="grid h-full place-items-center bg-card p-6 text-sm text-muted-foreground">{beginPrompt}</section>,
     editor: <section className="grid h-full place-items-center bg-background p-7 text-center text-sm text-muted-foreground"><div><FileInput className="mx-auto mb-3 size-6 text-primary" /><p>{IMPORT_FILE_DESCRIPTION}</p></div></section>,
@@ -570,15 +686,27 @@ function downloadExport(filename: string, content: string, type: string): void {
 function ExportDialog({ document, onOpenChange, open }: { document: DocumentDetail; onOpenChange: (open: boolean) => void; open: boolean }) {
   const { t } = useTranslation(['common', 'importExport'])
   const nativeAvailable = canExportNative(document)
-  const exportFountain = () => {
-    downloadExport(exportFilename(document.title, 'fountain'), document.source_fountain, 'text/plain;charset=utf-8')
+  const [saving, setSaving] = useState(false)
+  const exportDocument = async (format: 'fountain' | 'json', content: string, mime: string) => {
+    const filename = exportFilename(document.title, format)
+    if (window.narravantDesktop) {
+      setSaving(true)
+      try {
+        const result = await window.narravantDesktop.exportDocument(filename, format, content)
+        if (result === 'cancelled') return
+        if (result !== 'saved') throw new Error('Export failed')
+      } catch {
+        toast.error(t('importExport:export.failed'))
+        return
+      } finally {
+        setSaving(false)
+      }
+    } else {
+      downloadExport(filename, content, mime)
+    }
     onOpenChange(false)
   }
-  const exportNative = () => {
-    downloadExport(exportFilename(document.title, 'json'), `${JSON.stringify(serializeNativeJson(document), null, 2)}\n`, 'application/json;charset=utf-8')
-    onOpenChange(false)
-  }
-  return <Dialog onOpenChange={onOpenChange} open={open}><DialogContent><DialogHeader><DialogTitle>{t('importExport:export.title')}</DialogTitle><DialogDescription>{t('importExport:export.description')}</DialogDescription></DialogHeader><div className="grid gap-3"><Button onClick={exportFountain} variant="outline">{t('importExport:export.fountain')}</Button><Tooltip><TooltipTrigger asChild><span><Button className="w-full" disabled={!nativeAvailable} onClick={exportNative} variant="outline">{t('importExport:export.native')}</Button></span></TooltipTrigger>{!nativeAvailable && <TooltipContent>{t('importExport:export.nativeUnavailable')}</TooltipContent>}</Tooltip></div><DialogFooter><Button onClick={() => onOpenChange(false)} variant="ghost">{t('common:actions.close')}</Button></DialogFooter></DialogContent></Dialog>
+  return <Dialog onOpenChange={onOpenChange} open={open}><DialogContent><DialogHeader><DialogTitle>{t('importExport:export.title')}</DialogTitle><DialogDescription>{t('importExport:export.description')}</DialogDescription></DialogHeader><div className="grid gap-3"><Button disabled={saving} onClick={() => { void exportDocument('fountain', document.source_fountain, 'text/plain;charset=utf-8') }} variant="outline">{t('importExport:export.fountain')}</Button><Tooltip><TooltipTrigger asChild><span><Button className="w-full" disabled={!nativeAvailable || saving} onClick={() => { void exportDocument('json', `${JSON.stringify(serializeNativeJson(document), null, 2)}\n`, 'application/json;charset=utf-8') }} variant="outline">{t('importExport:export.native')}</Button></span></TooltipTrigger>{!nativeAvailable && <TooltipContent>{t('importExport:export.nativeUnavailable')}</TooltipContent>}</Tooltip></div><DialogFooter><Button onClick={() => onOpenChange(false)} variant="ghost">{t('common:actions.close')}</Button></DialogFooter></DialogContent></Dialog>
 }
 
 interface EditorPaneProps {

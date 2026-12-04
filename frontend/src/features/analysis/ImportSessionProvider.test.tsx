@@ -55,6 +55,14 @@ it('古い購読のcatchは再接続をunknownへ戻さずcursorを引き継ぐ'
   expect(vi.mocked(streamTaskProgress).mock.calls[0][4]).toBe(vi.mocked(streamTaskProgress).mock.calls[1][4])
   expect(importDocument).toHaveBeenCalledTimes(1)
 })
+it.each(['GEMINI_KEY_REQUIRED', 'GEMINI_KEY_UPDATING'])('finishes an import rejected before task creation (%s)', async (code) => {
+  const { ApiClientError } = await import('@/api/client')
+  vi.mocked(importDocument).mockRejectedValue(new ApiClientError(503, code, 'Synthetic rejection'))
+  render(<ImportSessionProvider><Controls /></ImportSessionProvider>)
+  fireEvent.click(screen.getByText('start'))
+  expect(await screen.findByText('failed::true')).toBeInTheDocument()
+  expect(streamTaskProgress).not.toHaveBeenCalled()
+})
 it.each([409, 503])('completedを受信後のcancel失敗%sは結果を消さずconsumeは1回だけ', async (status) => {
   const { ApiClientError } = await import('@/api/client')
   let api!: ReturnType<typeof useImportSession>

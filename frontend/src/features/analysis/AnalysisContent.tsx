@@ -25,7 +25,8 @@ import { AssignedVoiceLabel } from './AssignedVoiceLabel'
 import { useVoiceLibrary } from './VoiceLibraryProvider'
 import { VoiceLibraryDialog } from './VoiceLibraryDialog'
 import { useEditorVoiceDraft } from './use-editor-voice-draft'
-import { localizeUiError, toUiError } from '@/i18n/errors'
+import { useDesktopCloseGuard } from '@/desktop/close'
+import { isGeminiAccessError, localizeUiError, toUiError } from '@/i18n/errors'
 
 export type EditableSection = 'character' | 'narrator' | 'turning_point' | 'synopsis' | undefined
 
@@ -83,6 +84,8 @@ export interface AnalysisContentProps {
 // voice generation controls.
 export function AnalysisContent({ document, isDraft = false, onDraftChange, titleMode, onInteractionStateChange }: AnalysisContentProps) {
   const { t } = useTranslation(['analysis', 'common', 'errors'])
+  const { t: tErrors } = useTranslation('errors')
+  const desktop = Boolean(window.narravantDesktop)
   const characters = useMemo(() => charactersWithSpokenCues(document), [document])
   const [editor, setEditor] = useState<EditableSection>()
   const [characterIndex, setCharacterIndex] = useState<number>()
@@ -121,14 +124,16 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
     return [...new Set(ids)].sort().join('\n')
   }, [document.voice_assignments])
   const assignedVoiceIds = assignedVoiceIdsKey ? assignedVoiceIdsKey.split('\n') : []
-  const voiceStatusLoading = assignedVoiceIds.length > 0
+  const voiceStatusLoading = !desktop && assignedVoiceIds.length > 0
     && (checkingAssignedVoices || assignedVoiceIds.some((voiceId) => !voiceStates[voiceId]))
-  const voiceStatusNeedsRetry = assignedVoiceIds.some((voiceId) => {
+  const voiceStatusNeedsRetry = !desktop && assignedVoiceIds.some((voiceId) => {
     const voice = voiceStates[voiceId]
     return Boolean(voice && !voiceCanBeUsed(voice) && voice.availability !== 'missing' && voice.expiry_state !== 'expired')
   })
   const canEdit = titleMode === 'editable' && Boolean(onDraftChange)
   const editorOpen = editor !== undefined || addCharacterOpen || Boolean(deleteCharacterName)
+  useDesktopCloseGuard(editorOpen && canEdit ? 'draft' : undefined)
+  useDesktopCloseGuard(generatingAll ? 'busy' : undefined)
   useEffect(() => { onInteractionStateChange?.({ documentId: document.document_id, busy: generatingAll || editorVoiceBusy, editorOpen }) }, [document.document_id, generatingAll, editorVoiceBusy, editorOpen, onInteractionStateChange])
   const narratorTraits = document.narrator?.voice_traits ?? ''
   const assignments = document.voice_assignments ?? []
@@ -140,7 +145,7 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
 
   useEffect(() => {
     const voiceIds = assignedVoiceIdsKey ? assignedVoiceIdsKey.split('\n') : []
-    if (voiceIds.length === 0) return
+    if (desktop || voiceIds.length === 0) return
 
     let active = true
     // The assignments need a fresh provider check before the bulk action can act on them.
@@ -163,7 +168,7 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
     return () => {
       active = false
     }
-  }, [assignedVoiceIdsKey, updateVoiceStates])
+  }, [assignedVoiceIdsKey, desktop, updateVoiceStates])
 
 
   const openCharacterEditor = (index: number) => {
@@ -262,32 +267,47 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
   // 各話者を一度再試行し、失敗しても残りの話者を処理する。
   const generateAllVoices = async () => {
     if (generatingAll || voiceBatchController.current || voiceStatusLoading || voiceStatusNeedsRetry) return
-    const existingAssignments = document.voice_assignments ?? []
-    const spokenNames = new Set(spokenCharacterNames(document.source_fountain))
-    const targets: { speaker: string; voice_traits: string }[] = [
-      { speaker: narratorSpeakerName(document.source_fountain), voice_traits: narratorTraits },
-      ...characters.filter((character) => spokenNames.has(character.name)).map((character) => ({ speaker: character.name, voice_traits: character.voice_traits ?? '' })),
-    ].filter((target) => {
-      if (!target.voice_traits.trim()) return false
-      const assignedId = voiceIdForSpeaker(existingAssignments, target.speaker)
-      if (!assignedId) return true
-      const libraryKey = voiceLibraryKey(assignedId)
-      if (!/^voice_[A-Za-z0-9_-]+$/.test(libraryKey)) return false
-      const state = voiceStates[libraryKey]
-      return Boolean(state && (state.availability === 'missing' || state.expiry_state === 'expired'))
-    })
-    // Nothing to do: every speaker with voice traits already has a voice.
-    // Surface this explicitly so the click does not appear to be ignored.
-    if (targets.length === 0) {
-      toast.info(t('analysis:voices.allAlreadyGenerated'))
-      return
-    }
     const controller = new AbortController()
     voiceBatchController.current = controller
     setGeneratingAll(true)
     setVoiceBatchResult(undefined)
     const completed: VoiceBatchResult = { generated: [], failed: [] }
     try {
+      const states = { ...voiceStates }
+      if (desktop && assignedVoiceIds.length > 0) {
+        try {
+          const checked = await Promise.all(assignedVoiceIds.map((voiceId) => getVoice(voiceId)))
+          if (controller.signal.aborted) return
+          updateVoiceStates(checked)
+          if (checked.some((voice, index) => voice.voice_id !== assignedVoiceIds[index] || (
+            !voiceCanBeUsed(voice) && voice.availability !== 'missing' && voice.expiry_state !== 'expired'
+          ))) {
+            toast.error(t('analysis:voices.assignedVoiceCheckFailed'))
+            return
+          }
+          for (const voice of checked) states[voice.voice_id] = voice
+        } catch (error) {
+          if (controller.signal.aborted) return
+          const detail = toUiError(error, 'HTTP_ERROR')
+          toast.error(isGeminiAccessError(detail.code) ? localizeUiError(tErrors, detail).message : t('analysis:voices.assignedVoiceCheckFailed'))
+          return
+        }
+      }
+      const spokenNames = new Set(spokenCharacterNames(document.source_fountain))
+      const targets = [
+        { speaker: narratorSpeakerName(document.source_fountain), voice_traits: narratorTraits },
+        ...characters.filter((character) => spokenNames.has(character.name)).map((character) => ({ speaker: character.name, voice_traits: character.voice_traits ?? '' })),
+      ].filter((target) => {
+        if (!target.voice_traits.trim()) return false
+        const assignedId = voiceIdForSpeaker(assignments, target.speaker)
+        if (!assignedId) return true
+        const state = states[voiceLibraryKey(assignedId)]
+        return /^voice_[A-Za-z0-9_-]+$/.test(voiceLibraryKey(assignedId)) && Boolean(state && (state.availability === 'missing' || state.expiry_state === 'expired'))
+      })
+      if (targets.length === 0) {
+        toast.info(t('analysis:voices.allAlreadyGenerated'))
+        return
+      }
       let next = document.voice_assignments ?? []
       for (const [index, target] of targets.entries()) {
         const input = {
@@ -310,6 +330,11 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
             break
           } catch (error) {
             if (controller.signal.aborted) return
+            const detail = toUiError(error, 'HTTP_ERROR')
+            if (isGeminiAccessError(detail.code)) {
+              toast.error(localizeUiError(tErrors, detail).message)
+              return
+            }
             const failure = voiceCreationFailure(error, target.speaker)
             if (attempt === 2 || ['transport_unknown', 'invalid_response', 'unknown'].includes(failure.reason)) {
               completed.failed.push(failure)
@@ -530,6 +555,15 @@ export function AnalysisEditorDialog({ onBusyChange, canEdit, character, charact
     onDeleted: (voiceId) => onVoiceDeleted(unavailableVoiceSummary(voiceId)),
   })
   useEffect(() => { onBusyChange?.(voiceDraft.busy) }, [voiceDraft.busy, onBusyChange])
+  useDesktopCloseGuard(
+    editor !== undefined && (voiceDraft.pending || voiceDraft.busy) ? 'voice' : undefined,
+    undefined,
+    async () => {
+      let cancelled = false
+      await voiceDraft.cancel(() => { cancelled = true; onOpenChange(false) })
+      return cancelled
+    },
+  )
   const closeEditor = (open: boolean) => {
     if (!open) void voiceDraft.cancel(() => onOpenChange(false))
   }

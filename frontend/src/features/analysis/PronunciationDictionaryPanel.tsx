@@ -7,8 +7,9 @@ import { cancelTask, streamTaskProgress } from '@/api/tasks'
 import { generateDictionary, normalizeReadingDictionary, resolveDictionary, validReadingEntry, type DictionaryContext, type ReadingDictionary, type ReadingEntry, type ReadingResolution } from '@/api/pronunciation'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { isGeminiAccessError, localizeUiError, toUiError, type GeminiAccessErrorCode } from '@/i18n/errors'
 
-type DictionaryMessage = '' | `dictionary.${'importUnavailable' | 'failed' | 'resolveFailed' | 'resultNotApplied' | 'partial' | 'completed' | 'cancelled' | 'cancelling' | 'cancelFailed'}`
+type DictionaryMessage = '' | GeminiAccessErrorCode | `dictionary.${'importUnavailable' | 'failed' | 'resolveFailed' | 'resultNotApplied' | 'partial' | 'completed' | 'cancelled' | 'cancelling' | 'cancelFailed'}`
 
 type Props = {
   document: DocumentDetail
@@ -19,6 +20,7 @@ type Props = {
 
 export function PronunciationDictionaryPanel({ document, importTaskId, canEdit, onChange }: Props) {
   const { t } = useTranslation(['analysis', 'common'])
+  const { t: tErrors } = useTranslation('errors')
   const dictionary = normalizeReadingDictionary(document.pronunciation_dictionary)
   const entries = dictionary.entries
   const context: DictionaryContext = importTaskId ? { type: 'import', import_task_id: importTaskId } : { type: 'document', document_id: document.document_id }
@@ -33,11 +35,12 @@ export function PronunciationDictionaryPanel({ document, importTaskId, canEdit, 
   const [unavailableContext, setUnavailableContext] = useState<string>()
   const importUnavailable = unavailableContext === identity
   const reportError = (error: unknown) => {
+    const { code } = toUiError(error, 'HTTP_ERROR')
     if (context.type === 'import' && error instanceof ApiClientError && error.code === 'TASK_NOT_FOUND') {
       setUnavailableContext(identity)
       setMessage('dictionary.importUnavailable')
     } else {
-      setMessage('dictionary.failed')
+      setMessage(isGeminiAccessError(code) ? code : 'dictionary.failed')
     }
   }
   const [generating, setGenerating] = useState(false)
@@ -90,7 +93,7 @@ export function PronunciationDictionaryPanel({ document, importTaskId, canEdit, 
           setMessage(`dictionary.${result.dictionary.initialization === 'failed' ? 'failed' : result.dictionary.initialization === 'partial' ? 'partial' : 'completed'}`)
         },
         onCancelled: () => { if (generationRef.current === request) setMessage('dictionary.cancelled') },
-        onError: () => { if (generationRef.current === request) setMessage('dictionary.failed') },
+        onError: (event) => { if (generationRef.current === request) reportError(event) },
       }, undefined, request.controller.signal)
     } catch (error) { if (generationRef.current === request && !request.controller.signal.aborted) reportError(error) }
     finally { if (generationRef.current === request) { generationRef.current = undefined; setGenerating(false) } }
@@ -127,7 +130,7 @@ export function PronunciationDictionaryPanel({ document, importTaskId, canEdit, 
     <p className="break-words text-xs text-muted-foreground">{t('dictionary.inlineHelp')} <code>{'{{人気|ひとけ}}'}</code> / <code>{'{{API|A P I}}'}</code> / <code>{'{{NASA|NAS-uh}}'}</code></p>
     <div className="flex flex-wrap gap-2"><Button disabled={!canEdit || generating || importUnavailable} onClick={() => { void generate() }} size="sm" variant="outline">{t('dictionary.generate')}</Button><Button disabled={!canEdit || entries.length >= 500} onClick={() => { setMessage(''); setForm({ id: crypto.randomUUID(), surface: '', reading: null, language_code: 'ja-JP', reading_format: 'kana', scope: { type: 'document' } }); setFormError(false) }} size="sm" variant="outline">{t('dictionary.add')}</Button></div>
     {generating && <div role="status" className="flex items-center gap-3 text-sm"><LoaderCircle aria-hidden="true" className="size-4 animate-spin" /><span>{t('dictionary.progress')}</span><Button onClick={() => { void stop() }} size="xs" variant="outline">{t('dictionary.stop')}</Button></div>}
-    {message && <div role="status" className="flex items-start justify-between gap-2 text-sm"><p>{t(message)}</p><Button onClick={() => setMessage('')} size="xs" variant="outline">{t('dictionary.dismiss')}</Button></div>}
+    {message && <div role="status" className="flex items-start justify-between gap-2 text-sm"><p>{isGeminiAccessError(message) ? localizeUiError(tErrors, { code: message }).message : t(message)}</p><Button onClick={() => setMessage('')} size="xs" variant="outline">{t('dictionary.dismiss')}</Button></div>}
     {form && !editingExisting && editor}
     <ul className="space-y-2">{entries.map(renderEntry)}</ul>
   </section>

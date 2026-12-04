@@ -153,7 +153,9 @@ describe('VoiceLibraryDialog', () => {
     }))
     renderDialog()
     expect(await screen.findByRole('button', { name: '選択した声を削除（0件）' })).toBeDisabled()
+    expect(await screen.findByText('(0/2)')).toBeInTheDocument()
     await user.click(screen.getByRole('checkbox', { name: 'すべて選択' }))
+    expect(screen.getByText('(2/2)')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '選択した声を削除（2件）' }))
     const dialog = await screen.findByRole('alertdialog')
     expect(dialog).toHaveTextContent('Alice')
@@ -165,6 +167,7 @@ describe('VoiceLibraryDialog', () => {
     expect(screen.getByRole('checkbox', { name: 'Alice を選択' })).toBeChecked()
     await user.click(screen.getByRole('checkbox', { name: 'すべて選択' }))
     expect(screen.getByRole('checkbox', { name: 'Bob を選択' })).not.toBeChecked()
+    expect(screen.getByText('(0/2)')).toBeInTheDocument()
   })
 
   it('選択した声だけを順番に削除し、途中失敗では成功分を通知して残りの選択を保持する', async () => {

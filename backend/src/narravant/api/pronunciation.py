@@ -24,6 +24,7 @@ from narravant.api.dependencies import (
     get_import_draft_store,
     get_settings,
     get_task_manager,
+    require_gemini_credentials,
 )
 from narravant.api.schemas import TaskAcceptedResponse
 from narravant.core.fountain import FountainParser
@@ -31,6 +32,7 @@ from narravant.core.settings import Settings
 from narravant.db.database import DocumentRepository
 from narravant.domain.pronunciation import PronunciationDictionary, ReadingModel
 from narravant.domain.tasks import TaskStateError, TaskStatus
+from narravant.services.gemini_access import gemini_task_error
 from narravant.services.ingestion import ImportDraftStore
 from narravant.services.pronunciation import resolve_readings
 from narravant.services.pronunciation_generation import PronunciationCancelled, PronunciationGenerationService
@@ -193,7 +195,12 @@ def _validate_size(payload, settings):
         raise HTTPException(422, "source_too_large")
 
 
-@router.post("/generations", response_model=TaskAcceptedResponse, status_code=202)
+@router.post(
+    "/generations",
+    response_model=TaskAcceptedResponse,
+    status_code=202,
+    dependencies=[Depends(require_gemini_credentials)],
+)
 async def generate_dictionary(
     payload: DictionaryRequest,
     background: BackgroundTasks,
@@ -254,7 +261,7 @@ async def generate_dictionary(
                     task_id,
                     {"code": "GENERATION_FAILED", "message": "読み候補を作成できませんでした。", "retryable": True},
                 )
-        except Exception:
+        except Exception as exc:
             if cancelled():
                 row = tasks.repository.get(task_id)
                 if row and row["status"] == TaskStatus.CANCEL_REQUESTED.value:
@@ -262,7 +269,8 @@ async def generate_dictionary(
             else:
                 tasks.fail(
                     task_id,
-                    {"code": "GENERATION_FAILED", "message": "読み候補を作成できませんでした。", "retryable": True},
+                    gemini_task_error(exc)
+                    or {"code": "GENERATION_FAILED", "message": "読み候補を作成できませんでした。", "retryable": True},
                 )
 
     background.add_task(run)

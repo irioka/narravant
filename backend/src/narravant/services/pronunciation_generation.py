@@ -18,6 +18,7 @@ from narravant.domain.pronunciation import (
     ReadingModel,
     infer_pronunciation_format,
 )
+from narravant.services.gemini_access import gemini_task_error
 from narravant.services.pronunciation import ordinary_ranges
 
 logger = logging.getLogger(__name__)
@@ -250,6 +251,8 @@ class PronunciationGenerationService:
                 except PronunciationCancelled:
                     raise
                 except Exception as exc:
+                    if not completed and gemini_task_error(exc):
+                        raise
                     diagnostics.append("window_failed")
                     # Log only fixed stages and counts; exceptions can contain manuscript/readings.
                     logger.warning(

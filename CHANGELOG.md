@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0]
+
+### Added
+
+- First desktop edition with a ZIP for Windows 11 x64 and a DMG for macOS on Apple silicon. Both packages include the app and the local Python backend.
+- Set the Gemini API key in desktop Settings. The app protects the key with the operating system and supports opening, editing, saving, and exporting local documents without one.
+- Desktop file menus, keyboard shortcuts, About and Settings dialogs, and local logs with configurable retention and rotation. The main window opens centered at up to 1600 × 960 logical pixels and fits the available screen area.
+
+### Changed
+
+- The desktop app uses an OS-specific library and settings folder. Transfer individual documents from the web version with Native JSON v2. Use `make run` to start the web version.
+
+### Fixed
+
+- Renaming a document in the library updates its suggested Export filenames immediately. A repeated submit from the title editor can no longer produce an erroneous conflict message.
+
 ## [0.10.0] - 2026-12-03
 
 ### Changed

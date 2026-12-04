@@ -1,10 +1,11 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { CreateVoiceResult, VoiceSummary } from '@/api/voices'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { listVoiceRegistryLabels, type CreateVoiceResult, type VoiceSummary } from '@/api/voices'
 import { voiceLibraryKey } from './voice-assignments'
 import { VoiceLibraryDialog } from './VoiceLibraryDialog'
 
 interface VoiceLibraryContextValue {
   voicesById: Readonly<Record<string, VoiceSummary>>
+  localDisplayNames: ReadonlyMap<string, string>
   openManagement(): void
   mergeVoices(voices: VoiceSummary[]): void
   markDeleted(voice: VoiceSummary): void
@@ -16,6 +17,22 @@ const VoiceLibraryContext = createContext<VoiceLibraryContextValue | undefined>(
 
 export function VoiceLibraryProvider({ children }: { children: ReactNode }) {
   const [voicesById, setVoicesById] = useState<Record<string, VoiceSummary>>({})
+  const [localDisplayNames, setLocalDisplayNames] = useState<ReadonlyMap<string, string>>(() => new Map())
+  useEffect(() => {
+    if (!window.narravantDesktop) return
+    const controller = new AbortController()
+    void listVoiceRegistryLabels(controller.signal).then((labels) => {
+      if (controller.signal.aborted) return
+      const names = new Map<string, string>()
+      for (const { voice_id, display_name } of labels) {
+        if (display_name) names.set(voice_id, display_name)
+      }
+      setLocalDisplayNames(names)
+    }).catch(() => {
+      // An unavailable registry leaves assignment IDs visible.
+    })
+    return () => controller.abort()
+  }, [])
   const deletedIds = useRef(new Set<string>())
   const [open, setOpen] = useState(false)
   const returnFocus = useRef<HTMLElement | null>(null)
@@ -47,7 +64,7 @@ export function VoiceLibraryProvider({ children }: { children: ReactNode }) {
     expire_time: null, availability: 'available', expiry_state: 'unknown', last_checked_at: null, usage_count: null,
   }]), [mergeVoices])
   const isDeleted = useCallback((voiceId: string) => deletedIds.current.has(voiceLibraryKey(voiceId)), [])
-  const value = useMemo(() => ({ voicesById, openManagement, mergeVoices, markDeleted, isDeleted, rememberCreatedVoice }), [voicesById, openManagement, mergeVoices, markDeleted, isDeleted, rememberCreatedVoice])
+  const value = useMemo(() => ({ voicesById, localDisplayNames, openManagement, mergeVoices, markDeleted, isDeleted, rememberCreatedVoice }), [voicesById, localDisplayNames, openManagement, mergeVoices, markDeleted, isDeleted, rememberCreatedVoice])
   return <VoiceLibraryContext.Provider value={value}>{children}<VoiceLibraryDialog onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus.current?.focus() }} open={open} onOpenChange={setOpen} onVoicesChange={mergeVoices} onVoiceDeleted={markDeleted} /></VoiceLibraryContext.Provider>
 }
 

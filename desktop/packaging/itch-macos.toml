@@ -1,0 +1,4 @@
+[[actions]]
+name = "play"
+path = "NARRAVANT.app"
+platform = "osx"

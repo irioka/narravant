@@ -1,0 +1,129 @@
+{
+    "format": "narravant-native",
+    "format_version": 2,
+    "exported_at": "2026-11-29T00:00:00.000Z",
+    "document": {
+        "pronunciation_dictionary": {
+            "schema_version": 1,
+            "initialization": "completed",
+            "entries": [
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "language_code": "en-US",
+                    "surface": "LED",
+                    "reading": "L E D",
+                    "reading_format": "letter_spelling",
+                    "scope": {
+                        "type": "document"
+                    }
+                }
+            ]
+        },
+        "title": "Synthetic Lighthouse",
+        "source_fountain": "Title: Synthetic Lighthouse\n\nINT. LIGHTHOUSE - NIGHT #1#\n\n@Mina\nThe LED is glowing.\n",
+        "metadata": {
+            "title": "Synthetic Lighthouse",
+            "logline": "Light the beacon",
+            "synopsis": "Light the beacon",
+            "theme_setting": "Light the beacon"
+        },
+        "analysis": {
+            "status": "completed",
+            "turning_points": [
+                {
+                    "tp_number": 1,
+                    "availability": "identified",
+                    "scene_number": 1,
+                    "change": "Light the beacon",
+                    "involved_characters": [
+                        {
+                            "name": "Mina",
+                            "goal": "Light the beacon",
+                            "conflict": "Light the beacon",
+                            "choice": "Light the beacon",
+                            "action": "Light the beacon",
+                            "change": "Light the beacon"
+                        }
+                    ],
+                    "reason": null
+                },
+                {
+                    "tp_number": 2,
+                    "availability": "not_applicable",
+                    "scene_number": null,
+                    "change": null,
+                    "involved_characters": [],
+                    "reason": "No corresponding turn"
+                },
+                {
+                    "tp_number": 3,
+                    "availability": "not_applicable",
+                    "scene_number": null,
+                    "change": null,
+                    "involved_characters": [],
+                    "reason": "No corresponding turn"
+                },
+                {
+                    "tp_number": 4,
+                    "availability": "not_applicable",
+                    "scene_number": null,
+                    "change": null,
+                    "involved_characters": [],
+                    "reason": "No corresponding turn"
+                },
+                {
+                    "tp_number": 5,
+                    "availability": "not_applicable",
+                    "scene_number": null,
+                    "change": null,
+                    "involved_characters": [],
+                    "reason": "No corresponding turn"
+                }
+            ],
+            "characters": [
+                {
+                    "name": "Mina",
+                    "external_goal": "Light the beacon",
+                    "internal_need": "Light the beacon",
+                    "fear_or_cost": "Light the beacon",
+                    "obstacle": "Light the beacon",
+                    "choice": "Light the beacon",
+                    "agency": "Light the beacon",
+                    "goal_to_outcome": "Light the beacon",
+                    "related_turning_points": [
+                        1
+                    ],
+                    "voice_traits": "Light voice"
+                }
+            ]
+        },
+        "emotion_arc": {
+            "valence": [
+                4
+            ],
+            "tension": [
+                0
+            ],
+            "characters": {
+                "Mina": [
+                    4
+                ]
+            }
+        },
+        "narrator": {
+            "voice_traits": "Light voice"
+        },
+        "voice_assignments": [
+            {
+                "speaker": "Mina",
+                "voice_id": "voice_spike_1",
+                "voice_traits": "Light voice"
+            },
+            {
+                "speaker": "Narrator",
+                "voice_id": "voice_spike_2",
+                "voice_traits": "Light voice"
+            }
+        ]
+    }
+}

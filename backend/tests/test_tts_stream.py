@@ -32,6 +32,9 @@ class _StubResponse:
     async def aread(self) -> bytes:
         return self._detail
 
+    async def aiter_bytes(self, chunk_size: int | None = None):
+        yield self._detail
+
     async def aiter_lines(self):
         for line in self._lines:
             yield line
@@ -114,6 +117,8 @@ async def test_gemini_tts_retries_transient_503_before_audio(monkeypatch: pytest
     assert _StubAsyncClient.responses == []
     assert len(_StubAsyncClient.requests) == 2
     for _, kwargs in _StubAsyncClient.requests:
+        assert kwargs["headers"]["x-goog-api-key"] == "test"
+        assert kwargs["params"] == {"alt": "sse"}
         assert {item["category"]: item["threshold"] for item in kwargs["json"]["safetySettings"]} == {
             "HARM_CATEGORY_HARASSMENT": threshold,
             "HARM_CATEGORY_HATE_SPEECH": threshold,
@@ -121,6 +126,21 @@ async def test_gemini_tts_retries_transient_503_before_audio(monkeypatch: pytest
             "HARM_CATEGORY_DANGEROUS_CONTENT": threshold,
         }
         assert "safetySettings" not in kwargs["json"]["generationConfig"]
+
+
+async def test_gemini_tts_invalid_key_has_safe_typed_playback_error(monkeypatch: pytest.MonkeyPatch):
+    detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}
+    payload = {"error": {"message": "Synthetic private upstream text", "details": [detail]}}
+    _StubAsyncClient.responses = [_StubResponse(400, detail=json.dumps(payload).encode())]
+    monkeypatch.setattr("narravant.services.tts.httpx.AsyncClient", _StubAsyncClient)
+    client = GeminiTtsClient(api_key="synthetic-key")
+    plan = build_playback_plan({
+        "source_fountain": "INT. ROOM - DAY #1#\n\nAction.",
+        "voice_assignments": [{"speaker": "Narrator", "voice_id": "voice_synthetic"}],
+    })
+    events = [event async for event in TtsPlaybackCoordinator(client).run_stream(plan.utterances)]
+    assert events[-1]["type"] == "error" and events[-1]["code"] == "GEMINI_KEY_INVALID"
+    assert "Synthetic private upstream text" not in events[-1]["message"]
 
 
 @pytest.mark.asyncio
@@ -155,15 +175,16 @@ async def test_gemini_tts_rejects_custom_two_speaker_segment_before_provider_req
 
 @pytest.mark.asyncio
 async def test_gemini_tts_does_not_retry_non_transient_400(monkeypatch: pytest.MonkeyPatch):
-    _StubAsyncClient.responses = [_StubResponse(400, detail=b'{"error":{"status":"INVALID_ARGUMENT"}}')]
+    _StubAsyncClient.responses = [_StubResponse(400, detail=b'{"error":{"message":"synthetic-key"}}')]
     monkeypatch.setattr("narravant.services.tts.httpx.AsyncClient", _StubAsyncClient)
 
-    client = GeminiTtsClient(api_key="test", max_attempts=3, retry_backoff_seconds=0)
-    with pytest.raises(TtsError, match=r"Gemini TTS failed \(400\)"):
+    client = GeminiTtsClient(api_key="synthetic-key", max_attempts=3, retry_backoff_seconds=0)
+    with pytest.raises(TtsError, match=r"Gemini TTS failed \(400\)") as failure:
         async for _ in client.synthesize_stream(text="テスト", voice_id="voice-1"):
             pass
 
     assert _StubAsyncClient.responses == []
+    assert "synthetic-key" not in str(failure.value)
 
 
 @pytest.mark.asyncio

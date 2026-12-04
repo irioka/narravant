@@ -24,6 +24,7 @@ vi.mock('@/api/voices', async () => {
     createVoice: vi.fn(),
     deleteVoice: vi.fn(),
     getVoice: vi.fn(),
+    listVoiceRegistryLabels: vi.fn(),
     getVoiceUsages: vi.fn(),
     listVoices: vi.fn(),
     previewVoice: vi.fn(),
@@ -36,7 +37,7 @@ vi.mock('./audio-decoder', async () => {
   return { ...actual, playPcm16: vi.fn().mockResolvedValue(undefined) }
 })
 
-import { createVoice, deleteVoice, getVoice, listVoices, previewVoice } from '@/api/voices'
+import { createVoice, deleteVoice, getVoice, listVoiceRegistryLabels, listVoices, previewVoice } from '@/api/voices'
 import { playPcm16 } from './audio-decoder'
 
 const FOUNTAIN = [
@@ -130,7 +131,7 @@ function availableVoice(voice_id: string): VoiceSummary {
   }
 }
 
-afterEach(() => cleanup())
+afterEach(() => { cleanup(); delete window.narravantDesktop })
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(createVoice).mockReset()
@@ -1088,6 +1089,24 @@ it('shows assigned Voice names and unassigned state before the TP badge', async 
   await waitFor(() => expect(header).toHaveTextContent('Voice: Warm Velvet'))
   expect(header.textContent!.indexOf('Warm Velvet')).toBeLessThan(header.textContent!.indexOf('TP1'))
   expect(screen.getByRole('button', { name: 'ナレーターを開く' })).toHaveTextContent('未割当')
+})
+
+it('renders desktop voice assignments from the local registry and preserves unknown IDs', async () => {
+  window.narravantDesktop = { openSettings: vi.fn(), exportDocument: vi.fn(), onCloseRequest: vi.fn() }
+  vi.mocked(listVoiceRegistryLabels).mockResolvedValue([{ voice_id: 'voice_abc', display_name: 'Local voice' }])
+  const onDraftChange = vi.fn()
+  renderContent({
+    ...documentWithVoice(),
+    voice_assignments: [
+      ...documentWithVoice().voice_assignments!,
+      { speaker: 'Narrator', voice_id: 'voice_unregistered', voice_traits: 'Measured' },
+    ],
+  }, onDraftChange)
+  await waitFor(() => expect(screen.getByLabelText('Aliceを開く')).toHaveTextContent('Local voice'))
+  expect(screen.getByLabelText('ナレーターを開く')).toHaveTextContent('voice_unregistered')
+  expect(getVoice).not.toHaveBeenCalled()
+  expect(listVoices).not.toHaveBeenCalled()
+  expect(onDraftChange).not.toHaveBeenCalled()
 })
 
 it.each([false, true])('shows generated names immediately, deletes replaced temporary voices and restores the original on Cancel (draft=%s)', async (isDraft) => {
