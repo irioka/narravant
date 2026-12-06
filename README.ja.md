@@ -91,7 +91,9 @@ make run
 
 ### デスクトップ版
 
-[GitHub Releases](https://github.com/irioka/narravant/releases) からダウンロードしてください。実行に必要なランタイムは同梱されています。
+[itch デスクトップアプリ](https://itch.io/app)から [itch.io の NARRAVANT](https://irioka-dev.itch.io/narravant) をインストールし、起動できます。
+
+手動で導入する場合は [GitHub Releases](https://github.com/irioka/narravant/releases) からダウンロードしてください。実行に必要なランタイムは同梱されています。
 
 - **Windows 11 x64** — ZIP をすべて展開し、展開先の `NARRAVANT.exe` を開きます。実行ファイルは未署名のため、初回起動時に Windows SmartScreen の警告が表示される場合があります。
 - **macOS (Apple silicon)** — DMG を開き、NARRAVANT を「アプリケーション」にドラッグします。確認済みの macOS バージョンはリリースノートに記載します。

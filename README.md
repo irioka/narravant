@@ -91,7 +91,9 @@ To run each process separately, use `make dev-backend` (FastAPI on port 8000) an
 
 ### Desktop version
 
-Download from [GitHub Releases](https://github.com/irioka/narravant/releases). The packages include the runtime.
+Install and launch NARRAVANT from [its itch.io page](https://irioka-dev.itch.io/narravant) with the [itch desktop app](https://itch.io/app).
+
+For manual installation, download from [GitHub Releases](https://github.com/irioka/narravant/releases). The packages include the runtime.
 
 - **Windows 11 x64** — Extract the entire ZIP and run `NARRAVANT.exe` from the extracted folder. The executable is unsigned, so Windows may show a SmartScreen warning on first launch.
 - **macOS (Apple silicon)** — Open the DMG and drag NARRAVANT to Applications. See the release notes for the tested macOS versions.
