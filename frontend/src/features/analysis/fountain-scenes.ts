@@ -297,7 +297,7 @@ function playbackUtteranceRanges(source: string): Array<{ scene: number; range: 
       if (heading) ranges.push({ scene: currentScene, range: heading.range })
       continue
     }
-    if (currentScene === undefined || isTitlePageLine(text)) continue
+    if (currentScene === undefined) continue
     if (isListenerNoteCandidate(text) || isFountainNote(text)) {
       if (isFountainNote(text) && !text.includes(']]')) inRegularNote = true
       continue
@@ -364,6 +364,7 @@ export function spokenCharacterNames(fountain: string): string[] {
   let currentListener: string | undefined
   let cueHasReaction = false
   let inRegularNote = false
+  let hasSeenScene = false
 
   const flush = () => {
     if (currentCue && cueHasSpeech && !isNarratorSpeaker(currentCue) && !names.includes(currentCue)) {
@@ -401,7 +402,12 @@ export function spokenCharacterNames(fountain: string): string[] {
       if (!line.includes(']]')) inRegularNote = true
       continue
     }
-    if (line === '' || isSceneHeading(line) || isTitlePageLine(line)) {
+    if (isSceneHeading(line)) {
+      hasSeenScene = true
+      flush()
+      continue
+    }
+    if (line === '' || (!hasSeenScene && isTitlePageLine(line))) {
       if (line === '' && currentCue && !cueHasSpeech) continue
       flush()
       continue
@@ -435,6 +441,7 @@ export function firstUtteranceLine(
   let currentListener: string | undefined
   let currentCueHasDialogue = false
   let inRegularNote = false
+  let hasSeenScene = false
 
   for (const raw of lines) {
     const line = raw.trim()
@@ -469,6 +476,7 @@ export function firstUtteranceLine(
       continue
     }
     if (isSceneHeading(line)) {
+      hasSeenScene = true
       if (wantNarrator) {
         const heading = spokenSceneHeading({ text: raw, start: 0, end: raw.length })
         if (heading) return firstSentence(heading.text)
@@ -478,7 +486,7 @@ export function firstUtteranceLine(
       currentCueHasDialogue = false
       continue
     }
-    if (isTitlePageLine(line)) {
+    if (!hasSeenScene && isTitlePageLine(line)) {
       currentSpeaker = undefined
       currentListener = undefined
       currentCueHasDialogue = false

@@ -98,8 +98,10 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
     close: () => Promise.resolve(),
   }
   vi.stubGlobal('AudioContext', class { constructor() { return context } })
-  const source = 'INT. ROOM - DAY #1#\n\n@ナレーター\n' + '前半の合成文です。'.repeat(40) + '\n再開対象の文です。\n\n@ナレーター\n次の発話です。'
-  const start = source.indexOf('再開対象')
+  const resumeSentence = 'Warning: The door is open.'
+  const source = 'Title: Synthetic playback\nAuthor: Test author\n\nINT. ROOM - DAY #1#\n\n@ナレーター\n'
+    + '前半の合成文です。'.repeat(40) + `\n${resumeSentence}\n\n@ナレーター\n次の発話です。`
+  const start = source.indexOf(resumeSentence)
   const end = source.indexOf('\n\n@ナレーター', start)
   const draft = {
     document_id: 'synthetic-scroll', version_id: 1, expected_version: null, title: '合成スクロール',
@@ -140,10 +142,14 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
   await waitFor(() => expect(DraftWebSocket.instances[0]?.sentMessages).toHaveLength(1))
   const scroll = vi.spyOn(scriptScroll, 'scrollTextRangeIntoView')
   const ws = DraftWebSocket.instances[0]
+  expect(JSON.parse(ws.sentMessages[0])).toMatchObject({
+    action: 'start', scene_number: 1, start_utterance_index: 1, start_source_offset: start,
+  })
   ws.onmessage?.({ data: JSON.stringify({ event: 'utterance_start', speaker: 'ナレーター', scene_number: 1, utterance_index: 1 }) })
   ws.onmessage?.({ data: JSON.stringify({ event: 'audio_chunk', data: 'AAA=', buffer_id: 1 }) })
   await waitFor(() => expect(editor.selectionStart).toBe(start))
   expect(editor.selectionEnd).toBe(end)
+  expect(editor.value.slice(editor.selectionStart, editor.selectionEnd)).toBe(resumeSentence)
   expect(scroll).toHaveBeenLastCalledWith(editor, source, { start, end })
   expect(scroll).toHaveBeenCalledTimes(1)
   editor.scrollTop = 500

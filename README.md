@@ -4,7 +4,7 @@
 
 [日本語](README.ja.md)
 
-Version: **0.11.0** — see [CHANGELOG.md](CHANGELOG.md).
+Version: **0.11.1** — see [CHANGELOG.md](CHANGELOG.md).
 
 NARRAVANT is a lightweight, local-first application that uses AI to turn novels and screenplays into [Fountain](https://fountain.io/) audiobook scripts with **narration, character dialogue, and acting directions**, then reads them aloud with Gemini TTS.
 
@@ -13,6 +13,17 @@ NARRAVANT plans and writes novel adaptations with the original **events, charact
 **One Gemini API key covers script generation, voice design, and speech.** The app uses SQLite for local storage. It runs without a GPU, a local model download, or a separate database server. Gemini API calls are billed separately.
 
 Story analysis includes a synopsis, five turning points, and an emotional arc. Background music and sound effects are not supported.
+
+## Download the desktop app
+
+**[Download the latest desktop release from GitHub](https://github.com/irioka/narravant/releases/latest).** The packages include the runtime.
+
+- **Windows 11 x64** — Extract the entire ZIP and run `NARRAVANT.exe` from the extracted folder. The executable is unsigned, so Windows may show a SmartScreen warning on first launch.
+- **macOS (Apple silicon)** — Open the DMG and drag NARRAVANT to Applications. See the release notes for installation details.
+
+You can also install NARRAVANT from [itch.io](https://irioka-dev.itch.io/narravant) with the [itch desktop app](https://itch.io/app). GitHub and itch.io are updated separately.
+
+Enter your Gemini API key in Settings. The operating system protects the key. You can open, edit, save, and export local works without a key.
 
 ## Screenshots
 
@@ -88,17 +99,6 @@ make run
 Open `http://localhost:5173` in your browser.
 
 To run each process separately, use `make dev-backend` (FastAPI on port 8000) and `make dev-frontend` (Vite on port 5173).
-
-### Desktop version
-
-Install and launch NARRAVANT from [its itch.io page](https://irioka-dev.itch.io/narravant) with the [itch desktop app](https://itch.io/app).
-
-For manual installation, download from [GitHub Releases](https://github.com/irioka/narravant/releases). The packages include the runtime.
-
-- **Windows 11 x64** — Extract the entire ZIP and run `NARRAVANT.exe` from the extracted folder. The executable is unsigned, so Windows may show a SmartScreen warning on first launch.
-- **macOS (Apple silicon)** — Open the DMG and drag NARRAVANT to Applications. See the release notes for the tested macOS versions.
-
-Enter your Gemini API key in Settings. The operating system protects the key. You can open, edit, save, and export local works without a key.
 
 ## Basic Usage
 

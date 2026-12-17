@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-バージョン: **0.11.0** — 変更内容は[CHANGELOG.md](CHANGELOG.md)を参照してください。
+バージョン: **0.11.1** — 変更内容は[CHANGELOG.md](CHANGELOG.md)を参照してください。
 
 NARRAVANT は、小説や脚本から、AIで**ナレーション・登場人物の台詞・演技指導を含むオーディオブック用スクリプト**を [Fountain](https://fountain.io/) 形式で生成し、Gemini TTSで朗読する、軽量なローカルアプリケーションです。
 
@@ -13,6 +13,17 @@ NARRAVANT は、小説や脚本から、AIで**ナレーション・登場人物
 **必要な外部サービスの認証情報は、Gemini APIキー1つだけです。** 保存にはSQLiteを使い、GPU・ローカルAIモデルのダウンロード・別途のDBサーバーは不要です。Gemini APIの利用料金は別途発生します。
 
 あらすじ・5つの転換点・感情アークの分析にも対応します。BGM・効果音には対応していません。
+
+## デスクトップ版をダウンロード
+
+**[GitHub から最新版をダウンロード](https://github.com/irioka/narravant/releases/latest)**。実行に必要なランタイムは同梱されています。
+
+- **Windows 11 x64** — ZIP をすべて展開し、展開先の `NARRAVANT.exe` を開きます。実行ファイルは未署名のため、初回起動時に Windows SmartScreen の警告が表示される場合があります。
+- **macOS（Apple Silicon）** — DMG を開き、NARRAVANT を「アプリケーション」にドラッグします。詳しい導入手順はリリースノートを参照してください。
+
+[itch デスクトップアプリ](https://itch.io/app)から [itch.io の NARRAVANT](https://irioka-dev.itch.io/narravant) もインストールできます。GitHub と itch.io はそれぞれ別のタイミングで更新します。
+
+Gemini API キーは設定画面で入力します。キーは OS の機能で保護されます。作品の閲覧・編集・保存・書き出しはキーなしで利用できます。
 
 ## スクリーンショット
 
@@ -88,17 +99,6 @@ make run
 起動後、ブラウザで `http://localhost:5173` にアクセスします。
 
 各プロセスを個別に起動する場合は `make dev-backend`（FastAPI: 8000）と `make dev-frontend`（Vite: 5173）を使います。
-
-### デスクトップ版
-
-[itch デスクトップアプリ](https://itch.io/app)から [itch.io の NARRAVANT](https://irioka-dev.itch.io/narravant) をインストールし、起動できます。
-
-手動で導入する場合は [GitHub Releases](https://github.com/irioka/narravant/releases) からダウンロードしてください。実行に必要なランタイムは同梱されています。
-
-- **Windows 11 x64** — ZIP をすべて展開し、展開先の `NARRAVANT.exe` を開きます。実行ファイルは未署名のため、初回起動時に Windows SmartScreen の警告が表示される場合があります。
-- **macOS (Apple silicon)** — DMG を開き、NARRAVANT を「アプリケーション」にドラッグします。確認済みの macOS バージョンはリリースノートに記載します。
-
-Gemini API キーは設定画面で入力します。キーは OS の機能で保護されます。作品の閲覧・編集・保存・書き出しはキーなしで利用できます。
 
 ## 基本的な使い方
 
