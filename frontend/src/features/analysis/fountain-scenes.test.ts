@@ -102,6 +102,13 @@ describe('firstUtteranceLine', () => {
     expect(firstUtteranceLine(FOUNTAIN, 'ディオニス', NARRATOR)).toBe('この短刀で何をする気だったのか。')
   })
 
+  it('タイトル情報の後にあるコロン付きの台詞を話者の発話として扱う', () => {
+    const source = 'Title: Synthetic test\nAuthor: Test author\n\nINT. ROOM - DAY #1#\n\n@MAYA\nWarning: The door is open.'
+    expect(spokenCharacterNames(source)).toEqual(['MAYA'])
+    expect(firstUtteranceLine(source, 'MAYA', NARRATOR)).toBe('Warning: The door is open.')
+    expect(firstUtteranceLine(source, NARRATOR, NARRATOR)).toBe('ROOM - DAY')
+  })
+
   it('ナレーターは区分と番号を除いたシーン見出しを先に返す', () => {
     expect(firstUtteranceLine(FOUNTAIN, NARRATOR, NARRATOR)).toBe('シラクスの市街 - 昼')
   })
