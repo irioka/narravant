@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NARRAVANT Help | From manuscript to playback</title>
+<link rel="stylesheet" href="../guide.css">
+<link rel="alternate" hreflang="ja" href="../ja/index.html">
+</head>
+<body>
+<header><div><a href="../index.html">NARRAVANT</a><a href="../ja/index.html" hreflang="ja" lang="ja">日本語</a></div></header>
+<main>
+<nav aria-label="Contents">
+<a href="#top">NARRAVANT Help</a>
+<a href="#setup">01　Install and set up</a>
+<a href="#first">02　Your first reading</a>
+<a href="#import">03　Import a manuscript</a>
+<a href="#script">04　Edit, find and replace</a>
+<a href="#analysis">05　Synopsis, arc and turning points</a>
+<a href="#characters">06　Manage characters</a>
+<a href="#voices">07　Create and assign voices</a>
+<a href="#manage">08　Manage and delete voices</a>
+<a href="#reading">09　Pronunciation dictionary</a>
+<a href="#play">10　Start playback</a>
+<a href="#save">11　Save, export and manage files</a>
+<a href="#shorten">12　Create a shorter edition</a>
+<a href="#updates">13　Check for updates</a>
+<a href="#trouble">14　Troubleshooting</a>
+</nav>
+<article id="top">
+<small>NARRAVANT Help　 /　 Web and desktop</small>
+<h1>From manuscript to playback</h1>
+<p class="lead">Import a story or screenplay, choose voices for narration and dialogue, and listen from any sentence. Use the short sample below to try out contrasting voices and edit the script.</p>
+<a class="start" href="#first">Try your first reading</a><a href="#trouble">Troubleshoot a problem</a>
+<aside>AI imports, shortening, emotional arc reanalysis, dictionary generation, voice naming and creation, previews, and playback send data such as text to Gemini and incur API charges. Use material you can share with Gemini. Check usage in Google AI Studio.</aside>
+<section id="setup"><h2>01　Install and set up</h2>
+<h3>Desktop</h3>
+<ol>
+<li>Download the file for your computer from the <a href="https://github.com/irioka/narravant/releases/latest">latest GitHub release</a>.</li>
+<li>On <strong>Windows 11 x64</strong>, extract the entire ZIP, then open <code>NARRAVANT.exe</code>. On <strong>macOS with Apple silicon</strong>, open the DMG and drag NARRAVANT into Applications before opening it. You can also install through the <a href="https://irioka-dev.itch.io/narravant">itch.io app</a>.</li>
+<li>Open <strong>Settings</strong> using the gear icon. Enter your Gemini Developer API key, choose <strong>Save key</strong>, and check for the saved key confirmation. Keep the key out of scripts and support requests.</li>
+<li>To change the interface language, choose <strong>View → Language</strong>.</li>
+</ol>
+<h3>Run the web app locally</h3>
+<p>Install Python 3.12 or later, uv, Node.js 24, npm, and make. Follow the <a href="https://github.com/irioka/narravant/blob/main/README.md">setup instructions</a> to copy <code>.env.example</code> to <code>.env</code> in the project root and set <code>GEMINI_API_KEY</code>. Run these commands from the project root.</p>
+<pre>make init
+make run</pre>
+<p>Open the frontend address shown in the terminal, usually <code>http://localhost:5173</code>. For subsequent sessions, use <code>make run</code>. Select <strong>en</strong> in the top bar for English.</p>
+</section>
+<section id="first"><h2>02　Your first reading</h2>
+<p>In <em>Night at the Lighthouse</em>, a narrator and a lighthouse keeper named Mina take turns speaking.</p>
+<ol>
+<li><a href="lighthouse.fountain" download>Download the sample screenplay</a>. Choose <strong>Import</strong> and select the file.</li>
+<li>Start the import. When it finishes, choose <strong>Open result</strong>. Look for the script in the center and the narrator and Mina on the right.</li>
+<li>In the Characters menu, choose <strong>Generate all voices</strong>. To reuse voices, <a href="#voices">assign each one separately</a>.</li>
+<li>Click the first line of narration and choose <strong>Play</strong>. Listen for the change of speaker as the lights approach the bay. Choose <strong>Save</strong> to keep your work.</li>
+</ol>
+<figure><a href="workbench.png"><img src="workbench.png" width="1600" height="930" alt="The lighthouse script in the center with unassigned narrator and Mina voices on the right"></a><figcaption>The sample before assigning voices. Select the image to enlarge it.</figcaption></figure>
+</section>
+<section id="import"><h2>03　Import a manuscript</h2>
+<p>Choose <code>.txt</code> or <code>.pdf</code> for prose, or <code>.fountain</code> or <code>.fdx</code> for screenplays. To restore a previous export, use <a href="#save">Native JSON</a>.</p>
+<ol>
+<li>Open Import, choose a file, review the settings, and start the import. AI identifies the language of the manuscript. Long manuscripts can take time.</li>
+<li>Close the progress dialog to work on another document while processing continues. Use the Import icon to return to the progress display.</li>
+<li>Save any changes you want to keep in the current document before choosing Open result. Check the speaker names and dialogue in the new script.</li>
+</ol>
+<p>To correct a line assigned to the wrong speaker, edit the speaker cue in the <a href="#script">script</a>. Use the tabs on the left to <a href="#analysis">edit the synopsis and turning points or reanalyze the emotional arc</a>.</p>
+</section>
+<section id="script"><h2>04　Edit, find and replace</h2>
+<h3>Write a Fountain scene</h3>
+<p>Separate the scene heading and dialogue blocks with blank lines. Prefix each speaker with <code>@</code> and put their words on the very next line. Keep the spelling of each name consistent.</p>
+<pre>INT. LIGHTHOUSE - NIGHT
+
+@NARRATOR
+Mina opened the window.
+
+@MINA
+There! Two blue lights.</pre>
+<h3>Undo and redo edits</h3>
+<p>Right-click the script to undo, redo, cut, copy, paste or select all. On desktop, you can also use the <strong>Edit</strong> menu.</p>
+<p>Press <kbd>Ctrl</kbd> + <kbd>Z</kbd> to undo typing or a replacement. Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd> to redo it. Windows also supports <kbd>Ctrl</kbd> + <kbd>Y</kbd>. On Mac, use <kbd>⌘</kbd> in place of <kbd>Ctrl</kbd>. One undo reverses every change made by <strong>Replace all</strong> and restores your selection.</p>
+<p>If your browser blocks clipboard access, use <kbd>Ctrl</kbd> + <kbd>X</kbd> to cut, <kbd>Ctrl</kbd> + <kbd>C</kbd> to copy and <kbd>Ctrl</kbd> + <kbd>V</kbd> to paste.</p>
+<h3>Change “blue” to “white”</h3>
+<ol>
+<li>Stop playback and click the magnifying glass in the script pane. With focus in the script, you can also press <kbd>Ctrl</kbd> + <kbd>F</kbd> or <kbd>⌘</kbd> + <kbd>F</kbd> on Mac.</li>
+<li>Enter <strong>blue</strong> in Find. The sample has two matches. Move between them with the arrows or use <kbd>Enter</kbd> and <kbd>Shift</kbd> + <kbd>Enter</kbd>.</li>
+<li>Enter <strong>white</strong> in Replace with. Choose <strong>Replace</strong> for just the current match or <strong>Replace all</strong> for both.</li>
+<li>Focus returns to the script after replacement. Press <kbd>Esc</kbd> to close the search panel. Review the draft before saving.</li>
+</ol>
+<figure><img src="search.png" alt="Find contains blue, Replace with contains white, and the first of two matches is selected"></figure>
+<p>Search is case-sensitive and includes speaker names and pronunciation markup. Leaving the replacement empty deletes the matching text.</p>
+</section>
+<section id="analysis"><h2>05　Synopsis, arc and turning points</h2>
+<p>Stop playback and select a tab on the left. Choose <strong>OK</strong> to apply your edits, then save the document.</p>
+<h3>Edit the synopsis</h3>
+<p>Open <strong>Synopsis</strong> and click the text to edit it. For example, you can correct character names or the order of events.</p>
+<h3>Reanalyze the emotional arc</h3>
+<p>After editing the script, open <strong>Emotional Arc</strong> and choose <strong>Reanalyze</strong> below the chart. Choose <strong>Reanalyze</strong> again to confirm. AI updates the chart from the current script, including unsaved edits.</p>
+<figure><a href="arc.png"><img src="arc.png" width="552" height="297" loading="lazy" alt="An emotional arc with Valence Similarity and Reanalyze below the chart"></a><figcaption>In this nine-scene example, the blue line shows Valence for the whole story.</figcaption></figure>
+<h3>Compare emotional arc patterns</h3>
+<p>Save the document, then choose <strong>Valence Similarity</strong> on the <strong>Emotional Arc</strong> tab. This compares the emotional highs and lows of the latest saved version with six patterns. They are Rise, Fall, V (Fall-rise), Reverse V (Rise-fall), N (Rise-fall-rise), and Reverse N (Fall-rise-fall).</p>
+<p>A higher percentage means a closer match. For example, if the characters’ fortunes worsen before they improve, look for <strong>V (Fall-rise)</strong>.</p>
+<figure><a href="valence.png"><img src="valence.png" width="384" height="378" loading="lazy" alt="Valence Similarity ranks V (Fall-rise) first at 96.84%"></a><figcaption>The curve reaches its lowest point in scene 5 and then rises. V (Fall-rise) is the closest match.</figcaption></figure>
+<h3>Edit turning points and related people</h3>
+<ol>
+<li>Open <strong>Turning Points</strong>, expand a turning point, and click its details. You can only edit turning points identified in the story.</li>
+<li>Edit <strong>Story Change</strong>. Select a person’s tab to edit their goal, conflict, choice, action, and change in that scene.</li>
+<li>Choose <strong>Add related person</strong> to enter a name and details. To remove someone from this turning point, select their tab and choose <strong>Delete</strong>. Their character profile stays in the document.</li>
+</ol>
+<figure><a href="turning-point.png"><img src="turning-point.png" width="576" height="846" loading="lazy" alt="Turning point editor showing Mina’s goal and action, with Add related person and Delete below"></a><figcaption>Delete removes the person on the selected tab from this turning point.</figcaption></figure>
+</section>
+<section id="characters"><h2>06　Manage characters</h2>
+<h3>Add a character</h3>
+<p>In the <strong>Characters</strong> pane on the right, open the <strong>…</strong> menu and choose <strong>Add character</strong>. Enter a name and choose <strong>Add</strong>. If you add dialogue, use the same name in the <a href="#script">speaker cue</a>.</p>
+<h3>Edit a profile and link turning points</h3>
+<ol>
+<li>Expand the character’s name and click the details to open the editor.</li>
+<li>Edit <strong>Voice traits</strong>. Expand fields such as <strong>External Goal</strong>, <strong>Internal Need</strong>, or <strong>Obstacle</strong> to edit them.</li>
+<li>Under <strong>Related Turning Points</strong>, check the relevant numbers (TP1–TP5). Choose <strong>OK</strong> and save the document.</li>
+</ol>
+<p>To describe what the character chose or did in each scene, use <a href="#analysis">Turning Points</a> on the left.</p>
+<h3>Remove a character</h3>
+<p>Choose the trash icon next to the character, check the name, and choose <strong>Delete</strong>. This removes the profile and the character’s emotional arc. Dialogue and turning point records stay in the document. Edit them separately if needed.</p>
+</section>
+<section id="voices"><h2>07　Create and assign voices</h2>
+<ol>
+<li>In <strong>Characters</strong>, expand the narrator or a character and click their details to open the editor.</li>
+<li>To create a voice, review Voice traits and choose <strong>Generate</strong>. To reuse one, choose <strong>Assign</strong>, preview a candidate, then select <strong>Assign</strong> next to it.</li>
+<li>Enter a short sentence in Check text and choose <strong>Play</strong> to hear the result. Choose <strong>OK</strong> to apply it to your draft, then save the document.</li>
+</ol>
+<aside>Canceling the editor can delete the temporary voice you just generated. Choose OK to keep it.</aside>
+<figure><a href="voice.png"><img src="voice.png" loading="lazy" alt="Mina’s editor showing voice traits, check text, Generate, Assign, and Play"></a><figcaption>Try a short line of dialogue in Check text to compare candidates.</figcaption></figure>
+<h3>Separate sound from delivery</h3>
+<pre>Voice: A clear, firm upper-middle register.
+Delivery: Speak politely with gentle phrase endings.</pre>
+<p>Keep both labels and the line break. Voice describes the sound used to create the voice. Delivery guides the reading.</p>
+<p>If the voice itself sounds different from what you intended, be specific in Voice. Try “A calm male voice with a warm, naturally resonant baritone.” For Delivery, try “Speak slowly and clearly.” Editing these lines leaves the existing voice unchanged. Create a new voice and preview it.</p>
+<p>For new imports, AI combines the intended casting and vocal qualities in names such as “Androgynous Man - Clear Mid” and “Older Woman - Warm Low”. Distinctive voices such as infants or toddlers can omit gender. Use the name to shortlist candidates. If two speakers sound too similar, try a different register or texture, or assign another voice.</p>
+<p>For a boy played by a woman, try “A light, bright upper register voiced by an adult woman” in Voice. For a robot, try “A clear voice with a metallic ring” in Voice and “Speak at a steady pace with little inflection” in Delivery.</p>
+</section>
+<section id="manage"><h2>08　Manage and delete voices</h2>
+<p>Open <strong>Manage Voices</strong> in the toolbar to see voices confirmed in Gemini and check expiration dates. To assign a voice, start in the speaker’s editor.</p>
+<p>With an API key configured, the voice list loads in the background at startup and when you set or change the key. You can edit while it loads. Switching projects keeps saved assignments. To use the original voices again, switch back to a key for the original project.</p>
+<p>Reopen Manage Voices after a connection failure or a change made in another app. Before switching keys, choose OK to keep any temporary voice you want to use.</p>
+<ol>
+<li>Expand <strong>Usages</strong> to check documents and speakers. Consider older versions and any unsaved drafts that might still use the voice.</li>
+<li>Check the voices to remove and choose <strong>Delete selected voices</strong>. Review the list before confirming deletion.</li>
+<li>You can close the dialog while deletion continues. <strong>Stop deleting</strong> skips the remaining voices after the current request. Keep the app running until it finishes.</li>
+<li>Check each entry in Deletion results. Choose <strong>Dismiss results</strong> to hide the record. For an unknown result, choose <strong>Reload</strong> to check again.</li>
+</ol>
+<p>Deleting a voice leaves its assignment in the document. Assign a replacement to affected speakers and save.</p>
+</section>
+<section id="reading"><h2>09　Pronunciation dictionary</h2>
+<p>To set a reading throughout a document, open <strong>Pronunciation Dictionary</strong> on the left.</p>
+<h3>Generate suggestions with AI</h3>
+<p>AI suggests readings when you import a manuscript. Native JSON imports use the dictionary saved in the file. To generate fresh suggestions after editing the script, choose <strong>Generate pronunciation dictionary</strong>. Check the readings, correct any mistakes, and save the document.</p>
+<h3>Add, edit, or delete a word</h3>
+<ol>
+<li>Choose <strong>Add word</strong> and enter the word exactly as it appears in the script. For an existing entry, choose <strong>Edit</strong>.</li>
+<li>Select <strong>Language</strong> and <strong>Pronunciation format</strong>, then enter the reading in <strong>Pronunciation</strong>. For Japanese, choose <strong>Kana</strong> and enter a reading such as <code>ひとけ</code> for <code>人気</code>.</li>
+<li>Choose <strong>OK</strong> and save the document. To remove an entry, choose <strong>Edit</strong>, then <strong>Delete</strong>, and save.</li>
+</ol>
+<p>For English, choose the format that matches how you want to hear the word.</p>
+<ul>
+<li><strong>Letter spelling</strong> reads each letter separately. For <code>API</code>, enter <code>A P I</code> with spaces.</li>
+<li><strong>English respelling</strong> reads the term as a word. For <code>NASA</code>, enter <code>NAS-uh</code>.</li>
+</ul>
+<figure><a href="dictionary.png"><img src="dictionary.png" width="624" height="425" loading="lazy" alt="Pronunciation dictionary showing letter spelling for API and English respelling for NASA"></a><figcaption>Choose Edit to change the pronunciation format or reveal the Delete button at the bottom left.</figcaption></figure>
+<h3>Change one occurrence</h3>
+<p>Type <code>{{API|A P I}}</code>, <code>{{NASA|NAS-uh}}</code>, or <code>{{明日|あした}}</code> directly in the script. The text before the vertical bar is the written form. The text after it guides the reading. Inline readings take priority over the dictionary. Play the surrounding sentence to check the result.</p>
+</section>
+<section id="play"><h2>10　Start playback</h2>
+<p>Click the sentence you want to hear and choose <strong>Play</strong>. The script highlights and scrolls to the current passage. Playback uses your current draft and confirmed voice assignments even before you save.</p>
+<p>In Playback settings, adjust pauses between scenes, between speakers, and between sentences of narration. Compare the result the next time you press Play. These settings last while the document stays open.</p>
+</section>
+<section id="save"><h2>11　Save, export and manage files</h2>
+<p>Save an import result to keep it as a document. Saving edits to an existing document creates a new version. Use History to review versions.</p>
+<p>To move a document, save changes and export Native JSON (<code>.json</code>). On the other computer, import that file, check the script and pronunciation dictionary, and save. The file omits audio and casting labels used for naming. Replace any unavailable voices.</p>
+<h3>Rename a document</h3>
+<p>Double-click its title in the document list, enter a new name, and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel.</p>
+<h3>Delete a document</h3>
+<p>Open the document and choose the trash icon in the top toolbar. Check the title in the confirmation dialog, then choose <strong>Delete</strong>. This cannot be undone. Export Native JSON first if you want to keep a copy.</p>
+</section>
+<section id="shorten"><h2>12　Create a shorter edition</h2>
+<p>Create a shorter script as a separate document. NARRAVANT uses the script you have open, including unsaved edits. Save any changes you want to keep in the original first.</p>
+<ol>
+<li>Choose the scissors icon (<strong>Generate shortened edition</strong>) in the top toolbar. Enter your target in <strong>Target duration (minutes)</strong>.</li>
+<li>In <strong>Instructions (optional)</strong>, describe what to keep or cut. For example, “Keep the moment Mina spots the blue lights and shorten the description of the scenery.” Choose <strong>Generate</strong>.</li>
+<li>Check the estimated duration when processing finishes and choose <strong>Open result</strong>. Review the script, <a href="#voices">assign voices</a>, and choose <strong>Save</strong> to keep it as a separate document.</li>
+</ol>
+<figure><a href="shorten.png"><img src="shorten.png" width="576" height="356" loading="lazy" alt="Generate shortened edition with a five-minute target and instructions about which scene to keep"></a><figcaption>This example sets a five-minute target and specifies what to keep and what to shorten.</figcaption></figure>
+<p>The target is an estimate. Speaking pace and pauses affect the actual duration.</p>
+</section>
+<section id="updates"><h2>13　Check for updates</h2>
+<p>On desktop, choose <strong>Help → Check for Updates</strong> to compare your version with the latest stable release on GitHub. When a newer release is available, choose <strong>Release notes</strong> to review the changes. If a compatible download is available, choose <strong>Download from GitHub</strong> and install it manually.</p>
+<p>The <a href="https://itch.io/app">itch.io app</a> automatically updates copies installed through it. Update browser downloads manually. Release dates on itch.io and GitHub can differ.</p>
+</section>
+<section id="trouble"><h2>14　Troubleshooting</h2>
+<h3>Voice generation failed</h3>
+<p>If the input or settings were rejected, check for personal names or wording that may violate the Generative AI Prohibited Use Policy. Make any necessary changes and try again. If the connection broke, reload Manage Voices and check whether the voice was created before trying again.</p>
+<h3>A voice is missing or playback fails</h3>
+<p>Reload Manage Voices. If the connection fails, check your network and API key. If the assigned voice has expired or was deleted, <a href="#voices">assign another voice</a> and save the document.</p>
+</section>
+<footer><a href="#top">Back to top</a>　·　<a href="https://github.com/irioka/narravant">GitHub</a></footer>
+</article>
+</main>
+</body>
+</html>
