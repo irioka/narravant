@@ -653,3 +653,55 @@ def test_last_invalid_response_checks_stop_before_skipping(stop, monkeypatch, ca
     assert state["calls"] == 2
     assert "scene_edits_skipped" not in caplog.text
     assert "PRIVATE_" not in caplog.text
+
+
+@pytest.mark.parametrize(("language", "wrong", "right"), [
+    ("en", "驚いて", "with surprise"),
+    ("ja", "quietly", "静かに"),
+])
+def test_review_retries_mismatched_style_in_source_language(language, wrong, right):
+    class Client(FakePerformanceClient):
+        def review_scene_performance(self, number, utterances, context, **kwargs):
+            self.scenes.append(kwargs)
+            return PerformanceReviewResult(edits=[TurnPerformance(
+                scene_number=number, utterance_index=0, split_offsets=[],
+                styles=[wrong if len(self.scenes) == 1 else right], insertions=[],
+            )])
+
+    client = Client()
+    source = "INT. ROOM - DAY #1#\n\n@MINA\n" + ("Look!" if language == "en" else "見て！")
+    result = PerformanceReviewService(client, PerformanceReviewConfig()).review_performance(
+        source, SimpleNamespace(metadata={}), source_cards=(), deadline=monotonic() + 10,
+        ensure_not_cancelled=lambda: None, on_progress=lambda _: None,
+        preserve_existing_directions=True, source_language=language,
+    )
+    assert all(scene["source_language"] == language for scene in client.scenes)
+    assert client.scenes[1]["retry_reason"] == "performance_style_language"
+    assert FountainParser.parse(result).all_utterances()[0].performance_direction == right
+
+
+def test_mismatched_review_exhaustion_keeps_spoken_text_and_original_direction():
+    class Client(FakePerformanceClient):
+        def review_scene_performance(self, number, utterances, context, **kwargs):
+            self.scenes.append(kwargs)
+            return PerformanceReviewResult(edits=[TurnPerformance(
+                scene_number=number, utterance_index=1, split_offsets=[],
+                styles=["驚いて"], insertions=[],
+            )])
+
+    source = "INT. ROOM - DAY #1#\n\n@MINA\n(静かに)\nWait.\n\n@MAX\nI am here."
+    client = Client()
+    result = PerformanceReviewService(client, PerformanceReviewConfig(max_attempts=2)).review_performance(
+        source, SimpleNamespace(metadata={}), source_cards=(), deadline=monotonic() + 10,
+        ensure_not_cancelled=lambda: None, on_progress=lambda _: None,
+        preserve_existing_directions=True, source_language="en",
+    )
+    assert len(client.scenes) == 2
+    assert result == source
+
+
+def test_pdf_without_original_text_cannot_prove_a_direction_is_new():
+    from narravant.services.performance_review import remove_mismatched_generated_directions
+
+    script = "INT. ROOM #1#\n\n@MAYA\n(小声で)\nWelcome."
+    assert remove_mismatched_generated_directions(script, None, "en") == script

@@ -60,6 +60,7 @@ from narravant.api.schemas import (
     VoiceAssignmentSchema,
 )
 from narravant.api.sorting import parse_document_sorts
+from narravant.core.content_language import SourceLanguage
 from narravant.core.emotion_arc_resolution import scene_mapping_payload
 from narravant.core.fountain import FountainParser
 from narravant.core.settings import Settings
@@ -294,6 +295,7 @@ async def shorten_document(
     drafts: Annotated[ImportDraftStore, Depends(get_import_draft_store)],
     generation_clients: Annotated[ImportGenerationClients, Depends(get_import_generation_clients)],
     instructions: Annotated[str, Form()] = "",
+    source_language: Annotated[SourceLanguage | None, Form()] = None,
 ) -> TaskAcceptedResponse:
     minutes = _duration_form_value(target_duration_minutes)
     try:
@@ -310,7 +312,7 @@ async def shorten_document(
         instructions,
     )
     task_id = service.start(user.user_id, imported, operation="shorten")
-    background_tasks.add_task(service.run, task_id, content, options=GenerationOptions(policy, title))
+    background_tasks.add_task(service.run, task_id, content, options=GenerationOptions(policy, title, source_language))
     return TaskAcceptedResponse(task_id=task_id, task_type="document_shortening")
 
 
@@ -549,6 +551,7 @@ async def get_document_detail(
             gcs_uri=version_metadata["gcs_uri"],
             generation=metadata.generation,
             source_fountain=data["source_fountain"],
+            source_language=data.get("source_language"),
             capabilities=_document_capabilities(doc_row, user),
             metadata=data["metadata"],
             scenes=scenes_schema,

@@ -19,7 +19,7 @@ describe('progressPhaseLabel', () => {
       'analyzing',
       'pronunciation_dictionary',
     ])
-    expect(schemaPhases.map(progressPhaseLabel)).toEqual([
+    expect(schemaPhases.map(phase => progressPhaseLabel(phase, 'en'))).toEqual([
       'Queued',
       'Cancelling…',
       'Validating Native JSON…',
@@ -30,17 +30,17 @@ describe('progressPhaseLabel', () => {
       'Writing scenes…',
       'Verifying consistency…',
       'Analyzing structure and emotional arc…',
-      'Creating reading suggestions…',
+      'Creating pronunciation suggestions…',
     ])
   })
 
   it('maps client-only terminal phases', () => {
-    expect(progressPhaseLabel('completed')).toBe('Completed')
-    expect(progressPhaseLabel('cancelled')).toBe('Cancelled')
+    expect(progressPhaseLabel('completed', 'en')).toBe('Completed')
+    expect(progressPhaseLabel('cancelled', 'ja')).toBe('キャンセル済み')
   })
 
   it('rejects unknown phases instead of falling back', () => {
-    expect(() => progressPhaseLabel('unknown_phase' as DisplayProgressPhase)).toThrow(
+    expect(() => progressPhaseLabel('unknown_phase' as DisplayProgressPhase, 'en')).toThrow(
       'Unknown progress phase: unknown_phase',
     )
   })

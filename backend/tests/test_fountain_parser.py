@@ -218,9 +218,10 @@ EXT. 深い山奥 - 昼 #1#
 あたりを見回しても、案内人の姿はどこにもない。
 """
 
-    utterances = FountainParser.parse(script).all_utterances()
+    utterances = FountainParser.parse(script, narrator_cue_name="ナレーター").all_utterances()
 
     assert [item.speaker for item in utterances] == ["若い紳士A", "ナレーター"]
+    assert utterances[1].target_type == "narrator"
     assert "紳士Aは犬の死体" in utterances[1].text
 
 

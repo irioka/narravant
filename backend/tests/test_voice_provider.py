@@ -42,7 +42,9 @@ async def test_list_voices_uses_page_token_and_returns_only_allowlisted_custom_m
     assert len(captured) == 1
     assert captured[0]["url"] == "https://generativelanguage.googleapis.com/v1beta/voices"
     assert captured[0]["headers"] == {"x-goog-api-key": "synthetic-key"}
-    assert captured[0]["params"] == {"page_size": "100", "page_token": "previous-token"}
+    assert captured[0]["params"].get_list("type") == ["prompted", "replicated"]
+    assert captured[0]["params"]["page_size"] == "200"
+    assert captured[0]["params"]["page_token"] == "previous-token"
     assert [voice.voice_id for voice in page.voices] == ["voice_prompted_1", "voice_replicated_1"]
     assert page.voices[0].expire_time.isoformat() == "2027-10-15T00:00:00+00:00"
     assert page.voices[0].language_code == "ja-JP"
@@ -281,6 +283,8 @@ async def test_gemini_voice_design_client_delegates_to_sdk_aio_voices(monkeypatc
     assert calls[0][0] == "create"
     assert calls[0][1]["api_version"] == "v1beta"
     assert calls[0][1]["store"] is True
-    assert calls[1] == ("list", {"page_size": 100, "page_token": "tok-1", "api_version": "v1beta"})
+    assert calls[1] == ("list", {
+        "page_size": 200, "type_": ["prompted", "replicated"], "page_token": "tok-1", "api_version": "v1beta",
+    })
     assert calls[2] == ("get", {"id": "voice_sdk_1", "api_version": "v1beta"})
     assert calls[3] == ("delete", {"id": "voice_sdk_1", "api_version": "v1beta"})

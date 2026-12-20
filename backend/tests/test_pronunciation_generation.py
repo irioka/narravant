@@ -605,3 +605,12 @@ def test_provider_pronunciation_value_rejects_prefixes_and_unsupported_character
     )
     with pytest.raises(ValueError, match="invalid_pronunciation_value"):
         anchor_candidate_proposals([{"fragment_id": "0", "text": "API", "language_code": "en-US"}], proposals)
+
+
+@pytest.mark.parametrize("language, code", [("ja", "ja-JP"), ("en", "en-US"), ("und", None), (None, None)])
+def test_generation_passes_only_the_import_language_to_gemini(language, code):
+    analyzer = Analyzer()
+    PronunciationGenerationService(analyzer).generate(
+        SOURCE, PronunciationDictionary(), source_language=language, processing_deadline=monotonic() + 10,
+    )
+    assert json.loads(analyzer.inputs[0])[0]["language_code"] == code

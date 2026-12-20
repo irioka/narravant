@@ -20,8 +20,10 @@ from narravant.api.dependencies import (
     gemini_credential_error,
     get_current_user,
     get_settings,
+    voice_catalog_for,
 )
 from narravant.api.schemas import VoiceAssignmentSchema
+from narravant.core.content_language import SourceLanguage
 from narravant.core.settings import Settings
 from narravant.db.database import DocumentRepository
 from narravant.db.voice_registry import VoiceRegistryRepository
@@ -67,6 +69,7 @@ class DraftPlaybackRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     source_fountain: str = Field(min_length=1)
+    source_language: SourceLanguage | None = None
     voice_assignments: list[VoiceAssignmentSchema]
     pronunciation_dictionary: PronunciationDictionary = Field(default_factory=PronunciationDictionary)
 
@@ -126,6 +129,7 @@ def _build_voice_management_service(websocket: WebSocket, settings) -> VoiceMana
         storage=app_state.storage_client,
         local_owner_id=LOCAL_USER_ID,
         owner_locks=owner_locks,
+        catalog=voice_catalog_for(app_state, settings),
     )
 
 

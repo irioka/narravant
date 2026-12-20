@@ -185,17 +185,58 @@ def test_web_import_backup_and_explicit_restore_preserve_saved_revisions_and_pre
     assert exported.is_file()
 
 
-def test_same_app_version_reopens_generation_and_older_app_refuses_updated_generation(tmp_path, target):
+@pytest.mark.parametrize("version", ["0.11.0", "0.11.1"])
+def test_compatible_upgrade_preserves_generation_for_previous_binary(tmp_path, version):
+    root = tmp_path / "workspace"
+    old = WorkspaceTarget(version, BACKEND_ROOT)
+    original = _active(root, old)
+    file = original.directory / "manifest.json"
+    legacy = json.loads(file.read_text())
+    legacy.pop("minimum_app_version", None)
+    file.write_text(json.dumps(legacy))
+    original = read_active_workspace(root)
+    pointer = (root / "current.json").read_bytes()
+    upgraded = _active(root, WorkspaceTarget("0.12.0", BACKEND_ROOT))
+    _synthetic_document(upgraded.directory / DB_NAME)
+    assert upgraded == original == _active(root, old)
+    assert (root / "current.json").read_bytes() == pointer
+    repo = DocumentRepository(DatabaseManager(str(original.directory / DB_NAME)))
+    assert repo.get_document("work")["title"] == "改題あり"
+
+
+@pytest.mark.parametrize("change", [
+    {"minimum_app_version": "0.13.0"}, {"database_version": 2}, {"config_format": 2},
+    {"state_format": 2}, {"storage_format": "unknown"}, {"minimum_app_version": None},
+])
+def test_future_workspace_must_be_explicitly_compatible(tmp_path, change):
+    root = tmp_path / "workspace"
+    current = WorkspaceTarget("0.12.0", BACKEND_ROOT)
+    future = _active(root, WorkspaceTarget("0.13.0", BACKEND_ROOT))
+    assert _active(root, current) == future
+    file = future.directory / "manifest.json"
+    file.write_text(json.dumps({**json.loads(file.read_text()), **change}))
+    paths = [file, root / "current.json", future.directory / DB_NAME]
+    before = [path.read_bytes() for path in paths]
+    with pytest.raises(WorkspaceError):
+        _active(root, current)
+    assert [path.read_bytes() for path in paths] == before
+
+
+def _next_generation(root, version):
+    target = WorkspaceTarget(version, BACKEND_ROOT)
+    staged = prepare_workspace(root, WorkspaceSource("active_state"), target=target)
+    return activate_workspace(root, staged, expected_current=staged.expected_current)
+
+
+def test_explicit_generation_switch_retains_previous_until_verified(tmp_path, target):
     root = tmp_path / "workspace"
     baseline = _active(root, target)
     assert _active(root, target) == baseline
-    successor = _active(root, WorkspaceTarget(NEXT_APP_VERSION, BACKEND_ROOT))
+    successor = _next_generation(root, NEXT_APP_VERSION)
     assert successor.previous_state_id == baseline.state_id
     assert baseline.directory.is_dir()
-    with pytest.raises(WorkspaceError, match="WORKSPACE_INCOMPATIBLE"):
-        _active(root, target)
     next_target = WorkspaceTarget(LATER_APP_VERSION, BACKEND_ROOT)
-    newest = _active(root, next_target)
+    newest = _next_generation(root, LATER_APP_VERSION)
     assert newest.previous_state_id == successor.state_id
     assert baseline.directory.is_dir()
     with workspace_lock(root):
@@ -216,8 +257,8 @@ def test_retirement_keeps_unmanaged_files_in_the_configuration_folder(tmp_path, 
     old = _active(root, target)
     manual_copy = old.directory / "config.yaml.bak"
     manual_copy.write_text("# synthetic backup\n", encoding="utf-8")
-    _active(root, WorkspaceTarget(NEXT_APP_VERSION, BACKEND_ROOT))
-    current = _active(root, WorkspaceTarget(LATER_APP_VERSION, BACKEND_ROOT))
+    _next_generation(root, NEXT_APP_VERSION)
+    current = _next_generation(root, LATER_APP_VERSION)
     with workspace_lock(root):
         prune_retired_workspaces_locked(root, current, documents_readable=True)
     assert manual_copy.read_text(encoding="utf-8") == "# synthetic backup\n"
@@ -339,7 +380,7 @@ w.prepare_workspace(workspace, source, target=target)
     assert config.read_text(encoding="utf-8") == "{}\n"
     interrupted = {item.name for item in (root / "staging").iterdir()}
     assert interrupted
-    retry = _active(root, WorkspaceTarget(NEXT_APP_VERSION, BACKEND_ROOT))
+    retry = _next_generation(root, NEXT_APP_VERSION)
     assert retry.state_id not in interrupted and retry.previous_state_id == active.state_id
     document = DocumentRepository(DatabaseManager(str(retry.directory / DB_NAME))).get_document("work")
     assert document["title"] == "改題あり"
@@ -368,3 +409,52 @@ def test_registered_sqlite_migration_uses_a_working_copy_and_keeps_prior_schema(
     with closing(sqlite3.connect(active.directory / DB_NAME)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (before,)
     assert json.loads((root / "current.json").read_text())["previous_state_id"] == active.state_id
+
+
+def test_raising_minimum_even_with_same_schema_requires_new_generation(tmp_path):
+    root = tmp_path / "workspace"
+    original = _active(root, WorkspaceTarget("0.11.0", BACKEND_ROOT))
+    target = WorkspaceTarget("0.13.0", BACKEND_ROOT, minimum_app_version="0.13.0")
+    updated = _active(root, target)
+    assert updated.previous_state_id == original.state_id
+    with pytest.raises(WorkspaceError, match="WORKSPACE_INCOMPATIBLE"):
+        _active(root, WorkspaceTarget("0.12.0", BACKEND_ROOT))
+
+
+def test_compatible_upgrade_detects_damaged_history_before_writing(tmp_path):
+    root = tmp_path / "workspace"
+    original = _active(root, WorkspaceTarget("0.11.0", BACKEND_ROOT))
+    path = original.directory / DB_NAME
+    repo = _synthetic_document(path)
+    with repo.db.session() as conn:
+        conn.execute("UPDATE document_versions SET payload_sha256 = 'bad' WHERE version_id = 1")
+    before = path.read_bytes()
+    with pytest.raises(WorkspaceError, match="LIBRARY_INVALID"):
+        _active(root, WorkspaceTarget("0.12.0", BACKEND_ROOT))
+    assert path.read_bytes() == before
+    assert read_active_workspace(root) == original
+
+
+def test_unmarked_future_generation_rejects_older_app(tmp_path):
+    root = tmp_path / "workspace"
+    future = _active(root, WorkspaceTarget("0.13.0", BACKEND_ROOT))
+    file = future.directory / "manifest.json"
+    manifest = json.loads(file.read_text())
+    del manifest["minimum_app_version"]
+    file.write_text(json.dumps(manifest))
+    with pytest.raises(WorkspaceError, match="WORKSPACE_INCOMPATIBLE"):
+        _active(root, WorkspaceTarget("0.12.0", BACKEND_ROOT))
+
+
+def test_compatible_upgrade_refuses_linked_config(tmp_path):
+    root = tmp_path / "workspace"
+    original = _active(root, WorkspaceTarget("0.11.1", BACKEND_ROOT))
+    external = tmp_path / "external.yaml"
+    external.write_text("{}")
+    try:
+        (original.directory / "config.yaml").symlink_to(external)
+    except OSError:
+        pytest.skip("Symbolic links unavailable")
+    with pytest.raises(WorkspaceError, match="PATH_INVALID"):
+        _active(root, WorkspaceTarget("0.12.0", BACKEND_ROOT))
+    assert external.read_text() == "{}"

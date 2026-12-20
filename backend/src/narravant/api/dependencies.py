@@ -26,7 +26,7 @@ from narravant.services.narrative_adaptation import (
 from narravant.services.tasks import TaskManager
 from narravant.services.vertex_analysis import VertexDocumentAnalyzer
 from narravant.services.voice_design import VoiceDesignClient, create_voice_design_client
-from narravant.services.voice_management import VoiceManagementService
+from narravant.services.voice_management import VoiceCatalog, VoiceManagementService
 from narravant.services.voice_naming import GeminiVoiceNameClient, VoiceNameClient, VoiceNamingService
 from narravant.storage.protocol import ScriptStorageClient
 
@@ -192,9 +192,21 @@ def get_voice_design_client(
     return create_voice_design_client(settings)
 
 
-def get_voice_management_service(
+def voice_catalog_for(state: State, settings: Settings) -> VoiceCatalog:
+    # An operation admitted before a credential change must never use the new catalog.
+    if settings is not getattr(state, "settings", None):
+        retired = VoiceCatalog()
+        retired.retire()
+        return retired
+    if not hasattr(state, "voice_catalog"):
+        state.voice_catalog = VoiceCatalog()
+    return state.voice_catalog
+
+
+async def get_voice_management_service(
     request: Request,
     provider: Annotated[VoiceDesignClient, Depends(get_voice_design_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
     registry: Annotated[VoiceRegistryRepository, Depends(get_voice_registry_repo)],
     documents: Annotated[DocumentRepository, Depends(get_document_repo)],
     storage: Annotated[ScriptStorageClient, Depends(get_storage_client)],
@@ -211,6 +223,7 @@ def get_voice_management_service(
         storage,
         local_owner_id=LOCAL_USER_ID,
         owner_locks=owner_locks,
+        catalog=voice_catalog_for(request.app.state, settings),
     )
 
 

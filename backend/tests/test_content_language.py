@@ -4,28 +4,12 @@ import pytest
 
 from narravant.core.content_language import (
     ContentLanguageMismatch,
-    infer_source_language,
     source_language_instruction,
     validate_text_language,
 )
 
 EN = "The river rose, and she knew that her friend must find shelter with the group."
 JA = "川の水が増えたため、少女は友人と一緒に安全な小屋を探しました。二人は協力しながら出口を見つけました。"
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        (EN, "en"),
-        (JA, "ja"),
-        ("MAYA", "und"),
-        ("山河天地", "und"),
-        ("El río creció mientras una joven buscaba un refugio seguro para su amiga.", "und"),
-        (EN + " 桜", "en"),
-    ],
-)
-def test_source_language_is_conservative(text: str, expected: str) -> None:
-    assert infer_source_language(text) == expected
 
 
 def test_japanese_output_for_english_source_is_rejected() -> None:

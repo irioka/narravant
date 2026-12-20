@@ -11,7 +11,6 @@ from narravant.domain.pronunciation import PronunciationDictionary, Pronunciatio
 from narravant.services.pronunciation import (
     has_ordinary_surface,
     ordinary_ranges,
-    reading_language,
     resolve_readings,
 )
 
@@ -36,7 +35,6 @@ def build_pronunciation_draft(source, parsed, original, candidates, check):
             continue
         groups.setdefault(candidate.entry.surface, []).append((bounds, candidate.entry))
 
-    language = reading_language(parsed)
     for surface, group in sorted(groups.items(), key=lambda pair: -len(pair[0])):
         check()
         existing = [e for e in entries if e.surface == surface]
@@ -56,7 +54,7 @@ def build_pronunciation_draft(source, parsed, original, candidates, check):
             check()
             if surface not in u.text:
                 continue
-            for hint in resolve_readings(u, selection, language_code=language).hints:
+            for hint in resolve_readings(u, selection).hints:
                 if hint.entry_id == str(probe.id):
                     bounds = source_range(source, u, hint.start, hint.end)
                     if bounds:
@@ -152,12 +150,11 @@ def _consolidate_uniform_readings(source, parsed, entries, check):
     # Prove that removing markup retains every explicit reading and utterance identity.
     restored = FountainParser.parse(output)
     dictionary = PronunciationDictionary(entries=updated)
-    language = reading_language(restored)
     found = {}
     try:
         for u in restored.all_utterances():
             check()
-            for hint in resolve_readings(u, dictionary, language_code=language).hints:
+            for hint in resolve_readings(u, dictionary).hints:
                 bounds = source_range(output, u, hint.start, hint.end)
                 if bounds is not None:
                     found[(*bounds, hint.surface)] = (

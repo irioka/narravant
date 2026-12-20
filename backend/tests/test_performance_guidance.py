@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from narravant.core.fountain import FountainParser
-from narravant.core.speech_notation import parse_speech_notation, spoken_text_by_speaker
+from narravant.core.speech_notation import parse_speech_notation, spoken_turns
 from narravant.services.performance_review import InlineCue, TurnPerformance, apply_performance_review
 from narravant.services.playback import build_playback_plan
 from narravant.services.speech_segments import build_speech_segments
@@ -84,7 +84,7 @@ def test_all_supported_tags_survive_review_parser_segmentation_and_tts_payload()
     assert len(utterances) == len(plan.utterances) == len(DOCUMENTED_TAGS)
     for tag, utterance, planned in zip(DOCUMENTED_TAGS, utterances, plan.utterances, strict=True):
         notation = parse_speech_notation(utterance.text)
-        assert spoken_text_by_speaker("MINA", notation) == {"MINA": "Hello."}, tag
+        assert spoken_turns("MINA", notation) == (("MINA", "Hello."),), tag
         assert notation.tokens[0].kind == ("pause" if tag in {"short pause", "long pause"} else "vocal"), tag
         segments = build_speech_segments(planned)
         assert len(segments) == 1, tag
@@ -107,7 +107,7 @@ def test_frontend_and_backend_share_the_documented_tag_set():
     assert set(match.group(1).split("|")) == set(DOCUMENTED_TAGS)
 
 
-def test_conversion_and_review_share_abstract_first_policy_and_full_tag_rules(monkeypatch):
+def test_fountain_generation_and_review_share_performance_policy(monkeypatch):
     from narravant.services.performance_guidance import TAG_SELECTION_RULES, build_performance_guidance
     from narravant.services.performance_review import PerformanceContext
     from narravant.services.vertex_analysis import FOUNTAIN_PERFORMANCE_GUIDE, CollectedStream, VertexDocumentAnalyzer
@@ -121,6 +121,21 @@ def test_conversion_and_review_share_abstract_first_policy_and_full_tag_rules(mo
     assert "NEVER require a tag count or variety quota" in policy
     assert all(f"<{tag}>" in policy for tag in DOCUMENTED_TAGS)
     assert policy in FOUNTAIN_PERFORMANCE_GUIDE
+    for rule in (
+        "Parentheticals are optional",
+        "Never output an utterance made only of tags",
+        "Do not add the same direction to every turn",
+        "Do not duplicate an existing parenthetical or narrator cue",
+        "Do not add pause tags at every punctuation mark",
+        "[[listener:話者名]]",
+        "Gemini custom voice overlap playback is unsupported in this release",
+        "For newly adapted prose, narrate simultaneous speech with @Narrator or @ナレーター",
+        "or use sequential individual turns when natural",
+        "Do not invent a combined character cue to simulate multiple voices",
+        "Preserve who said what and the meaning of their shared words",
+        "Preserve any existing listener note or pipe reaction",
+    ):
+        assert rule in FOUNTAIN_PERFORMANCE_GUIDE
     assert "Return only the requested structured edits" not in FOUNTAIN_PERFORMANCE_GUIDE
     assert "Frozen-text review must preserve" not in FOUNTAIN_PERFORMANCE_GUIDE
     client = VertexDocumentAnalyzer.__new__(VertexDocumentAnalyzer)
@@ -140,7 +155,9 @@ def test_conversion_and_review_share_abstract_first_policy_and_full_tag_rules(mo
         source_cards=[],
         deadline=12345,
         preserve_existing_directions=False,
+        source_language="en",
     )
+    assert "Write new performance directions in English" in captured[0]["contents"]
     assert policy in captured[0]["contents"]
     schema = captured[0]["config"]["response_json_schema"]
     assert set(schema["$defs"]["InlineCue"]["properties"]["tag"]["enum"]) == set(DOCUMENTED_TAGS)

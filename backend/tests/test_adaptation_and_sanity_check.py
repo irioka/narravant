@@ -1,9 +1,10 @@
-"""脚色プロンプトと脚本構造の整合性検証。"""
+"""Screenplay normalization, scene verification, revision and structural checks."""
 
 from __future__ import annotations
 
 import pytest
 
+from narravant.core.content_language import NormalizedScreenplay
 from narravant.core.fountain import FountainParser
 from narravant.db.database import DatabaseManager, DocumentRepository, TaskRepository
 from narravant.domain.import_duration import GenerationDefaults
@@ -16,7 +17,7 @@ from narravant.services.ingestion import (
 from narravant.services.narrative_adaptation import SourceKind, TextSourceClassification
 from narravant.services.tasks import EphemeralTaskEvents, TaskManager
 from narravant.services.vertex_analysis import (
-    CONVERSION_PROMPT,
+    FOUNTAIN_PERFORMANCE_GUIDE,
     CanonicalAnalysis,
     VertexDocumentAnalyzer,
     normalize_single_conversion_scene_numbers,
@@ -29,8 +30,8 @@ class StubEmptyAnalyzer:
     def __init__(self, fountain: str) -> None:
         self.fountain = fountain
 
-    def normalize_screenplay_text(self, *_args, **_kwargs) -> str:
-        return self.fountain
+    def normalize_screenplay_text(self, *_args, **_kwargs) -> NormalizedScreenplay:
+        return NormalizedScreenplay(self.fountain, "und")
 
     def normalize_screenplay_pdf(self, *_args, **_kwargs) -> str:
         return self.fountain
@@ -46,10 +47,10 @@ class StubEmptyAnalyzer:
 
 class StubAdapter:
     def classify_text(self, *_args, **_kwargs) -> TextSourceClassification:
-        return TextSourceClassification(source_type=SourceKind.SCREENPLAY)
+        return TextSourceClassification(source_language="und", source_type=SourceKind.SCREENPLAY)
 
-    def classify_pdf(self, *_args, **_kwargs) -> SourceKind:
-        return SourceKind.SCREENPLAY
+    def classify_pdf(self, *_args, **_kwargs) -> TextSourceClassification:
+        return TextSourceClassification(source_type=SourceKind.SCREENPLAY, source_language="und")
 
 
 def _create_service(analyzer: object) -> tuple[ImportService, TaskManager]:
@@ -83,32 +84,13 @@ def _create_service(analyzer: object) -> tuple[ImportService, TaskManager]:
     return service, tasks
 
 
-def test_conversion_prompt_relaxes_creation_constraint() -> None:
-    """CONVERSION_PROMPT must allow audiobook-friendly creative adaptation."""
-    assert "must not invent events, characters" not in CONVERSION_PROMPT
-    assert "audiobook" in CONVERSION_PROMPT.lower() or "audio" in CONVERSION_PROMPT.lower()
-
-
-def test_conversion_prompt_requires_contextual_original_performance_direction() -> None:
-    """Directions should be selective and distinguish sustained acting from momentary tags."""
-    assert "immediate situation" in CONVERSION_PROMPT
-    assert "dialogue's wording" in CONVERSION_PROMPT
-    assert "Do not merely copy" in CONVERSION_PROMPT
-    assert "Parentheticals are optional" in CONVERSION_PROMPT
-    assert "Do not add the same direction to every turn" in CONVERSION_PROMPT
-    assert "Do not add pause tags at every punctuation mark" in CONVERSION_PROMPT
-    assert "<short pause>" in CONVERSION_PROMPT
-    assert "<breath>" in CONVERSION_PROMPT
-    assert "[[listener:話者名]]" in CONVERSION_PROMPT
-
-
 def test_screenplay_normalization_prompt_uses_shared_d8_performance_rules() -> None:
     analyzer = object.__new__(VertexDocumentAnalyzer)
     captured = {}
 
     def convert(**kwargs):
         captured.update(kwargs)
-        return "Title: Synthetic\\n\\n=== NARRAVANT FOUNTAIN COMPLETE ==="
+        return NormalizedScreenplay("Title: Synthetic", "en")
 
     analyzer._convert_with_continuation = convert
     analyzer.normalize_screenplay_text(
@@ -119,12 +101,8 @@ def test_screenplay_normalization_prompt_uses_shared_d8_performance_rules() -> N
     analyzer.normalize_screenplay_pdf(b"synthetic pdf bytes")
     pdf_prompt = captured["initial_contents"][0]
 
-    for prompt in (text_prompt, pdf_prompt):
-        assert "Parentheticals are optional" in prompt
-        assert "Do not add the same direction to every turn" in prompt
-        assert "Do not duplicate an existing parenthetical or narrator cue" in prompt
-        assert "Do not add pause tags at every punctuation mark" in prompt
-        assert "[[listener:話者名]]" in prompt
+    assert FOUNTAIN_PERFORMANCE_GUIDE in text_prompt
+    assert FOUNTAIN_PERFORMANCE_GUIDE in pdf_prompt
 
 
 def test_scene_verification_returns_structured_rooted_issues() -> None:
@@ -278,15 +256,9 @@ def test_scene_reviser_receives_draft_source_and_all_quality_issues() -> None:
     assert "The first draft drops the decision." in prompt
     assert "Synthetic analysis" in prompt
     assert "Keep the reason explicit." in prompt
-    assert "Parentheticals are optional" in prompt
+    assert FOUNTAIN_PERFORMANCE_GUIDE in prompt
     assert "Use only the exact names in planned_scene.characters for character cues" in prompt
     assert "The application supplies the heading and number from the plan." in prompt
-
-
-def test_conversion_prompt_replaces_only_plot_irrelevant_minor_roles_with_narration() -> None:
-    assert "no distinctive voice or identity" in CONVERSION_PROMPT
-    assert "rewrite that" in CONVERSION_PROMPT.lower()
-    assert "only case" in CONVERSION_PROMPT.lower()
 
 
 def test_analysis_prompt_separates_stable_voice_traits_from_scene_direction() -> None:
@@ -297,7 +269,8 @@ def test_analysis_prompt_separates_stable_voice_traits_from_scene_direction() ->
     assert "one or two concise sentences per section" in prompt
     assert "scene-specific emotions" in prompt
     assert "Fountain parentheticals and TTS speech style" in prompt
-    assert "natural human voice only" in prompt
+    assert "For human speakers describe a natural human voice" in prompt
+    assert "robot or speaking machine" in prompt
     assert "figurative comparisons" in prompt
     assert "Do not assert a concrete age unless it is supported by the source character information" in prompt
     assert "Do not put scene-specific pace, pauses, emphasis, or line delivery in voice_traits" in prompt
@@ -349,7 +322,7 @@ def test_conversion_normalization_wraps_bare_narration_with_narrator_cue() -> No
     """Generated prose must not leave read-aloud narration as Fountain action."""
     fountain = "Title: 夕暮れ\n\nEXT. 港 - 夕方 #1#\n\n波が静かに岸を打つ。\n\n@メロス\n(不安げに)\n誰かいるのか。"
 
-    canonical = normalize_single_conversion_scene_numbers(fountain)
+    canonical = normalize_single_conversion_scene_numbers(fountain, source_language="ja")
 
     assert "@ナレーター\n(自然な語り口で)\n波が静かに岸を打つ。" in canonical
     parsed = FountainParser.parse(canonical)
@@ -363,7 +336,7 @@ def test_conversion_normalization_preserves_fullwidth_narrator_direction() -> No
     """Existing Japanese parentheticals count as guidance during normalization."""
     fountain = "Title: 夕暮れ\n\nEXT. 港 - 夕方 #1#\n\n（息をひそめて）\n\n波が静かに岸を打つ。"
 
-    canonical = normalize_single_conversion_scene_numbers(fountain)
+    canonical = normalize_single_conversion_scene_numbers(fountain, source_language="ja")
 
     assert "@ナレーター\n（息をひそめて）\n\n波が静かに岸を打つ。" in canonical
     assert "（自然な語り口で）" not in canonical

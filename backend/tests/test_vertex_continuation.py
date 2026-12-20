@@ -25,7 +25,7 @@ def test_continuation_max_attempts_includes_initial_conversion(max_attempts) -> 
     def collect(**kwargs):
         requests.append(kwargs)
         return CollectedStream(
-            "# TYPE: SCREENPLAY\nTitle: Story\n\nINT. ROOM - DAY #1#\n\nA synthetic scene.",
+            "Title: Story\n\nINT. ROOM - DAY #1#\n\nA synthetic scene.",
             70,
             ("MAX_TOKENS",),
         )
@@ -34,10 +34,11 @@ def test_continuation_max_attempts_includes_initial_conversion(max_attempts) -> 
     with pytest.raises(ValueError, match="exhausted continuation attempts"):
         analyzer._convert_with_continuation(
             initial_contents="initial",
-            continuation_contents=lambda _: "next",
+            continuation_contents=lambda _, _lang: "next",
             on_progress=lambda _: None,
             operation="test",
             processing_deadline=None,
+            require_type_header=False,
         )
 
     assert [request["attempt"] for request in requests] == list(range(1, max_attempts + 1))
@@ -62,22 +63,23 @@ def test_continuation_accepts_only_one_final_marker_after_max_tokens() -> None:
 
     result = analyzer._convert_with_continuation(
         initial_contents="initial",
-        continuation_contents=lambda anchor: anchors.append(anchor) or "next",
+        continuation_contents=lambda anchor, _lang: anchors.append(anchor) or "next",
         on_progress=lambda _: None,
         operation="test",
         processing_deadline=None,
+        require_type_header=False,
     )
 
-    assert "# TYPE:" not in result
-    assert "#1#" in result and "#2#" in result
-    assert anchors and "#1#" in anchors[0]
+    assert "#1#" in result.fountain and "#2#" in result.fountain
+    assert "# TYPE:" not in result.fountain
+    assert "#1#" in anchors[0]
 
 
 def test_one_shot_conversion_canonically_renumbers_source_revision_gaps() -> None:
     analyzer = _analyzer(
         [
             CollectedStream(
-                "# TYPE: SCREENPLAY\nTitle: Story\n\nINT. ROOM - DAY #7#\n\nOne.\n\n"
+                "Title: Story\n\nINT. ROOM - DAY #7#\n\nOne.\n\n"
                 "EXT. STREET - NIGHT #12#\n\nTwo.\n=== NARRAVANT FOUNTAIN COMPLETE ===",
                 100,
                 ("STOP",),
@@ -87,21 +89,22 @@ def test_one_shot_conversion_canonically_renumbers_source_revision_gaps() -> Non
 
     result = analyzer._convert_with_continuation(
         initial_contents="initial",
-        continuation_contents=lambda _: "next",
+        continuation_contents=lambda _, _lang: "next",
         on_progress=lambda _: None,
         operation="test",
         processing_deadline=None,
+        require_type_header=False,
     )
 
-    assert "#1#" in result and "#2#" in result
-    assert "#7#" not in result and "#12#" not in result
+    assert "#1#" in result.fountain and "#2#" in result.fountain
+    assert "#7#" not in result.fountain and "#12#" not in result.fountain
 
 
 def test_continuation_rejects_a_repeated_scene_number_across_the_merge_boundary() -> None:
     analyzer = _analyzer(
         [
             CollectedStream(
-                "# TYPE: SCREENPLAY\nTitle: Story\n\nINT. ROOM - DAY #1#\n\nOne.",
+                "Title: Story\n\nINT. ROOM - DAY #1#\n\nOne.",
                 50,
                 ("MAX_TOKENS",),
             ),
@@ -116,10 +119,11 @@ def test_continuation_rejects_a_repeated_scene_number_across_the_merge_boundary(
     with pytest.raises(ValueError, match="duplicate or non-contiguous"):
         analyzer._convert_with_continuation(
             initial_contents="initial",
-            continuation_contents=lambda _: "next",
+            continuation_contents=lambda _, _lang: "next",
             on_progress=lambda _: None,
             operation="test",
             processing_deadline=None,
+            require_type_header=False,
         )
 
 
@@ -127,12 +131,12 @@ def test_continuation_rejects_a_repeated_scene_number_across_the_merge_boundary(
     "stream",
     [
         CollectedStream(
-            "# TYPE: SCREENPLAY\nTitle: Story\n\nINT. ROOM - DAY #1#\n\nOne.",
+            "Title: Story\n\nINT. ROOM - DAY #1#\n\nOne.",
             50,
             ("SAFETY",),
         ),
         CollectedStream(
-            "# TYPE: SCREENPLAY\nTitle: Story\n\nINT. ROOM - DAY #1#\n\nOne.\n=== NARRAVANT FOUNTAIN COMPLETE ===",
+            "Title: Story\n\nINT. ROOM - DAY #1#\n\nOne.\n=== NARRAVANT FOUNTAIN COMPLETE ===",
             50,
             ("MAX_TOKENS",),
         ),
@@ -145,10 +149,11 @@ def test_continuation_fails_closed_for_terminal_or_invalid_streams(
     with pytest.raises(ValueError):
         analyzer._convert_with_continuation(
             initial_contents="initial",
-            continuation_contents=lambda _: "next",
+            continuation_contents=lambda _, _lang: "next",
             on_progress=lambda _: None,
             operation="test",
             processing_deadline=None,
+            require_type_header=False,
         )
 
 
@@ -166,17 +171,16 @@ def test_continuation_accepts_completed_fountain_without_optional_type_header(wr
     analyzer = _analyzer([CollectedStream(text, len(text), ("STOP",))])
     result = analyzer._convert_with_continuation(
         initial_contents="initial",
-        continuation_contents=lambda _: "next",
+        continuation_contents=lambda _, _lang: "next",
         on_progress=lambda _: None,
         operation="test",
         processing_deadline=None,
         require_type_header=False,
     )
-    assert "#1#" in result
-    assert "# TYPE:" not in result
-    assert "```" not in result
-    assert "=== NARRAVANT FOUNTAIN COMPLETE ===" not in result
-    assert "以上で完了です" not in result
+    assert "#1#" in result.fountain
+    assert "```" not in result.fountain
+    assert "=== NARRAVANT FOUNTAIN COMPLETE ===" not in result.fountain
+    assert "以上で完了です" not in result.fountain
 
 
 def test_continuation_rejects_marker_when_scenes_follow_it() -> None:
@@ -194,7 +198,7 @@ def test_continuation_rejects_marker_when_scenes_follow_it() -> None:
     with pytest.raises(ValueError, match="must be the final isolated line"):
         analyzer._convert_with_continuation(
             initial_contents="initial",
-            continuation_contents=lambda _: "next",
+            continuation_contents=lambda _, _lang: "next",
             on_progress=lambda _: None,
             operation="test",
             processing_deadline=None,
@@ -223,12 +227,15 @@ def test_is_transient_vertex_error_classification() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_phase", ["connection", "chunk"])
 @pytest.mark.parametrize(
-    ("code", "status", "message", "expected_status", "expected_reason"),
+    ("failure_phase", "code", "status", "message", "expected_status", "expected_reason"),
     [
-        (400, "INVALID_ARGUMENT", "response_json_schema is too complex", "INVALID_ARGUMENT", "response_schema"),
         (
+            "connection", 400, "INVALID_ARGUMENT", "response_json_schema is too complex",
+            "INVALID_ARGUMENT", "response_schema",
+        ),
+        (
+            "chunk",
             400,
             "INVALID_ARGUMENT",
             "The input token count exceeds the maximum allowed",
@@ -236,15 +243,16 @@ def test_is_transient_vertex_error_classification() -> None:
             "input_token_limit",
         ),
         (
+            "connection",
             400,
             "INVALID_ARGUMENT",
             "max_output_tokens exceeds the allowed range",
             "INVALID_ARGUMENT",
             "output_token_limit",
         ),
-        (403, "PERMISSION_DENIED", "Permission denied", "PERMISSION_DENIED", "unspecified"),
-        (503, "UNAVAILABLE", "Service unavailable", "UNAVAILABLE", "unspecified"),
-        (400, "SYNTHETIC_PRIVATE_STATUS", "Unrecognized failure", "UNKNOWN", "unspecified"),
+        ("connection", 403, "PERMISSION_DENIED", "Permission denied", "PERMISSION_DENIED", "unspecified"),
+        ("chunk", 503, "UNAVAILABLE", "Service unavailable", "UNAVAILABLE", "unspecified"),
+        ("chunk", 400, "SYNTHETIC_PRIVATE_STATUS", "Unrecognized failure", "UNKNOWN", "unspecified"),
     ],
 )
 async def test_terminal_provider_failure_logs_safe_metadata_without_retry_or_payload(
@@ -504,3 +512,44 @@ async def test_collect_stream_text_retries_recitation_with_injected_directive(
     assert "ANTI-RECITATION" not in passed_contents[0]
     assert "ANTI-RECITATION" in passed_contents[1]
     assert "paraphrase" in passed_contents[1].lower()
+
+
+@pytest.mark.parametrize("language", ["ja", "en", "und"])
+def test_screenplay_language_comes_from_gemini_in_normalization(language):
+    body = f"# SOURCE_LANGUAGE: {language}\nTitle: T\n\nINT. ROOM - DAY #1#\n\n@M\nOK."
+    result = CollectedStream(body + "\n=== NARRAVANT FOUNTAIN COMPLETE ===", 100, ("STOP",))
+    analyzer = _analyzer([result])
+    calls = []
+    analyzer._collect_stream_text = lambda **kwargs: calls.append(kwargs) or result
+    draft = analyzer.normalize_screenplay_text("Title: T\n\nINT. ROOM\n\n@M\nOK.")
+    assert draft.source_language == language
+    assert "SOURCE_LANGUAGE" not in draft.fountain
+    assert len(calls) == 1
+    assert "# SOURCE_LANGUAGE" in calls[0]["contents"]
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "# SOURCE_LANGUAGE: invalid\n", "# SOURCE_LANGUAGE: ja\n# SOURCE_LANGUAGE: en\n"]
+)
+def test_screenplay_missing_or_invalid_language_does_not_guess(prefix):
+    result = CollectedStream(
+        prefix + "INT. ROOM #1#\n\n@M\nThe group and her friends were with them.\n=== NARRAVANT FOUNTAIN COMPLETE ===",
+        100, ("STOP",),
+    )
+    with pytest.raises(ValueError, match="source language"):
+        _analyzer([result]).normalize_screenplay_text("INT. ROOM\n\n@M\nYes.")
+
+
+def test_normalization_continuation_keeps_gemini_language():
+    responses = iter([
+        CollectedStream("# SOURCE_LANGUAGE: en\nTitle: T\n\nINT. ROOM - DAY #1#\n\n@A\nYes.", 60, ("MAX_TOKENS",)),
+        CollectedStream("\n\nEXT. PARK #2#\n\n@B\nNo.\n=== NARRAVANT FOUNTAIN COMPLETE ===", 66, ("STOP",)),
+    ])
+    analyzer = _analyzer([])
+    calls = []
+    analyzer._collect_stream_text = lambda **kwargs: calls.append(kwargs["contents"]) or next(responses)
+    result = analyzer.normalize_screenplay_text("Title: T\n\nINT. ROOM\n\n@A\nYes.\n\nEXT. PARK\n\n@B\nNo.")
+    assert result.source_language == "en"
+    assert "SOURCE LANGUAGE: English" in calls[1]
+    assert "Do not repeat the language header" in calls[1]
+    assert "# SOURCE_LANGUAGE" not in result.fountain

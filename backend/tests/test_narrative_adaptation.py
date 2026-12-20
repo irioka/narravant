@@ -84,10 +84,10 @@ def test_aggregate_pdf_classifications_applies_screenplay_first_and_handles_inco
     w2 = PdfPageWindow(start_page=3, end_page=4, pdf_bytes=b"%PDF-stub2")
     w3 = PdfPageWindow(start_page=5, end_page=6, pdf_bytes=b"%PDF-stub3")
 
-    cover = PdfWindowClassification(window=w1, kind=PdfWindowKind.NO_STORY_CONTENT)
-    narrative = PdfWindowClassification(window=w2, kind=PdfWindowKind.NARRATIVE_PROSE)
-    screenplay = PdfWindowClassification(window=w3, kind=PdfWindowKind.SCREENPLAY_EVIDENCE)
-    inconclusive = PdfWindowClassification(window=w2, kind=PdfWindowKind.INCONCLUSIVE)
+    cover = PdfWindowClassification(source_language="ja", window=w1, kind=PdfWindowKind.NO_STORY_CONTENT)
+    narrative = PdfWindowClassification(source_language="ja", window=w2, kind=PdfWindowKind.NARRATIVE_PROSE)
+    screenplay = PdfWindowClassification(source_language="ja", window=w3, kind=PdfWindowKind.SCREENPLAY_EVIDENCE)
+    inconclusive = PdfWindowClassification(source_language="ja", window=w2, kind=PdfWindowKind.INCONCLUSIVE)
 
     # 1. Screenplay-First: even a single screenplay evidence makes the whole doc SCREENPLAY
     assert aggregate_pdf_classifications([cover, narrative, screenplay]) == SourceKind.SCREENPLAY
@@ -154,7 +154,7 @@ def test_merge_pdf_reader_candidates_overlap_deduplication_and_window_ownership(
     assert all(event.event_id.startswith("ev_") for event in merged.events)
 
 
-def test_build_causal_dag_cycle_breaking_and_linearization() -> None:
+def test_build_causal_dag_drops_weakest_cycle_edge() -> None:
     # 4 events: e1 (start 0), e2 (start 100), e3 (start 200), e4 (start 300)
     e1 = StoryEvent(event_id="e1", summary="Event 1", source_anchor=SourceAnchor.text(0, 50))
     e2 = StoryEvent(event_id="e2", summary="Event 2", source_anchor=SourceAnchor.text(100, 150))
@@ -181,13 +181,6 @@ def test_build_causal_dag_cycle_breaking_and_linearization() -> None:
     assert edge_2_3 in dag.edges
     assert edge_2_4 in dag.edges
 
-    # Breadth-first / Kahn topological order:
-    # Layer 0: e1
-    # Layer 1: e2
-    # Layer 2: e3, e4 (ordered by source anchor start)
-    ordered_ids = dag.breadth_first_event_ids()
-    assert ordered_ids == ["e1", "e2", "e3", "e4"]
-
 
 class FakeNarrativeClient:
     def __init__(self) -> None:
@@ -212,12 +205,14 @@ class FakeNarrativeClient:
     def classify_text_source(self, text: str, on_progress=None, deadline=None) -> TextSourceClassification:
         if on_progress:
             on_progress(42)
-        return TextSourceClassification(source_type=SourceKind.NARRATIVE_PROSE, source_title="合成題名")
+        return TextSourceClassification(
+            source_language="ja", source_type=SourceKind.NARRATIVE_PROSE, source_title="合成題名",
+        )
 
     def classify_pdf_window(self, window: PdfPageWindow, on_progress=None, deadline=None) -> PdfWindowClassification:
         if on_progress:
             on_progress(42)
-        return PdfWindowClassification(window=window, kind=PdfWindowKind.NARRATIVE_PROSE)
+        return PdfWindowClassification(source_language="ja", window=window, kind=PdfWindowKind.NARRATIVE_PROSE)
 
     def read_text_window(
         self,
@@ -251,7 +246,9 @@ class FakeNarrativeClient:
             ),
         ]
 
-    def read_pdf_window(self, window: PdfPageWindow, on_progress=None, deadline=None) -> ReaderWindowResult:
+    def read_pdf_window(
+        self, window: PdfPageWindow, on_progress=None, deadline=None, *, source_language,
+    ) -> ReaderWindowResult:
         page_anchor = SourceAnchor.pdf(window.start_page, window.start_page)
         return ReaderWindowResult(
             window=window,
@@ -1127,7 +1124,8 @@ def test_narrative_adaptation_service_classify_text_and_pdf_passes_progress() ->
     progress_calls.clear()
     sample_pdf = _create_synthetic_pdf(page_count=2)
     kind_pdf = service.classify_pdf(sample_pdf, on_progress=on_progress)
-    assert kind_pdf == SourceKind.NARRATIVE_PROSE
+    assert kind_pdf.source_type == SourceKind.NARRATIVE_PROSE
+    assert kind_pdf.source_language == "ja"
     assert progress_calls == [42]
 
 
@@ -2379,7 +2377,7 @@ def test_generated_scene_hints_reflect_ceiling_only_when_source_would_exceed_it(
     client.plan_scenes = plan
     config = _make_test_config().model_copy(update={"text_reader_source_unit_max_characters": 9000})
     service = NarrativeAdaptationService(client, config)
-    result = service.adapt_text("あ" * sum(lengths), generation_policy=_duration_policy(minutes))
+    result = service.adapt_text("あ" * sum(lengths), source_language="ja", generation_policy=_duration_policy(minutes))
     hints = [context.duration_budget.ja_characters_hint for context in result.scene_contexts.values()]
     assert all((hint is not None) == has_hint for hint in hints)
 
@@ -2477,3 +2475,22 @@ def test_duration_candidate_uses_at_most_eight_top_level_calls_for_three_scenes(
     assert candidate.duration_reason_codes == ()
     assert analysis is candidate_analysis and parsed.source_fountain == candidate.fountain.strip()
     assert calls == ["revise", "verify", "verify", "verify", "analyze", "verify", "verify", "verify"]
+
+
+@pytest.mark.parametrize("codes, expected", [(("ja", "en"), "und"), (("und", "en"), "en"), (("und", "und"), "und")])
+def test_pdf_language_uses_only_model_decisions_for_story_pages(codes, expected):
+    client = FakeNarrativeClient()
+    windows = iter([
+        (PdfWindowKind.NO_STORY_CONTENT, "ja"),
+        (PdfWindowKind.NARRATIVE_PROSE, codes[0]),
+        (PdfWindowKind.NARRATIVE_PROSE, codes[1]),
+    ])
+
+    def classify(window, **kwargs):
+        kind, language = next(windows)
+        return PdfWindowClassification(window=window, kind=kind, source_language=language)
+
+    client.classify_pdf_window = classify
+    config = _make_test_config().model_copy(update={"pdf_classifier_page_window": 1})
+    classified = NarrativeAdaptationService(client, config).classify_pdf(_create_synthetic_pdf(page_count=3))
+    assert classified.source_language == expected

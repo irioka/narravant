@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from narravant.core.content_language import SourceLanguage, direction_language_conflicts
 from narravant.core.fountain import FountainParser, is_parenthetical_line
 from narravant.core.speech_notation import AllowedPerformanceTag, SpeechNotationError, parse_speech_notation
 from narravant.services.narrative_adaptation import NarrativeAdaptationError
@@ -28,7 +29,8 @@ logger = logging.getLogger(__name__)
 
 _PERFORMANCE_VALIDATION_REASONS = frozenset({
     "performance_invalid_target", "performance_listener_edit", "performance_invalid_offset",
-    "performance_invalid_style", "performance_existing_direction", "performance_invalid_insertion",
+    "performance_style_language", "performance_invalid_style", "performance_existing_direction",
+    "performance_invalid_insertion",
     "performance_source_range", "performance_empty_fragment", "performance_adjacent_pause",
     "performance_note_boundary", "performance_scene_changed", "performance_text_changed",
     "performance_wrong_scene", "performance_context_coverage", "performance_duplicate_scene",
@@ -76,11 +78,40 @@ def _spoken(text: str) -> str:
     return "".join(t.value for t in parse_speech_notation(text).tokens if t.kind == "text")
 
 
+def remove_mismatched_generated_directions(
+    fountain: str, original: str | None, language: SourceLanguage,
+) -> str:
+    """Discard wrong-language additions before freezing the script for performance review."""
+    if original is None or language == "und" or not any(is_parenthetical_line(line) for line in fountain.splitlines()):
+        return fountain
+    supplied = {
+        line.strip()[1:-1].strip() for line in original.splitlines() if is_parenthetical_line(line)
+    }
+    edits = []
+    for turn in FountainParser.parse(fountain).all_utterances():
+        style = turn.performance_direction
+        if not style or not direction_language_conflicts(style, language):
+            continue
+        if style in supplied or turn.listener or "|" in turn.text:
+            continue
+        edits.append(TurnPerformance(
+            scene_number=turn.scene_number, utterance_index=turn.utterance_index,
+            split_offsets=[], styles=[""], insertions=[],
+        ))
+    try:
+        return apply_performance_review(fountain, edits)
+    except ValueError:
+        # Leave the draft intact if re-rendering would change a speech or note boundary.
+        logger.warning("performance_review reason=direction_cleanup_skipped")
+        return fountain
+
+
 def apply_performance_review(
     source_fountain: str,
     edits: Sequence[TurnPerformance],
     *,
     preserve_existing_directions: bool = False,
+    source_language: SourceLanguage = "und",
 ) -> str:
     """元のsliceと許可した制御行だけを描画し、再parseで固定発話を照合する。"""
     if not edits:
@@ -116,6 +147,8 @@ def apply_performance_review(
             and any(s != u.performance_direction for s in edit.styles)
         ):
             raise ValueError("performance_existing_direction")
+        if any(s != u.performance_direction and direction_language_conflicts(s, source_language) for s in edit.styles):
+            raise ValueError("performance_style_language")
         insertions = edit.insertions
         if len({c.offset for c in insertions}) != len(insertions) or any(
             c.offset not in [0, *allowed, len(u.text)] for c in insertions
@@ -526,6 +559,7 @@ class PerformanceReviewService:
         ensure_not_cancelled: Callable[[], None],
         on_progress: Callable[[int], None],
         preserve_existing_directions: bool,
+        source_language: SourceLanguage = "und",
         reviewed_evidence: ReviewedPerformanceEvidence | None = None,
         source_adaptation: AdaptationResult | None = None,
     ) -> str:
@@ -564,7 +598,8 @@ class PerformanceReviewService:
                 if any(e.scene_number != scene.scene_number for e in result.edits):
                     raise ValueError("performance_wrong_scene")
                 apply_performance_review(
-                    source_fountain, result.edits, preserve_existing_directions=preserve_existing_directions
+                    source_fountain, result.edits, preserve_existing_directions=preserve_existing_directions,
+                    source_language=source_language,
                 )
                 return result
 
@@ -578,6 +613,7 @@ class PerformanceReviewService:
                     deadline=deadline,
                     preserve_existing_directions=preserve_existing_directions,
                     ensure_not_cancelled=check_running,
+                    source_language=source_language,
                     **({"retry_reason": retry_reason} if retry_reason else {}),
                 )
 

@@ -19,6 +19,7 @@ from narravant.api.dependencies import CurrentUser
 from narravant.api.documents import save_import_draft
 from narravant.api.emotion_arc import reanalyze_import_draft_emotion_arc
 from narravant.api.schemas import ImportDraftReanalyzeRequest, ImportDraftSaveRequest
+from narravant.core.content_language import NormalizedScreenplay
 from narravant.db.database import DatabaseManager, DocumentRepository, TaskRepository
 from narravant.domain.import_duration import GenerationDefaults
 from narravant.main import app
@@ -110,12 +111,6 @@ class NoGeminiAnalyzer:
         raise AssertionError("Native JSON must not call Gemini")
 
     def normalize_screenplay_pdf(self, *_args, **_kwargs):  # pragma: no cover
-        raise AssertionError("Native JSON must not call Gemini")
-
-    def convert_text_to_fountain(self, *_args, **_kwargs):  # pragma: no cover
-        raise AssertionError("Native JSON must not call Gemini")
-
-    def convert_pdf_to_fountain(self, *_args, **_kwargs):  # pragma: no cover
         raise AssertionError("Native JSON must not call Gemini")
 
     def analyze(self, *_args, **_kwargs):  # pragma: no cover
@@ -446,7 +441,9 @@ def test_import_draft_reanalysis_uses_editor_fountain_without_publishing_a_docum
     analyzed_sources: list[str] = []
 
     class Analyzer:
-        def analyze(self, fountain, _on_progress, *, expected_characters=None, source_character_cards=()):
+        def analyze(
+            self, fountain, _on_progress, *, expected_characters=None, source_character_cards=(), source_language="und",
+        ):
             analyzed_sources.append(fountain)
             assert expected_characters is None
             return CanonicalAnalysis(
@@ -785,6 +782,7 @@ class FakeNarrativeAdapter:
         pdf_kind: SourceKind = SourceKind.NARRATIVE_PROSE,
     ) -> None:
         self.text_kind = text_kind
+        self.source_language = "und"
         self.text_title: str | None = None
         self.text_author: str | None = None
         self.pdf_kind = pdf_kind
@@ -800,14 +798,15 @@ class FakeNarrativeAdapter:
         if on_progress:
             on_progress(100)
         return TextSourceClassification(
+            source_language=self.source_language,
             source_type=self.text_kind, source_title=self.text_title, source_author=self.text_author,
         )
 
-    def classify_pdf(self, pdf_bytes: bytes, on_progress=None, deadline=None) -> SourceKind:
+    def classify_pdf(self, pdf_bytes: bytes, on_progress=None, deadline=None) -> TextSourceClassification:
         self.calls.append("classify_pdf")
         if on_progress:
             on_progress(100)
-        return self.pdf_kind
+        return TextSourceClassification(source_type=self.pdf_kind, source_language=self.source_language)
 
     def adapt_text(
         self,
@@ -835,6 +834,7 @@ class FakeNarrativeAdapter:
         ensure_not_cancelled=None,
         deadline=None,
         *,
+        source_language="und",
         generation_policy=None,
     ) -> AdaptationResult:
         self.calls.append("adapt_pdf")
@@ -911,6 +911,7 @@ class FakeDocumentAnalyzer:
         self.calls: list[str] = []
         self.fountain = "Title: Normalized\n\nINT. ROOM - DAY #1#\n\nNormalized scene.\n"
         self.analyzed_fountains: list[str] = []
+        self.source_language = "und"
         self.normalize_languages: list[str] = []
         self.analyze_languages: list[str] = []
         self.analysis_speed_preferences: list[bool] = []
@@ -921,11 +922,15 @@ class FakeDocumentAnalyzer:
         on_progress=None,
         deadline=None,
         *,
-        source_language: str = "und",
-    ) -> str:
+        source_language: str | None = None,
+    ) -> NormalizedScreenplay:
         self.calls.append("normalize_screenplay_text")
-        self.normalize_languages.append(source_language)
-        return self.fountain
+        language = self.source_language if source_language is None else source_language
+        self.normalize_languages.append(language)
+        return NormalizedScreenplay(self.fountain, language)
+
+    def classify_text_source(self, text, *, on_progress, deadline):
+        return TextSourceClassification(source_type=SourceKind.SCREENPLAY, source_language=self.source_language)
 
     def extract_screenplay_character_cards_text(
         self,
@@ -957,7 +962,7 @@ class FakeDocumentAnalyzer:
         self.calls.append("extract_screenplay_character_cards_pdf")
         return ()
 
-    def normalize_screenplay_pdf(self, pdf_bytes: bytes, on_progress=None, deadline=None) -> str:
+    def normalize_screenplay_pdf(self, pdf_bytes: bytes, on_progress=None, deadline=None, *, source_language) -> str:
         self.calls.append("normalize_screenplay_pdf")
         return self.fountain
 
@@ -1344,8 +1349,9 @@ def test_parallel_performance_review_cancellation_stops_before_next_batch():
     assert service.drafts.get(task_id) is None
 
 
-@pytest.mark.parametrize("extension", [".fountain", ".fdx", ".txt", ".pdf"])
-@pytest.mark.parametrize("language", ["ja", "en"])
+@pytest.mark.parametrize(
+    "extension,language", [(".fountain", "en"), (".fdx", "ja"), (".txt", "ja"), (".pdf", "en")]
+)
 def test_screenplay_original_material_reaches_cards_without_persistence(extension, language, monkeypatch, caplog):
     from narravant.services.narrative_adaptation import SourceCharacterCard
 
@@ -1398,6 +1404,7 @@ def test_screenplay_original_material_reaches_cards_without_persistence(extensio
     )
     monkeypatch.setattr(analyzer, "analyze", analyze)
     adapter = FakeNarrativeAdapter(text_kind=SourceKind.SCREENPLAY, pdf_kind=SourceKind.SCREENPLAY)
+    analyzer.source_language = adapter.source_language = language
     service, repo, storage, tasks = _service_with_adapter(adapter, analyzer)
     task_id = service.start("owner-1", imported)
     with caplog.at_level(logging.INFO):
@@ -2120,6 +2127,7 @@ def test_import_service_propagates_source_language() -> None:
         fdx_max_depth=10,
         txt_minimum_confidence=0.7,
     )
+    analyzer.source_language = "en"
     task_en = service.start("owner-1", imported_en)
     service.run(task_en, en_screenplay)
     assert analyzer.normalize_languages == ["en"]
@@ -2141,6 +2149,7 @@ def test_import_service_propagates_source_language() -> None:
         fdx_max_depth=10,
         txt_minimum_confidence=0.7,
     )
+    analyzer.source_language = "ja"
     task_ja = service.start("owner-1", imported_ja)
     service.run(task_ja, ja_screenplay)
     assert analyzer.normalize_languages == ["ja"]
@@ -2165,6 +2174,7 @@ def test_import_service_propagates_source_language() -> None:
         fdx_max_depth=10,
         txt_minimum_confidence=0.7,
     )
+    adapter_prose.source_language = "en"
     task_en_novel = service_prose.start("owner-1", imported_en_novel)
     service_prose.run(task_en_novel, en_novel)
     assert adapter_prose.adapt_languages == ["en"]
@@ -2217,6 +2227,7 @@ def test_import_sentence_in_cue_respects_known_source_speakers() -> None:
 
 def test_import_fails_on_generated_speech_language_mismatch() -> None:
     analyzer = FakeDocumentAnalyzer()
+    analyzer.source_language = "en"
     # Generated fountain has Japanese dialogue
     analyzer.fountain = (
         "Title: Storm Cabin\n\n"
@@ -2411,6 +2422,7 @@ async def test_shortening_options_and_endpoint_reject_invalid_forms_before_creat
             data={
                 "source_title": "\ufeff" + "😀" * 200 + "\u3000",
                 "target_duration_minutes": "1440",
+                "source_language": "en",
                 "instructions": "😀" * 4000,
             },
         )
@@ -2419,6 +2431,7 @@ async def test_shortening_options_and_endpoint_reject_invalid_forms_before_creat
         assert starts[-1][1].filename == "shortened.fountain"
         assert runs[-1][0] == source
         assert runs[-1][1].source_title == "😀" * 200
+        assert runs[-1][1].source_language == "en"
 
         baseline = runs[0][1].policy
         for instructions in ("", " \r\n\t", "\u3000\ufeff\u2028"):
@@ -2459,6 +2472,7 @@ def test_shortening_is_a_new_ephemeral_draft_and_save_excludes_report():
     from narravant.services.import_duration import make_duration_limit
 
     analyzer = FakeDocumentAnalyzer()
+    analyzer.classify_text_source = lambda *args, **kwargs: pytest.fail("reuse the existing model decision")
     adapter = NoGeminiAdapter()
     service, repo, storage, tasks = _service_with_adapter(adapter, analyzer=analyzer)
     source = (
@@ -2488,7 +2502,7 @@ def test_shortening_is_a_new_ephemeral_draft_and_save_excludes_report():
     original_row = deepcopy(repo.get_document(original_id))
     original_payload, original_generation = storage.read_structured_script(original_id, 1)
     profile = make_duration_profile(scene_pause_ms=3000, speaker_change_pause_ms=1000, narrator_sentence_pause_ms=1000)
-    options = GenerationOptions(GenerationPolicy("shorten", make_duration_limit(10, profile), ""), "Original")
+    options = GenerationOptions(GenerationPolicy("shorten", make_duration_limit(10, profile), ""), "Original", "en")
     task_id = service.start("owner-1", imported, operation="shorten")
     service.run(task_id, source, options=options)
     task = tasks.repository.get(task_id)
@@ -2505,6 +2519,7 @@ def test_shortening_is_a_new_ephemeral_draft_and_save_excludes_report():
     stored, _ = storage.read_structured_script(document_id, 1)
     assert document_id == draft.document_id and document_id != original_id
     assert stored["metadata"]["title"] == "Original (Shortened)"
+    assert stored["source_language"] == "en"
     assert "generation_report" not in stored
     assert repo.get_document(original_id) == original_row
     source_now, source_generation = storage.read_structured_script(original_id, 1)
@@ -2563,6 +2578,7 @@ def test_shortening_report_uses_final_performance_pauses_without_another_revisio
     from narravant.services.import_duration import make_duration_limit
 
     analyzer = FakeDocumentAnalyzer()
+    analyzer.source_language = "en"
     service, _, _, tasks = _service_with_adapter(NoGeminiAdapter(), analyzer=analyzer)
     text = "INT. CABIN - DAY #1#\n\n@MAYA\n" + "She was with them " * 36 + "Then the tide rose"
     imported = validate_import(
@@ -2787,6 +2803,7 @@ def test_current_fountain_can_be_shortened_twice_without_the_original_file(line,
     from narravant.services.import_duration import make_duration_limit
 
     analyzer = FakeDocumentAnalyzer()
+    analyzer.source_language = language
     adapter = FakeNarrativeAdapter()
     service, repo, storage, tasks = _service_with_adapter(adapter, analyzer)
     current_fountain = (
@@ -2849,3 +2866,52 @@ def test_current_fountain_can_be_shortened_twice_without_the_original_file(line,
     assert analyzer.calls == ["analyze", "analyze"]
     assert repo.list_documents(limit=10, offset=0)[1] == 0
     assert payload_count(storage) == 0
+
+
+def test_lighthouse_import_uses_spoken_language_for_generated_directions():
+    source = (
+        "Title: Night at the Lighthouse\n\nINT. LIGHTHOUSE - NIGHT\n\n@NARRATOR\n"
+        "Mina, a lighthouse keeper in her twenties, opened the window overlooking the bay.\n\n"
+        "@MINA\nThere! Two blue lights.\n\n@NARRATOR\nBeyond the waves, the blue lights drew closer.\n\n"
+        "@MINA\n(静かに)\nWelcome home.\n"
+    )
+    analyzer = FakeDocumentAnalyzer()
+    analyzer.source_language = "en"
+    analyzer.fountain = source.replace("NIGHT", "NIGHT #1#").replace("There!", "(驚いて)\nThere!")
+    service, *_ = _service_with_adapter(FakeNarrativeAdapter(), analyzer)
+    reviews = []
+
+    class Reviewer:
+        def review_performance(self, fountain, analysis, **kwargs):
+            reviews.append(kwargs["source_language"])
+            return fountain
+
+    service.performance_reviewer = Reviewer()
+    content = source.encode()
+    imported = validate_import(
+        "english.fountain", content, 1048576, pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7
+    )
+    task_id = service.start("owner-1", imported)
+    service.run(task_id, content)
+    assert analyzer.normalize_languages == ["en"]
+    assert reviews == ["en"]
+    draft = draft_response(service.drafts.get(task_id))
+    assert draft.source_language == "en"
+    assert "(驚いて)" not in draft.source_fountain
+    assert "(静かに)\nWelcome home." in draft.source_fountain
+    assert "There! Two blue lights." in draft.source_fountain
+
+
+def test_und_from_model_is_not_reclassified_from_english_dialogue():
+    analyzer = FakeDocumentAnalyzer()
+    analyzer.source_language = "und"
+    analyzer.fountain = "INT. ROOM - DAY #1#\n\n@MAYA\nThe river rose and she was with her friends in the garden."
+    service, *_ = _service_with_adapter(FakeNarrativeAdapter(), analyzer)
+    content = analyzer.fountain.encode()
+    imported = validate_import(
+        "mixed.fountain", content, 1048576, pdf_max_pages=100, fdx_max_depth=32, txt_minimum_confidence=0.7,
+    )
+    task = service.start("owner-1", imported)
+    service.run(task, content)
+    assert analyzer.analyze_languages == ["und"]
+    assert draft_response(service.drafts.get(task)).source_language == "und"

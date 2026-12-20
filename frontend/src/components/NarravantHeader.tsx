@@ -1,6 +1,7 @@
-import { Library, Settings } from 'lucide-react'
+import { CircleHelp, Library, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useVoiceLibrary } from '@/features/analysis/VoiceLibraryProvider'
+import { useLocale } from '@/i18n/LocaleProvider'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -14,6 +15,8 @@ interface NarravantHeaderProps {
 export function NarravantHeader({ actions }: NarravantHeaderProps) {
   const { t } = useTranslation(['common', 'analysis'])
   const { openManagement } = useVoiceLibrary()
+  const { locale } = useLocale()
+  const helpLabel = locale === 'ja' ? 'オンラインヘルプ（日本語）' : 'Online Help (English)'
   const desktop = window.narravantDesktop
   const voices = <Button aria-label={t('analysis:voices.manageVoices')} title={t('analysis:voices.manageVoices')} onClick={openManagement} size="icon" variant="ghost"><Library /></Button>
 
@@ -36,7 +39,11 @@ export function NarravantHeader({ actions }: NarravantHeaderProps) {
       </div>
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center">
         <div className="col-start-2 flex justify-center"><LanguageToggle /></div>
-        <div className="col-start-4">{voices}</div>
+        <div className="col-start-4 flex">{voices}
+          <Button asChild size="icon" variant="ghost">
+            <a aria-label={helpLabel} title={helpLabel} href={`https://irioka.github.io/narravant/${locale}/`} target="_blank" rel="noopener noreferrer"><CircleHelp /></a>
+          </Button>
+        </div>
       </div>
     </header>
   )

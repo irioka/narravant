@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0]
+
+### Added
+
+- Find text in the current script, move between matches, and replace one or all. Undo and redo restore the selection. The script context menu includes cut, copy, paste and select all in both the web and desktop apps.
+- Review which documents use each selected voice, then delete voices from Gemini in the background. You can keep editing, reopen Manage Voices to check progress, or stop before the next deletion.
+- Open the English or Japanese guide from Help. The desktop app can also check GitHub Releases for updates on request and link to the release notes and matching download.
+
+### Changed
+
+- New imports give speakers short casting labels. Generated voice names combine the label with vocal qualities. The narrator's voice is chosen to stand apart from the lead. Child roles can use an adult performer, and speaking machines can have a synthetic sound.
+- NARRAVANT loads the current project's voice list in the background when you enter or change your Gemini API key. If the key is saved, the list also loads at startup. Opening Manage Voices or Assign refreshes the list. Switching projects preserves the voice assignments in your documents.
+- The desktop app now checks the format of your saved data and the minimum app version it requires. This lets 0.12.0 open compatible data saved by a newer release.
+- The Valence similarity and emotional arc reanalysis dialogs now use Japanese labels when the interface is set to Japanese.
+
+### Fixed
+
+- Gemini identifies the manuscript language during import. New acting directions and playback use that language, including for short lines. Supplied directions and inline tag names are preserved.
+- Opening a document no longer sends repeated requests for voices missing from a complete Gemini list. Voice creation errors give guidance on checking the prompt and handling an uncertain result.
+
+### Desktop compatibility
+
+- If you update directly from 0.11.0 or 0.11.1, you can still open your existing documents in that version after saving them in 0.12.0.
+- If 0.11.1 has already updated the format of your saved data, 0.11.0 still cannot start with that data. If you start 0.12.0 with no previous saved data, neither older version can use the data it creates.
+- GitHub and itch.io installations under the same OS account can share saved data, including documents, version history and settings.
+- Saving a document again in an older version may omit the new casting labels from that revision. Voice assignments are stored separately.
+
 ## [0.11.1]
 
 ### Fixed
@@ -25,11 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The desktop app uses an OS-specific library and settings folder. Transfer individual documents from the web version with Native JSON v2. Use `make run` to start the web version.
+- The desktop app saves documents and settings in a separate folder for each OS user. Transfer individual documents from the web version with Native JSON v2. Use `make run` to start the web version.
 
 ### Fixed
 
-- Renaming a document in the library updates its suggested Export filenames immediately. A repeated submit from the title editor can no longer produce an erroneous conflict message.
+- Renaming a document updates its suggested Export filenames immediately. A repeated submit from the title editor can no longer produce an erroneous conflict message.
 
 ## [0.10.0] - 2026-12-03
 

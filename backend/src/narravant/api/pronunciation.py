@@ -27,6 +27,7 @@ from narravant.api.dependencies import (
     require_gemini_credentials,
 )
 from narravant.api.schemas import TaskAcceptedResponse
+from narravant.core.content_language import SourceLanguage, speech_language_code
 from narravant.core.fountain import FountainParser
 from narravant.core.settings import Settings
 from narravant.db.database import DocumentRepository
@@ -54,6 +55,7 @@ class ImportContext(ReadingModel):
 class DictionaryRequest(ReadingModel):
     context: Annotated[DocumentContext | ImportContext, Field(discriminator="type")]
     source_fountain: str = Field(min_length=1, max_length=8_000_000)
+    source_language: SourceLanguage | None = None
     pronunciation_dictionary: PronunciationDictionary
 
 
@@ -111,9 +113,7 @@ async def resolve_dictionary(
     _validate_size(payload, settings)
     parsed = FountainParser.parse(payload.source_fountain)
     dictionary = payload.pronunciation_dictionary.model_copy(deep=True)
-    from narravant.services.pronunciation import reading_language
 
-    language = reading_language(parsed)
     utterances, diagnostics, matched = [], [], set()
 
     from narravant.services.playback import PlannedUtterance
@@ -123,7 +123,7 @@ async def resolve_dictionary(
     for u in parsed.all_utterances():
         digest = sha256(u.text.encode()).hexdigest()
         try:
-            resolution = resolve_readings(u, dictionary, language_code=language)
+            resolution = resolve_readings(u, dictionary, language_code=speech_language_code(payload.source_language))
         except ValueError as exc:
             raise HTTPException(422, "pronunciation_resolution_limit") from exc
         matched.update(h.entry_id for h in resolution.hints)
@@ -233,6 +233,7 @@ async def generate_dictionary(
             result = PronunciationGenerationService(analyzer).generate(
                 snapshot.source_fountain,
                 snapshot.pronunciation_dictionary,
+                source_language=snapshot.source_language,
                 processing_deadline=monotonic() + settings.gemini_processing_timeout_seconds,
                 should_cancel=cancelled,
                 max_source_bytes=settings.file_import_max_size_mb * 1024 * 1024,

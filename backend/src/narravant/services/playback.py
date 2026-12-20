@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from narravant.core.content_language import infer_source_language
+from narravant.core.content_language import speech_language_code
 from narravant.core.fountain import (
     NARRATOR_SPEAKERS,
     FountainParser,
@@ -17,7 +17,6 @@ from narravant.core.speech_notation import SpeechNotation, parse_speech_notation
 from narravant.domain.pronunciation import ReadingDiagnostic, ReadingHint, read_pronunciation_dictionary
 from narravant.services.pronunciation import (
     prepare_pronunciation_segment,
-    reading_language,
     resolve_readings,
 )
 from narravant.services.speech_segments import SegmentVoice, build_speech_segments
@@ -57,7 +56,7 @@ class PlannedUtterance:
     notation: SpeechNotation | None = None
     listener_voice: SegmentVoice | None = None
     is_scene_heading: bool = False  # 再生内部専用。保存・公開イベントには含めない。
-    language_code: str | None = None  # 原稿全体からの推定。短い台詞にも引き継ぐ。
+    language_code: str | None = None  # Preserve the import language even for short lines.
     reading_hints: tuple[ReadingHint, ...] = ()
     reading_diagnostics: tuple[ReadingDiagnostic, ...] = ()
 
@@ -98,18 +97,11 @@ def build_playback_plan(
     version_id = document_data.get("version_id", 1)
     source_fountain = document_data.get("source_fountain", "")
 
-    source_language = infer_source_language(source_fountain)
-    language_code = {"en": "en-US", "ja": "ja-JP"}.get(source_language)
-    parsed = FountainParser.parse(source_fountain)
-    from narravant.core.pronunciation_notation import visible_source
-
-    visible = visible_source(source_fountain, parsed)
-    if visible != source_fountain:
-        source_language = infer_source_language(visible)
-        language_code = {"en": "en-US", "ja": "ja-JP"}.get(source_language)
+    language_code = speech_language_code(document_data.get("source_language"))
+    narrator = "ナレーター" if language_code == "ja-JP" else "Narrator"
+    parsed = FountainParser.parse(source_fountain, narrator_cue_name=narrator)
     dictionary = read_pronunciation_dictionary(document_data.get("pronunciation_dictionary", {}))
-    dictionary_language = reading_language(parsed)
-    text_items = playback_text_items(parsed)
+    text_items = playback_text_items(parsed, narrator=narrator)
     spoken_heading_scenes = {item.utterance.scene_number for item in text_items if item.is_scene_heading}
     if not text_items:
         raise PlaybackPlanError(
@@ -208,7 +200,7 @@ def build_playback_plan(
 
         original = replace(u, utterance_index=u.utterance_index - (1 if u.scene_number in spoken_heading_scenes else 0))
         try:
-            resolution = resolve_readings(original, dictionary, language_code=dictionary_language)
+            resolution = resolve_readings(original, dictionary, language_code=language_code)
         except ValueError as exc:
             raise PlaybackPlanError(
                 "pronunciation_preflight_failed",
@@ -298,19 +290,13 @@ class PlaybackTextItem:
     is_scene_heading: bool
 
 
-def playback_text_items(parsed: ParsedScript) -> tuple[PlaybackTextItem, ...]:
+def playback_text_items(parsed: ParsedScript, *, narrator: str = "Narrator") -> tuple[PlaybackTextItem, ...]:
     """Add speakable scene-heading content to the playback-only utterance list."""
     existing_utterances = parsed.all_utterances()
     narrator_speaker = next(
         (item.speaker for item in existing_utterances if item.target_type == "narrator"),
-        None,
+        narrator,
     )
-    if narrator_speaker is None:
-        has_japanese = any(
-            "\u3040" <= character <= "\u30ff" or "\u3400" <= character <= "\u9fff"
-            for character in parsed.source_fountain
-        )
-        narrator_speaker = "ナレーター" if has_japanese else "Narrator"
 
     result: list[PlaybackTextItem] = []
     for scene in parsed.scenes:

@@ -84,6 +84,13 @@ describe('voice library API', () => {
   }
 
 
+  it('起動時の一覧では利用先集計を要求しない', async () => {
+    const snapshot = { voices: [], checked_at: null, complete: true }
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(snapshot)))
+    await expect(listVoices(fetcher, false)).resolves.toEqual(snapshot)
+    expect(fetcher.mock.calls[0][0]).toEqual('/api/v1/voices?include_usage=false')
+  })
+
   it('一覧・詳細・利用先を取得し、Delete は一度だけ送る', async () => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ voices: [voice], checked_at: null, complete: true }), { status: 200 }))

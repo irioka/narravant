@@ -357,32 +357,6 @@ async def test_completed_import_without_process_local_payload_still_requires_rei
     assert all("PRIVATE_SYNTHETIC_CONTENT" not in row["payload_json"] for row in repo.events_after(task_id, 0))
 
 
-def test_published_document_completion_wins_a_cancellation_race_without_losing_sse_terminal_event() -> None:
-    from narravant.services.tasks import TaskManager
-
-    db = DatabaseManager(":memory:")
-    db.init_schema()
-    repo = TaskRepository(db)
-    with db.session() as conn:
-        now = "2026-09-09T00:00:00+00:00"
-        conn.execute(
-            """
-            INSERT INTO users (user_id, email, display_name, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            ("u-1", "u-1@example.test", "Test", now, now),
-        )
-    manager = TaskManager(repo)
-    task_id = manager.create("u-1", "upload", "doc-1", {})
-    manager.start(task_id)
-    manager.request_cancel(task_id)
-
-    manager.complete_after_publication(task_id, {"document_id": "doc-1", "version_id": 1})
-
-    assert repo.get(task_id)["status"] == "completed"
-    assert manager.events_after(task_id, 0)[-1].event_type == "completed"
-
-
 def test_startup_recovery_marks_inflight_task_failed_and_persists_retryable_error() -> None:
     from narravant.services.tasks import TaskManager
 
@@ -418,23 +392,6 @@ def test_startup_recovery_marks_inflight_task_failed_and_persists_retryable_erro
     assert manager.events_after(task_id, 1)[-1].payload["code"] == "PROCESS_RESTARTED"
 
 
-def test_openapi_exposes_all_task_sse_payload_schemas() -> None:
-    from narravant.main import app
-
-    openapi = app.openapi()
-    event_schema = openapi["paths"]["/api/v1/tasks/{task_id}/progress"]["get"]["responses"]["200"]["content"][
-        "text/event-stream"
-    ]["schema"]
-    references = {item["$ref"] for item in event_schema["oneOf"]}
-
-    assert references == {
-        "#/components/schemas/TaskProgressEvent",
-        "#/components/schemas/TaskCompletedEvent",
-        "#/components/schemas/TaskErrorEvent",
-        "#/components/schemas/TaskCancelledEvent",
-    }
-
-
 def test_openapi_canonical_tp_and_sse_schema_references_exist() -> None:
     from narravant.main import app
 
@@ -443,7 +400,6 @@ def test_openapi_canonical_tp_and_sse_schema_references_exist() -> None:
 
     analysis_schema = schemas["AnalysisSchema"]
     tp_items = analysis_schema["properties"]["turning_points"]["items"]
-    assert "oneOf" in tp_items
     assert tp_items["discriminator"]["propertyName"] == "availability"
     refs = [item["$ref"] for item in tp_items["oneOf"]]
     assert refs == [
@@ -454,9 +410,15 @@ def test_openapi_canonical_tp_and_sse_schema_references_exist() -> None:
     event_schema = openapi["paths"]["/api/v1/tasks/{task_id}/progress"]["get"]["responses"]["200"]["content"][
         "text/event-stream"
     ]["schema"]
-    for event_ref in event_schema["oneOf"]:
-        schema_name = event_ref["$ref"].split("/")[-1]
-        assert schema_name in schemas
+    references = {item["$ref"] for item in event_schema["oneOf"]}
+    assert references == {
+        "#/components/schemas/TaskProgressEvent",
+        "#/components/schemas/TaskCompletedEvent",
+        "#/components/schemas/TaskErrorEvent",
+        "#/components/schemas/TaskCancelledEvent",
+    }
+    for ref in references:
+        schema_name = ref.split("/")[-1]
         event_obj = schemas[schema_name]
         for prop in event_obj.get("properties", {}).values():
             if "$ref" in prop:

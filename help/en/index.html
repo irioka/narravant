@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NARRAVANT Help | From manuscript to playback</title>
+<link rel="icon" type="image/png" sizes="256x256" href="../favicon.png">
 <link rel="stylesheet" href="../guide.css">
 <link rel="alternate" hreflang="ja" href="../ja/index.html">
 </head>
@@ -22,7 +23,7 @@
 <a href="#manage">08　Manage and delete voices</a>
 <a href="#reading">09　Pronunciation dictionary</a>
 <a href="#play">10　Start playback</a>
-<a href="#save">11　Save, export and manage files</a>
+<a href="#save">11　Save, export and manage documents</a>
 <a href="#shorten">12　Create a shorter edition</a>
 <a href="#updates">13　Check for updates</a>
 <a href="#trouble">14　Troubleshooting</a>
@@ -140,7 +141,7 @@ Delivery: Speak politely with gentle phrase endings.</pre>
 </section>
 <section id="manage"><h2>08　Manage and delete voices</h2>
 <p>Open <strong>Manage Voices</strong> in the toolbar to see voices confirmed in Gemini and check expiration dates. To assign a voice, start in the speaker’s editor.</p>
-<p>With an API key configured, the voice list loads in the background at startup and when you set or change the key. You can edit while it loads. Switching projects keeps saved assignments. To use the original voices again, switch back to a key for the original project.</p>
+<p>NARRAVANT fetches the current project’s voice list in the background when you enter or change your Gemini API key. If you save the key, the list also loads at startup. You can edit while it loads. Switching projects preserves the voice assignments in your documents. To use the original voices again, switch back to a key for the original project.</p>
 <p>Reopen Manage Voices after a connection failure or a change made in another app. Before switching keys, choose OK to keep any temporary voice you want to use.</p>
 <ol>
 <li>Expand <strong>Usages</strong> to check documents and speakers. Consider older versions and any unsaved drafts that might still use the voice.</li>
@@ -173,8 +174,8 @@ Delivery: Speak politely with gentle phrase endings.</pre>
 <p>Click the sentence you want to hear and choose <strong>Play</strong>. The script highlights and scrolls to the current passage. Playback uses your current draft and confirmed voice assignments even before you save.</p>
 <p>In Playback settings, adjust pauses between scenes, between speakers, and between sentences of narration. Compare the result the next time you press Play. These settings last while the document stays open.</p>
 </section>
-<section id="save"><h2>11　Save, export and manage files</h2>
-<p>Save an import result to keep it as a document. Saving edits to an existing document creates a new version. Use History to review versions.</p>
+<section id="save"><h2>11　Save, export and manage documents</h2>
+<p>Choose <strong>Save</strong> to keep an import result as a document. Saving edits to an existing document creates a new version. Use History to review versions.</p>
 <p>To move a document, save changes and export Native JSON (<code>.json</code>). On the other computer, import that file, check the script and pronunciation dictionary, and save. The file omits audio and casting labels used for naming. Replace any unavailable voices.</p>
 <h3>Rename a document</h3>
 <p>Double-click its title in the document list, enter a new name, and press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to cancel.</p>

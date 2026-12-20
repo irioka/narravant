@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -31,8 +32,6 @@ export interface TaskProgressDialogProps {
   task?: TaskProgressState
 }
 
-const START_TIME_FORMAT = new Intl.DateTimeFormat('en-US', { timeStyle: 'medium' })
-
 function formatElapsedTime(totalSeconds: number): string {
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
@@ -40,12 +39,15 @@ function formatElapsedTime(totalSeconds: number): string {
 }
 
 export function TaskProgressDialog({ now, onCancel, onDismiss, task }: TaskProgressDialogProps) {
+  const { t, i18n } = useTranslation(['importExport', 'common', 'analysis'])
   if (!task || task.terminal === 'error') return null
 
   const elapsedSeconds = Math.max(0, Math.floor((now - task.startedAt) / 1000))
   const isActive = Boolean(task.taskId && !task.terminal)
   const isCancelling = task.cancelRequestPending === true || task.phase === 'cancelling'
-  const title = task.operation === 'import' ? 'Importing and analyzing' : 'Reanalyzing Emotional Arc'
+  const locale = i18n.language === 'ja' ? 'ja' : 'en'
+  const title = t(task.operation === 'import' ? 'progress.importTitle' : 'progress.reanalyzeTitle')
+  const operation = t(task.operation === 'import' ? 'common:actions.import' : 'analysis:dialogs.reanalyzeTitle')
 
   return (
     <Dialog
@@ -58,32 +60,32 @@ export function TaskProgressDialog({ now, onCancel, onDismiss, task }: TaskProgr
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription className="sr-only">
-            Progress for the current {task.operation === 'import' ? 'import' : 'Emotional Arc reanalysis'} task.
+            {t('progress.description', { operation })}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2 py-3">
           <div className="flex items-center justify-between gap-4 text-sm">
-            <span>{progressPhaseLabel(task.phase)}</span>
+            <span>{progressPhaseLabel(task.phase, locale)}</span>
             <span className="shrink-0 tabular-nums">{task.percentage}%</span>
           </div>
-          <Progress aria-label="Task progress" value={task.percentage} />
+          <Progress aria-label={t('progress.taskProgress')} value={task.percentage} />
           <div className="grid grid-cols-[1fr_auto] items-end gap-4 text-xs text-muted-foreground">
             <dl className="grid grid-cols-2 gap-4">
               <div>
-                <dt>Start time</dt>
-                <dd>{START_TIME_FORMAT.format(new Date(task.startedAt))}</dd>
+                <dt>{t('progress.startTime')}</dt>
+                <dd>{new Date(task.startedAt).toLocaleTimeString(locale, { timeStyle: 'medium' })}</dd>
               </div>
               <div>
-                <dt>Elapsed time</dt>
+                <dt>{t('progress.elapsedTime')}</dt>
                 <dd className="tabular-nums">{formatElapsedTime(elapsedSeconds)}</dd>
               </div>
             </dl>
             {task.receivedCharacters != null && (
               <output
-                aria-label="Gemini received characters"
+                aria-label={t('progress.receivedCharacters')}
                 className="text-right tabular-nums"
               >
-                {task.receivedCharacters.toLocaleString('en-US')}
+                {task.receivedCharacters.toLocaleString(locale)}
               </output>
             )}
           </div>
@@ -92,10 +94,10 @@ export function TaskProgressDialog({ now, onCancel, onDismiss, task }: TaskProgr
           <DialogFooter>
             {isActive ? (
               <Button disabled={isCancelling} onClick={onCancel} variant="outline">
-                {isCancelling ? 'Cancelling…' : 'Cancel'}
+                {t(isCancelling ? 'progress.cancelling' : 'common:actions.cancel')}
               </Button>
             ) : (
-              <Button onClick={onDismiss}>Close</Button>
+              <Button onClick={onDismiss}>{t('common:actions.close')}</Button>
             )}
           </DialogFooter>
         )}

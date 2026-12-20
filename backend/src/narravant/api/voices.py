@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -26,12 +27,13 @@ from narravant.api.errors import ApiError, ApiErrorCode, ApiErrorEnvelope
 from narravant.api.voice_schemas import VoiceListResponse, VoiceRegistryLabel, VoiceSummary, VoiceUsageResponse
 from narravant.db.database import DocumentRepository
 from narravant.db.voice_registry import VoiceRegistryRepository
+from narravant.domain.voice_cast import VoiceCast, design_gender
 from narravant.services.gemini_access import GeminiAccessFailure, gemini_task_error
 from narravant.services.speech_segments import SegmentVoice, SpeechSegment
 from narravant.services.tts import TtsClient, TtsError
 from narravant.services.voice_design import VoiceDesignClient, VoiceDesignError
 from narravant.services.voice_design_errors import safe_provider_code, safe_provider_status
-from narravant.services.voice_management import VoiceManagementError, VoiceManagementService
+from narravant.services.voice_management import VoiceCatalog, VoiceManagementError, VoiceManagementService
 from narravant.services.voice_models import StoredVoiceRecord, canonical_voice_id, utc_iso
 from narravant.services.voice_naming import VoiceNamingError, VoiceNamingService
 from narravant.services.voice_prompt_guidance import split_voice_traits
@@ -48,6 +50,7 @@ class CreateVoiceRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     speaker: str = Field(min_length=1, description="Speaker name (narrator or character)")
     voice_traits: str = Field(min_length=1, description="Natural language voice description")
+    voice_cast: VoiceCast | None = None
     language_code: str = Field(default="ja-JP", description="Language code")
     display_name: str | None = Field(
         default=None,
@@ -85,6 +88,7 @@ async def _create_voice(
     owner_lock: asyncio.Lock | None = None,
     *,
     naming_service: VoiceNamingService,
+    catalog: VoiceCatalog | None = None,
 ) -> CreateVoiceResponse:
     """Create a voice without persisting an assignment."""
     design_traits, delivery = split_voice_traits(request.voice_traits)
@@ -92,7 +96,12 @@ async def _create_voice(
     if "language_code" not in request.model_fields_set and delivery and request.voice_traits.startswith("Voice:"):
         language_code = "en-US"
     try:
-        reservation = await naming_service.prepare_voice_name(owner_user_id, design_traits, language_code)
+        if request.voice_cast:
+            reservation = await naming_service.prepare_voice_name(
+                owner_user_id, design_traits, language_code, cast=request.voice_cast
+            )
+        else:
+            reservation = await naming_service.prepare_voice_name(owner_user_id, design_traits, language_code)
     except VoiceNamingError as exc:
         if failure := gemini_task_error(exc):
             raise ApiError(
@@ -111,6 +120,8 @@ async def _create_voice(
             if rejected:
                 naming_service.names.release_rejected(reservation)
             else:
+                if catalog is not None:
+                    catalog.voices = None
                 naming_service.names.mark_unknown(reservation)
         except Exception:
             logger.warning("Voice name claim result sync pending")
@@ -121,6 +132,7 @@ async def _create_voice(
             voice_traits=design_traits,
             language_code=language_code,
             display_name=reservation.display_name,
+            gender=design_gender(reservation.display_name, design_traits),
         )
         try:
             voice_id = canonical_voice_id(created_voice.voice_id)
@@ -208,9 +220,13 @@ async def _create_voice(
     )
 
     def persist() -> None:
+        if catalog is not None:
+            catalog.remember(created_voice)
         with registry.db.immediate_session() as connection:
             naming_service.names.confirm(reservation, voice_id, connection=connection)
-            registry.upsert(record, connection=connection)
+            # A successful creation under the previous key still owns its traits.
+            retired = catalog is not None and not catalog.active
+            registry.upsert(replace(record, availability="missing") if retired else record, connection=connection)
 
     try:
         if owner_lock is None:
@@ -311,6 +327,7 @@ async def create_document_voice(
         response,
         voice_service.lock_for_owner(user.user_id),
         naming_service=naming_service,
+        catalog=voice_service.catalog,
     )
 
 
@@ -338,6 +355,7 @@ async def create_draft_voice(
         response,
         voice_service.lock_for_owner(user.user_id),
         naming_service=naming_service,
+        catalog=voice_service.catalog,
     )
 
 
@@ -413,10 +431,11 @@ def _raise_voice_management_http_error(error: VoiceManagementError) -> None:
 async def list_stored_voices(
     service: Annotated[VoiceManagementService, Depends(get_voice_management_service)],
     user: Annotated[CurrentUser, Depends(get_current_user)],
+    include_usage: bool = True,
 ) -> VoiceListResponse:
     """Return the current user's reconciled custom voice library."""
     try:
-        return await service.list_voices(user.user_id)
+        return await service.list_voices(user.user_id, include_usage=include_usage)
     except VoiceManagementError as exc:
         _raise_voice_management_http_error(exc)
 

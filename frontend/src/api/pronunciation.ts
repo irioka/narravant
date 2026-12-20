@@ -27,11 +27,11 @@ export function normalizeReadingDictionary(value?: ReadingDictionary): ReadingDi
 }
 const resolutionSchema = ResolveDictionaryApiV1PronunciationDictionariesResolvePostResponse
 export type ReadingResolution = z.infer<typeof resolutionSchema>
-export function resolveDictionary(context: DictionaryContext, source_fountain: string, pronunciation_dictionary: ReadingDictionary, signal?: AbortSignal) {
-  return apiRequest('/api/v1/pronunciation-dictionaries/resolve', resolutionSchema, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context, source_fountain, pronunciation_dictionary }), signal })
+export function resolveDictionary(context: DictionaryContext, source_fountain: string, pronunciation_dictionary: ReadingDictionary, signal?: AbortSignal, source_language?: DocumentDetail['source_language']) {
+  return apiRequest('/api/v1/pronunciation-dictionaries/resolve', resolutionSchema, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context, source_fountain, pronunciation_dictionary, source_language }), signal })
 }
-export function generateDictionary(context: DictionaryContext, source_fountain: string, pronunciation_dictionary: ReadingDictionary, signal?: AbortSignal) {
-  return apiRequest('/api/v1/pronunciation-dictionaries/generations', GenerateDictionaryApiV1PronunciationDictionariesGenerationsPostResponse, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context, source_fountain, pronunciation_dictionary }), signal })
+export function generateDictionary(context: DictionaryContext, source_fountain: string, pronunciation_dictionary: ReadingDictionary, signal?: AbortSignal, source_language?: DocumentDetail['source_language']) {
+  return apiRequest('/api/v1/pronunciation-dictionaries/generations', GenerateDictionaryApiV1PronunciationDictionariesGenerationsPostResponse, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context, source_fountain, pronunciation_dictionary, source_language }), signal })
 }
 
 export function validReadingEntry(entry: ReadingEntry): boolean {

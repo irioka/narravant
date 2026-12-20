@@ -4,6 +4,7 @@ export const channels = {
   openLogDirectory: 'narravant:open-log-directory',
   menuAction: 'narravant:menu-action',
   documentMenu: 'narravant:document-menu',
+  scriptHistory: 'narravant:script-history',
   aboutInfo: 'narravant:about-info',
   openSettings: 'narravant:open-settings',
   closeSettings: 'narravant:close-settings',
@@ -18,7 +19,8 @@ export const channels = {
   exportDocument: 'narravant:export-document',
 } as const
 
-export type MenuAction = 'import' | 'save' | 'shorten' | 'export' | 'delete' | 'voices' | 'about' | 'en' | 'ja'
+export type MenuAction = 'voiceKeySet' | 'voiceKeyCleared' | 'undo' | 'redo' | 'import' | 'save' | 'shorten' | 'export' | 'delete' | 'voices' | 'about' | 'en' | 'ja'
+export type ScriptHistoryState = { undo: boolean; redo: boolean }
 export type DocumentMenuState = { save: boolean; shorten: boolean; exportable: boolean; removable: boolean }
 
 export const closeReasons = ['draft', 'importResult', 'importRunning', 'voice', 'playback', 'busy'] as const

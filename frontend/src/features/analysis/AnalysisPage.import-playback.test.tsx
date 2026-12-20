@@ -86,7 +86,8 @@ it('Import失敗のdialogに対象場面・停止理由・リトライ回数を�
   client.clear()
 })
 
-it('途中再生の選択とスクロールは元原稿の再開位置に一致し、同一発話の受信で戻らない', async () => {
+it.each([false, true])('途中再生の選択とスクロールは原稿の再開位置に一致し、同一発話の受信で戻らない 置換=%s', async (replace) => {
+  if (replace) vi.stubGlobal('narravantDesktop', {})
   DraftWebSocket.instances = []
   vi.stubGlobal('WebSocket', DraftWebSocket)
   const context = {
@@ -101,8 +102,9 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
   const resumeSentence = 'Warning: The door is open.'
   const source = 'Title: Synthetic playback\nAuthor: Test author\n\nINT. ROOM - DAY #1#\n\n@ナレーター\n'
     + '前半の合成文です。'.repeat(40) + `\n${resumeSentence}\n\n@ナレーター\n次の発話です。`
-  const start = source.indexOf(resumeSentence)
-  const end = source.indexOf('\n\n@ナレーター', start)
+  const edited = replace ? source.replaceAll('前半', '長くなった前半') : source
+  const start = edited.indexOf(resumeSentence)
+  const end = edited.indexOf('\n\n@ナレーター', start)
   const draft = {
     document_id: 'synthetic-scroll', version_id: 1, expected_version: null, title: '合成スクロール',
     source_fountain: source, scenes: [{ scene_number: 1, heading: 'INT. ROOM - DAY', text: '', dialogues: [] }],
@@ -135,22 +137,34 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
     range.getBoundingClientRect = () => ({ top: 100 }) as DOMRect
     return range
   })
+  if (replace) {
+    fireEvent.click(screen.getByRole('button', { name: '検索・置換' }))
+    const query = screen.getByRole('textbox', { name: '検索文字列' })
+    fireEvent.change(query, { target: { value: '前半' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '置換文字列' }), { target: { value: '長くなった前半' } })
+    fireEvent.click(screen.getByRole('button', { name: 'すべて置換' }))
+    fireEvent.change(query, { target: { value: 'Warning' } })
+    expect(editor.selectionStart).toBe(start)
+  } else {
+    editor.setSelectionRange(start + 2, start + 2)
+    fireEvent.select(editor)
+  }
   const append = vi.spyOn(document.body, 'append')
-  editor.setSelectionRange(start + 2, start + 2)
-  fireEvent.select(editor)
   fireEvent.click(screen.getByRole('button', { name: '再生開始' }))
   await waitFor(() => expect(DraftWebSocket.instances[0]?.sentMessages).toHaveLength(1))
   const scroll = vi.spyOn(scriptScroll, 'scrollTextRangeIntoView')
   const ws = DraftWebSocket.instances[0]
+  fireEvent.keyDown(editor, { ctrlKey: true, key: 'z' })
+  expect(editor).toHaveValue(edited)
+  if (replace) expect(JSON.parse(ws.sentMessages[0]).draft.source_fountain).toBe(edited)
   expect(JSON.parse(ws.sentMessages[0])).toMatchObject({
     action: 'start', scene_number: 1, start_utterance_index: 1, start_source_offset: start,
   })
   ws.onmessage?.({ data: JSON.stringify({ event: 'utterance_start', speaker: 'ナレーター', scene_number: 1, utterance_index: 1 }) })
   ws.onmessage?.({ data: JSON.stringify({ event: 'audio_chunk', data: 'AAA=', buffer_id: 1 }) })
-  await waitFor(() => expect(editor.selectionStart).toBe(start))
-  expect(editor.selectionEnd).toBe(end)
+  await waitFor(() => expect([editor.selectionStart, editor.selectionEnd]).toEqual([start, end]))
   expect(editor.value.slice(editor.selectionStart, editor.selectionEnd)).toBe(resumeSentence)
-  expect(scroll).toHaveBeenLastCalledWith(editor, source, { start, end })
+  expect(scroll).toHaveBeenLastCalledWith(editor, edited, { start, end })
   expect(scroll).toHaveBeenCalledTimes(1)
   editor.scrollTop = 500
   context.currentTime = 1
@@ -163,14 +177,14 @@ it('途中再生の選択とスクロールは元原稿の再開位置に一致�
     ws.onmessage?.({ data: JSON.stringify({ event: 'utterance_start', speaker: 'ナレーター', scene_number: 1, utterance_index: 2 }) })
     ws.onmessage?.({ data: JSON.stringify({ event: 'audio_chunk', data: 'AAA=', buffer_id: 3 }) })
   })
-  await waitFor(() => expect(editor.selectionStart).toBe(source.indexOf('次の発話')))
+  await waitFor(() => expect(editor.selectionStart).toBe(edited.indexOf('次の発話')))
   expect(renderTabs).toHaveBeenCalledTimes(rendersBeforeNextUtterance)
   const mirrors = append.mock.calls.flat().filter((node): node is HTMLDivElement => node instanceof HTMLDivElement && node.style.left === '-100000px')
   expect(mirrors).toHaveLength(1)
   expect(mirrors[0].isConnected).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: '再生停止' }))
   await waitFor(() => expect(mirrors[0].isConnected).toBe(false))
-  expect(editor.value).toBe(source)
+  expect(editor.value).toBe(edited)
   expect(saveImportDraft).not.toHaveBeenCalled()
   expect(updateDocument).not.toHaveBeenCalled()
   client.clear()
@@ -187,6 +201,7 @@ it.each([
   const draft = {
     document_id: 'unsaved-import', version_id: 1, expected_version: null, title: '合成サンプル',
     source_fountain: 'INT. ROOM - DAY #1#\n\n@ナレーター\n最初の場面。\n\nINT. GARDEN - DAY #2#\n\n@ナレーター\n次の場面。\n\n@Alice\n[[listener:Bob]]\nHello. |Good day|',
+    source_language: 'ja' as const,
     scenes: [
       { scene_number: 1, heading: 'INT. ROOM - DAY', text: '', dialogues: [] },
       { scene_number: 2, heading: 'INT. GARDEN - DAY', text: '', dialogues: [] },
@@ -263,7 +278,7 @@ it.each([
   expect(ws.url).toMatch(/\/api\/v1\/documents\/playback$/)
   expect(JSON.parse(ws.sentMessages[0])).toEqual({
     action: 'start', scene_number: 2, start_utterance_index: 0,
-    draft: { source_fountain: draft.source_fountain, voice_assignments: [assignment, alice, bob], pronunciation_dictionary: pronunciationDictionary },
+    draft: { source_fountain: draft.source_fountain, source_language: 'ja', voice_assignments: [assignment, alice, bob], pronunciation_dictionary: pronunciationDictionary },
   })
   expect(createVoice).toHaveBeenCalledTimes(3)
   expect(vi.mocked(createVoice).mock.calls.map((call) => call[1].speaker)).toEqual(['ナレーター', 'Alice', 'Bob'])

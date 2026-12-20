@@ -25,7 +25,7 @@ export interface AudiobookPlayerProps {
   onPlayingChange: (playing: boolean) => void
   disabled?: boolean
   /** 保存せずに再生する本文・声割当。文途中からの再開にも使う。 */
-  draft?: Pick<DocumentDetail, 'source_fountain' | 'voice_assignments' | 'pronunciation_dictionary'>
+  draft?: Pick<DocumentDetail, 'source_fountain' | 'source_language' | 'voice_assignments' | 'pronunciation_dictionary'>
   /** Optional guard run before playback starts; return false to block playback. */
   onBeforePlay?: () => boolean
   /** Current script cursor mapped to the first utterance to play. */

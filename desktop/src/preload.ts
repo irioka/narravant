@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { ConfigurationIssue } from './backend-process'
-import type { CloseAction, CloseReport, DocumentMenuState, MenuAction } from './channels'
+import type { CloseAction, CloseReport, DocumentMenuState, MenuAction, ScriptHistoryState } from './channels'
 
 // A sandboxed preload may require Electron, but cannot require local modules.
 if (location.protocol === 'file:') {
@@ -33,6 +33,7 @@ if (location.protocol === 'file:') {
   })
   contextBridge.exposeInMainWorld('narravantDesktop', {
     openSettings: () => ipcRenderer.invoke('narravant:open-settings'),
+    setScriptHistory: (state: ScriptHistoryState | null) => { void ipcRenderer.invoke('narravant:script-history', state) },
     setDocumentMenu: (state: DocumentMenuState) => ipcRenderer.invoke('narravant:document-menu', state),
     getAboutInfo: () => ipcRenderer.invoke('narravant:about-info'),
     onMenuAction: (callback: (action: MenuAction) => void) => {

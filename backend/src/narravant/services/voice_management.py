@@ -52,6 +52,26 @@ class VoiceManagementError(Exception):
         self.access_failure = access_failure
 
 
+class VoiceCatalog:
+    """Complete custom voices for one active credential, shared by HTTP and playback."""
+
+    def __init__(self) -> None:
+        self.voices: dict[str, ProviderVoice] | None = None
+        self.active = True
+
+    def remember(self, voice: ProviderVoice) -> None:
+        if self.active and self.voices is not None:
+            self.voices[canonical_voice_id(voice.voice_id)] = voice
+
+    def discard(self, voice_id: str) -> None:
+        if self.voices is not None:
+            self.voices.pop(voice_id, None)
+
+    def retire(self) -> None:
+        self.active = False
+        self.voices = None
+
+
 class VoiceManagementService:
     """Reconcile a single local user's Gemini voices with saved document assignments."""
 
@@ -64,7 +84,9 @@ class VoiceManagementService:
         *,
         local_owner_id: str,
         owner_locks: dict[str, asyncio.Lock] | None = None,
+        catalog: VoiceCatalog | None = None,
     ) -> None:
+        self.catalog = catalog or VoiceCatalog()
         self._provider = provider
         self.registry = registry
         self.documents = documents
@@ -86,77 +108,62 @@ class VoiceManagementService:
         self._require_local_owner(owner_user_id)
         return self._lock(owner_user_id)
 
-    async def list_voices(self, owner_user_id: str) -> VoiceListResponse:
+    def _forget_missing(self, record: StoredVoiceRecord | None) -> None:
+        if record is None:
+            return
+        with self.registry.db.immediate_session() as connection:
+            if self.registry.delete_if_unchanged(record, connection=connection):
+                VoiceNameRepository(self.registry.db).release_confirmed(
+                    record.owner_user_id, record.voice_id, connection=connection
+                )
+
+    async def _current_voices(self, *, refresh: bool = False) -> dict[str, ProviderVoice]:
+        # All callers hold the owner lock. Never publish a partial page traversal.
+        if not self.catalog.active:
+            raise self._unavailable()
+        if refresh or self.catalog.voices is None:
+            self.catalog.voices = None
+            voices = await self._list_all_provider_voices()
+            if not self.catalog.active:
+                raise self._unavailable()
+            foreign = self.registry.ids_registered_for_other_owners(self.local_owner_id, voices)
+            self.catalog.voices = {key: voice for key, voice in voices.items() if key not in foreign}
+        return self.catalog.voices
+
+    async def list_voices(
+        self, owner_user_id: str, *, refresh: bool = True, include_usage: bool = True,
+    ) -> VoiceListResponse:
         self._require_local_owner(owner_user_id)
         async with self._lock(owner_user_id):
             checked_at = utc_iso()
-            provider_voices = await self._list_all_provider_voices()
-            usages, usages_complete = self._scan_usages(owner_user_id)
+            cached = self.catalog.voices is not None and not refresh
+            provider_voices = await self._current_voices(refresh=refresh)
+            # Only explicit management requests need usage counts.
+            scan = refresh and include_usage
+            usages, complete = self._scan_usages(owner_user_id) if scan else ([], True)
+            by_voice = self._group_usages(usages)
             existing = {record.voice_id: record for record in self.registry.list(owner_user_id)}
-            usages_by_voice = self._group_usages(usages)
-            provider_ids = set(provider_voices)
-            known_ids = provider_ids | set(existing) | set(usages_by_voice)
-            foreign_ids = self.registry.ids_registered_for_other_owners(owner_user_id, known_ids)
-            provider_voices = {
-                voice_id: voice for voice_id, voice in provider_voices.items() if voice_id not in foreign_ids
-            }
-            known_ids -= foreign_ids
-            provider_ids -= foreign_ids
-
-            # A complete page traversal is required before applying any sync
-            # result. Known list entries can now safely refresh local metadata.
-            refreshed: dict[str, StoredVoiceRecord] = {}
-            display_names = {voice_id: voice.display_name for voice_id, voice in provider_voices.items()}
-            for voice_id, provider_voice in provider_voices.items():
-                record = self._record_from_provider(
-                    owner_user_id,
-                    provider_voice,
-                    checked_at,
-                    existing.get(voice_id),
-                )
-                self.registry.upsert(record)
-                refreshed[voice_id] = record
-
-            missing_ids = sorted(known_ids - provider_ids)
-            outcomes = await self._get_many(missing_ids)
-            complete = usages_complete
-            summaries: list[VoiceSummary] = []
-            for voice_id in sorted(known_ids):
-                record = refreshed.get(voice_id) or existing.get(voice_id)
-                outcome = outcomes.get(voice_id)
-                if voice_id not in provider_ids:
-                    if isinstance(outcome, ProviderVoice):
-                        display_names[voice_id] = outcome.display_name
-                    record = self._apply_get_outcome(
-                        owner_user_id,
-                        voice_id,
-                        outcome,
-                        record,
-                        usages_by_voice.get(voice_id, []),
-                        checked_at,
-                    )
-                    if outcome is None or isinstance(outcome, Exception) and not self._is_not_found(outcome):
-                        complete = False
-                if record is None:
-                    record = self._unknown_record(owner_user_id, voice_id, checked_at)
-                summaries.append(
-                    self._summary(
-                        record,
-                        len(usages_by_voice.get(voice_id, [])) if usages_complete else None,
-                        display_name=display_names.get(voice_id),
-                    )
-                )
-            if complete:
-                confirmed_provider = {
-                    **provider_voices,
-                    **{
-                        voice_id: outcome
-                        for voice_id, outcome in outcomes.items()
-                        if isinstance(outcome, ProviderVoice)
-                    },
-                }
+            summaries = []
+            updates = []
+            for voice_id, voice in sorted(provider_voices.items()):
+                record = self._record_from_provider(owner_user_id, voice, checked_at, existing.get(voice_id))
+                if not cached:
+                    updates.append(record)
+                summaries.append(self._summary(
+                    record, len(by_voice.get(voice_id, [])) if scan and complete else None,
+                    display_name=voice.display_name, snapshot=existing,
+                ))
+            if not cached:
+                # Preserve traits and assignments for a project switch. Only the
+                # active project's available names participate in name reservations.
+                for voice_id, record in existing.items():
+                    if voice_id not in provider_voices and record.availability != "missing":
+                        updates.append(self._with_availability(record, "missing", checked_at))
+                with self.registry.db.immediate_session() as connection:
+                    for update in updates:
+                        self.registry.upsert(update, connection=connection)
                 VoiceNameRepository(self.registry.db).reconcile(
-                    owner_user_id, [(voice_id, voice.display_name) for voice_id, voice in confirmed_provider.items()]
+                    owner_user_id, [(key, voice.display_name) for key, voice in provider_voices.items()]
                 )
             return VoiceListResponse(voices=summaries, checked_at=checked_at, complete=complete)
 
@@ -173,22 +180,28 @@ class VoiceManagementService:
                 usages = [usage for item_id, usage in all_usages if item_id == canonical_id]
                 if not usages_complete or not usages:
                     raise self._not_found()
+            if canonical_id not in await self._current_voices():
+                missing = record or self._unknown_record(owner_user_id, canonical_id, checked_at)
+                return self._summary(self._with_availability(missing, "missing", checked_at), None)
             try:
                 provider_voice = await asyncio.wait_for(
                     self.provider.get_voice(canonical_id), timeout=_PROVIDER_TIMEOUT_SECONDS
                 )
             except VoiceDesignError as exc:
+                if not self.catalog.active:
+                    raise self._unavailable() from exc
                 if self._is_not_found(exc):
-                    if record is None:
-                        record = self._unknown_record(owner_user_id, canonical_id, checked_at)
-                    record = self._with_availability(record, "missing", checked_at)
-                    self.registry.upsert(record)
+                    self.catalog.discard(canonical_id)
+                    self._forget_missing(record)
+                    record = self._with_availability(
+                        record or self._unknown_record(owner_user_id, canonical_id, checked_at), "missing", checked_at
+                    )
                     return self._summary(record, None)
                 raise self._provider_error(exc) from exc
             except TimeoutError as exc:
                 raise self._unavailable() from exc
 
-            if self._canonical_id(provider_voice.voice_id) != canonical_id:
+            if not self.catalog.active or self._canonical_id(provider_voice.voice_id) != canonical_id:
                 raise self._unavailable()
             record = self._record_from_provider(
                 owner_user_id,
@@ -198,6 +211,7 @@ class VoiceManagementService:
                 speaker_label=usages[0].speaker if usages else None,
             )
             self.registry.upsert(record)
+            self.catalog.remember(provider_voice)
             usage_count, complete = self._usage_count(owner_user_id, canonical_id)
             return self._summary(record, usage_count if complete else None, display_name=provider_voice.display_name)
 
@@ -227,15 +241,22 @@ class VoiceManagementService:
                     503,
                     "利用先を完全に確認できないため、声を削除できません。",
                 )
+            if not self.catalog.active:
+                raise self._unavailable()
             try:
                 await asyncio.wait_for(self.provider.delete_voice(canonical_id), timeout=_PROVIDER_TIMEOUT_SECONDS)
             except VoiceDesignError as exc:
                 if not self._is_not_found(exc):
+                    self.catalog.voices = None
                     raise self._provider_error(exc, deleting=True) from exc
                 # A provider 404 means the requested remote deletion is already complete.
             except TimeoutError as exc:
                 # DELETE is never retried: its remote result may be unknown.
+                self.catalog.voices = None
                 raise self._unavailable() from exc
+            if not self.catalog.active:
+                return
+            self.catalog.discard(canonical_id)
             try:
                 with self.registry.db.immediate_session() as connection:
                     self.registry.delete(owner_user_id, canonical_id, connection=connection)
@@ -285,7 +306,14 @@ class VoiceManagementService:
                 raise self._not_found()
 
             checked_at = utc_iso()
+            known = await self._current_voices()
+            if any(voice_id not in known for voice_id in canonical_ids):
+                raise VoiceManagementError(
+                    "VOICE_NOT_FOUND", 409, "声が Gemini 上に存在しません。別の声を割り当ててください。"
+                )
             outcomes = await self._get_many(canonical_ids)
+            if not self.catalog.active:
+                raise self._unavailable()
             for voice_id in canonical_ids:
                 record = records.get(voice_id)
                 outcome = outcomes.get(voice_id)
@@ -301,6 +329,7 @@ class VoiceManagementService:
                         speaker_label=voice_usages[0].speaker if voice_usages else None,
                     )
                     self.registry.upsert(updated)
+                    self.catalog.remember(outcome)
                     if self._expiry_state(updated) == "expired":
                         raise VoiceManagementError(
                             "VOICE_EXPIRED",
@@ -308,12 +337,8 @@ class VoiceManagementService:
                             "声の有効期限が切れています。別の声を割り当ててください。",
                         )
                 elif isinstance(outcome, Exception) and self._is_not_found(outcome):
-                    updated = self._with_availability(
-                        record or self._unknown_record(owner_user_id, voice_id, checked_at),
-                        "missing",
-                        checked_at,
-                    )
-                    self.registry.upsert(updated)
+                    self.catalog.discard(voice_id)
+                    self._forget_missing(record)
                     raise VoiceManagementError(
                         "VOICE_NOT_FOUND",
                         409,
@@ -383,44 +408,6 @@ class VoiceManagementService:
         except TimeoutError:
             return dict.fromkeys(voice_ids, None)
         return dict(zip(voice_ids, results, strict=True))
-
-    def _apply_get_outcome(
-        self,
-        owner_user_id: str,
-        voice_id: str,
-        outcome: ProviderVoice | Exception | None,
-        record: StoredVoiceRecord | None,
-        usages: list[VoiceUsage],
-        checked_at: str,
-    ) -> StoredVoiceRecord | None:
-        if isinstance(outcome, ProviderVoice):
-            if self._canonical_id(outcome.voice_id) != voice_id:
-                return record
-            updated = self._record_from_provider(
-                owner_user_id,
-                outcome,
-                checked_at,
-                record,
-                speaker_label=usages[0].speaker if usages else None,
-            )
-            self.registry.upsert(updated)
-            return updated
-        if isinstance(outcome, Exception) and self._is_not_found(outcome):
-            updated = self._with_availability(
-                record or self._unknown_record(owner_user_id, voice_id, checked_at),
-                "missing",
-                checked_at,
-            )
-            self.registry.upsert(updated)
-            return updated
-        if record is not None:
-            # Preserve the confirmed cache values in storage. The response is
-            # stale because this Get failed, even when the previous check was
-            # recent enough to otherwise appear current.
-            return StoredVoiceRecord(**{**record.__dict__, "availability": "unknown"})
-        if record is None:
-            return self._unknown_record(owner_user_id, voice_id, checked_at)
-        return record
 
     def _scan_usages(self, owner_user_id: str) -> tuple[list[tuple[str, VoiceUsage]], bool]:
         usages: list[tuple[str, VoiceUsage]] = []
@@ -573,8 +560,11 @@ class VoiceManagementService:
         usage_count: int | None,
         *,
         display_name: str | None = None,
+        snapshot: dict[str, StoredVoiceRecord] | None = None,
     ) -> VoiceSummary:
-        latest = self.registry.get(record.owner_user_id, record.voice_id)
+        # Listing already read the entire registry after the network request.
+        latest = (snapshot.get(record.voice_id) if snapshot is not None
+                  else self.registry.get(record.owner_user_id, record.voice_id))
         if latest and record.last_checked_at and latest.last_checked_at:
             try:
                 if parse_provider_datetime(latest.last_checked_at) > parse_provider_datetime(record.last_checked_at):

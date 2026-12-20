@@ -1,5 +1,6 @@
+import { toast } from 'sonner'
 import { useVoiceLibrary, VoiceLibraryProvider } from '@/features/analysis/VoiceLibraryProvider'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ComponentProps } from 'react'
@@ -8,6 +9,8 @@ import { createVoice, type VoiceSummary } from '@/api/voices'
 import { createLocaleRuntime, LocaleProvider } from '@/i18n/LocaleProvider'
 import { deleteVoice, getVoice, getVoiceUsages, listVoices } from '@/api/voices'
 import { VoiceLibraryDialog } from './VoiceLibraryDialog'
+
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 vi.mock('@/api/voices', () => ({
   createVoice: vi.fn(),
@@ -34,7 +37,7 @@ const activeVoice: VoiceSummary = {
 
 function renderDialog(props: Partial<ComponentProps<typeof VoiceLibraryDialog>> = {}) {
   return render(
-    <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider>
+    <LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider loadOnMount={false}>
       <VoiceLibraryDialog open onOpenChange={() => undefined} {...props} />
     </VoiceLibraryProvider></LocaleProvider>,
   )
@@ -53,6 +56,32 @@ beforeEach(() => {
 })
 
 describe('VoiceLibraryDialog', () => {
+  it.each([false, true])('Gemini に存在する声だけを表示する (割当モード %s)', async (assign) => {
+    const merge = vi.fn()
+    const voices: VoiceSummary[] = [activeVoice,
+      { ...activeVoice, voice_id: 'voice_old', display_name: 'Gone', availability: 'missing' },
+      { ...activeVoice, voice_id: 'voice_unknown', display_name: 'Unknown', availability: 'unknown' }]
+    vi.mocked(listVoices).mockResolvedValue({ voices, checked_at: null, complete: false })
+    renderDialog({ onVoicesChange: merge, onSelect: assign ? vi.fn() : undefined })
+    expect(await screen.findByText('Alice')).toBeVisible()
+    expect(screen.queryByText('Gone')).toBeNull()
+    expect(screen.queryByText('Unknown')).toBeNull()
+    expect(screen.getByText('(0/1)')).toBeVisible()
+    expect(merge).toHaveBeenCalledWith(voices)
+  })
+  it('再読み込み失敗時は直前の選択と一覧を破棄する', async () => {
+    const user = userEvent.setup()
+    renderDialog()
+    await user.click(await screen.findByRole('checkbox', { name: 'Alice を選択' }))
+    vi.mocked(listVoices).mockRejectedValueOnce(new Error('offline'))
+    await user.click(screen.getByRole('button', { name: '再読み込み' }))
+    expect(await screen.findByRole('alert')).toBeVisible()
+    expect(screen.queryByText('Alice')).toBeNull()
+    expect(screen.getByText('(0/0)')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '再読み込み' }))
+    expect(await screen.findByRole('checkbox', { name: 'Alice を選択' })).not.toBeChecked()
+  })
+
   it('作成日時と有効期限を秒まで表示する', async () => {
     const voice = {
       ...activeVoice,
@@ -92,7 +121,10 @@ describe('VoiceLibraryDialog', () => {
 
     await user.click(await screen.findByRole('checkbox', { name: 'Alice を選択' }))
     await user.click(screen.getByRole('button', { name: '選択した声を削除（1件）' }))
-    expect(await screen.findAllByText('Synthetic story ; Alice')).toHaveLength(2)
+    const confirmation = within(await screen.findByRole('alertdialog'))
+    expect(confirmation.getByRole('term')).toHaveTextContent('Alice')
+    expect(confirmation.getByRole('definition')).toHaveTextContent('Synthetic story')
+    expect(confirmation.getByRole('definition')).toHaveTextContent('Alice')
     expect(getVoiceUsages).toHaveBeenCalledWith(activeVoice.voice_id)
     const confirmButton = screen.getByRole('button', { name: '削除' })
     fireEvent.click(confirmButton)
@@ -104,7 +136,7 @@ describe('VoiceLibraryDialog', () => {
     await waitFor(() => expect(onVoiceDeleted).toHaveBeenCalledWith(activeVoice))
   })
 
-  it('削除後に古い一覧応答が届いても削除済みの声を復活させない', async () => {
+  it('再取得中は古い一覧から削除を始められず、取得後に削除できる', async () => {
     let finishRefresh: ((result: Awaited<ReturnType<typeof listVoices>>) => void) | undefined
     vi.mocked(listVoices)
       .mockResolvedValueOnce({ voices: [activeVoice], checked_at: null, complete: true })
@@ -116,31 +148,24 @@ describe('VoiceLibraryDialog', () => {
     expect(await screen.findByRole('heading', { name: 'Alice' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '再読み込み' }))
     await waitFor(() => expect(listVoices).toHaveBeenCalledTimes(2))
-    await user.click(screen.getByRole('checkbox', { name: 'Alice を選択' }))
-    await user.click(screen.getByRole('button', { name: '選択した声を削除（1件）' }))
-    expect(await screen.findAllByText('Synthetic story ; Alice')).toHaveLength(2)
-    await user.click(screen.getByRole('button', { name: '削除' }))
-
-    await waitFor(() => expect(onVoicesChange).toHaveBeenLastCalledWith([]))
+    expect(screen.getByRole('checkbox', { name: 'Alice を選択' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '閉じる' })).toBeEnabled()
     await act(async () => {
       finishRefresh?.({ voices: [activeVoice], checked_at: null, complete: true })
     })
-
-    expect(screen.queryByRole('listitem')).not.toBeInTheDocument()
-    expect(onVoicesChange).toHaveBeenLastCalledWith([])
-  })
-
-  it('利用先を完全に読めないときは削除確認を出さない', async () => {
-    const user = userEvent.setup()
-    vi.mocked(getVoiceUsages).mockResolvedValue({ usages: [], complete: false })
-    renderDialog()
-
-    await user.click(await screen.findByRole('checkbox', { name: 'Alice を選択' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Alice を選択' }))
     await user.click(screen.getByRole('button', { name: '選択した声を削除（1件）' }))
+    await screen.findByRole('alertdialog')
+    await user.click(screen.getByRole('button', { name: '削除' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('利用先を完全に確認できません')
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
-    expect(deleteVoice).not.toHaveBeenCalled()
+    await waitFor(() => expect(onVoicesChange).toHaveBeenLastCalledWith([]))
+
+    expect(screen.queryByRole('heading', { name: 'Alice' })).not.toBeInTheDocument()
+    expect(screen.getByText('削除済み')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '結果を閉じる' }))
+    expect(screen.queryByText('削除済み')).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Alice' })).toBeNull()
+    expect(onVoicesChange).toHaveBeenLastCalledWith([])
   })
 
   it('全選択した声と利用先をまとめて確認し、キャンセルでは削除しない', async () => {
@@ -158,9 +183,13 @@ describe('VoiceLibraryDialog', () => {
     expect(screen.getByText('(2/2)')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '選択した声を削除（2件）' }))
     const dialog = await screen.findByRole('alertdialog')
-    expect(dialog).toHaveTextContent('Alice')
-    expect(dialog).toHaveTextContent('Bob')
-    expect(dialog).toHaveTextContent('Synthetic story ; Bob')
+    const names = within(dialog).getAllByRole('term')
+    expect(names.map(node => node.textContent)).toEqual(['Alice', 'Bob'])
+    const usages = within(dialog).getAllByRole('definition')
+    expect(usages[0]).toHaveTextContent('Synthetic story')
+    expect(usages[0]).toHaveTextContent('Alice')
+    expect(usages[1]).toHaveTextContent('Synthetic story')
+    expect(usages[1]).toHaveTextContent('Bob')
     expect(deleteVoice).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: 'キャンセル' }))
     expect(deleteVoice).not.toHaveBeenCalled()
@@ -214,6 +243,7 @@ describe('VoiceLibraryDialog', () => {
     await screen.findByRole('alertdialog')
     await user.click(screen.getByRole('button', { name: '削除' }))
     await waitFor(() => expect(onVoiceDeleted).toHaveBeenCalledTimes(2))
+    expect(toast.success).toHaveBeenCalledWith('2件の声を削除しました。')
     expect(vi.mocked(deleteVoice).mock.calls.map(([id]) => id)).toEqual([activeVoice.voice_id, second.voice_id])
     expect(onVoicesChange).toHaveBeenLastCalledWith([third])
     expect(screen.getByRole('checkbox', { name: 'Carol を選択' })).not.toBeChecked()
@@ -253,13 +283,13 @@ it('rejects delayed Assign after a deletion in the shared management state', asy
   let finish!: (voice: VoiceSummary) => void
   vi.mocked(getVoice).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
   const onSelect = vi.fn()
-  render(<LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'en' })}><VoiceLibraryProvider><SharedDeletion /><VoiceLibraryDialog open onOpenChange={() => undefined} onSelect={onSelect} /></VoiceLibraryProvider></LocaleProvider>)
+  render(<LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'en' })}><VoiceLibraryProvider loadOnMount={false}><SharedDeletion /><VoiceLibraryDialog open onOpenChange={() => undefined} onSelect={onSelect} /></VoiceLibraryProvider></LocaleProvider>)
   fireEvent.click(await screen.findByRole('button', { name: 'Assign' }))
   await waitFor(() => expect(getVoice).toHaveBeenCalledTimes(1))
   fireEvent.click(screen.getByText('Delete shared'))
   await act(async () => finish(activeVoice))
   expect(onSelect).not.toHaveBeenCalled()
-  expect(screen.getByRole('button', { name: 'Assign' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Assign' })).not.toBeInTheDocument()
   expect(screen.getByRole('alert')).toBeInTheDocument()
 })
 
@@ -272,4 +302,70 @@ it('Geminiの名前を表示専用で示し、名前がない場合はVoice ID�
   expect(screen.getByRole('heading', { name: 'voice_unnamed' })).toBeInTheDocument()
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
   expect(screen.getByText('Voice名はGeminiのdisplay_nameです。現在のGemini APIでは作成後に変更できません。')).toBeInTheDocument()
+})
+
+function ManageButton() {
+  const { openManagement } = useVoiceLibrary()
+  return <button onClick={openManagement}>Manage</button>
+}
+
+it('管理を閉じて再表示でき、中止で処理中だけ完了し次の削除を送らない', async () => {
+  const user = userEvent.setup()
+  const second = { ...activeVoice, voice_id: 'voice_second', display_name: 'Bob' }
+  vi.mocked(listVoices).mockResolvedValue({ voices: [activeVoice, second], checked_at: null, complete: true })
+  let finish!: () => void
+  vi.mocked(deleteVoice).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(undefined) }))
+  render(<LocaleProvider runtime={createLocaleRuntime({ initialLocale: 'ja' })}><VoiceLibraryProvider loadOnMount={false}><ManageButton /></VoiceLibraryProvider></LocaleProvider>)
+  await user.click(screen.getByText('Manage'))
+  await screen.findByRole('heading', { name: 'Alice' })
+  await user.click(screen.getByRole('checkbox', { name: 'すべて選択' }))
+  await user.click(screen.getByRole('button', { name: '選択した声を削除（2件）' }))
+  await user.click(await screen.findByRole('button', { name: '削除' }))
+  await user.click(screen.getByRole('button', { name: '閉じる' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await user.click(screen.getByText('Manage'))
+  await user.click(await screen.findByRole('button', { name: '削除を中止' }))
+  await act(async () => finish())
+  expect(await screen.findByText('削除済み')).toBeInTheDocument()
+  expect(screen.getByText('未処理')).toBeInTheDocument()
+  expect(deleteVoice).toHaveBeenCalledExactlyOnceWith(activeVoice.voice_id)
+})
+
+it('削除応答の消失後に一覧で消失を照合し再送しない', async () => {
+  const user = userEvent.setup()
+  vi.mocked(deleteVoice).mockImplementationOnce(async () => {
+    vi.mocked(listVoices).mockResolvedValue({ voices: [{ ...activeVoice, availability: 'missing' }], checked_at: null, complete: true })
+    throw new TypeError('lost')
+  })
+  renderDialog()
+  await user.click(await screen.findByRole('checkbox', { name: 'Alice を選択' }))
+  await user.click(screen.getByRole('button', { name: '選択した声を削除（1件）' }))
+  await user.click(await screen.findByRole('button', { name: '削除' }))
+  expect(await screen.findByText('照合済み（声なし）')).toBeInTheDocument()
+  expect(listVoices).toHaveBeenCalledTimes(2)
+  expect(deleteVoice).toHaveBeenCalledTimes(1)
+})
+
+it('結果不明の間は古い一覧で再送を許さず、新しい照合を待つ', async () => {
+  const user = userEvent.setup()
+  const snapshot = { voices: [activeVoice, { ...activeVoice, voice_id: 'voice_b', display_name: 'Bob' }], checked_at: null, complete: true }
+  let finish!: () => void
+  vi.mocked(listVoices).mockResolvedValueOnce(snapshot)
+    .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(snapshot) }))
+    .mockRejectedValueOnce(new Error('offline')).mockResolvedValue(snapshot)
+  vi.mocked(deleteVoice).mockRejectedValueOnce(new Error('lost'))
+  renderDialog()
+  await user.click(await screen.findByRole('checkbox', { name: 'Alice を選択' }))
+  await user.click(screen.getByRole('button', { name: '再読み込み' }))
+  expect(screen.getByRole('button', { name: '選択した声を削除（1件）' })).toBeDisabled()
+  await act(async () => finish())
+  await user.click(screen.getByRole('button', { name: '選択した声を削除（1件）' }))
+  await user.click(await screen.findByRole('button', { name: '削除' }))
+  expect(await screen.findByText('結果不明・一覧を再読み込み')).toBeVisible()
+  expect(screen.getByRole('checkbox', { name: 'Alice を選択' })).toBeDisabled()
+  expect(screen.getByRole('checkbox', { name: 'Bob を選択' })).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: '再読み込み' }))
+  expect(await screen.findByText('照合済み（声あり）')).toBeVisible()
+  expect(screen.getByRole('checkbox', { name: 'Bob を選択' })).toBeEnabled()
+  expect(deleteVoice).toHaveBeenCalledTimes(1)
 })

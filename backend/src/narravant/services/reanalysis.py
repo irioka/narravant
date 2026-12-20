@@ -103,6 +103,7 @@ class ImportDraftReanalysisService:
                     },
                 ),
                 expected_characters=expected_characters,
+                source_language=draft.structured.get("source_language", "und"),
             )
             validate_canonical_analysis(
                 analysis,
@@ -264,6 +265,7 @@ class ReanalysisService:
                     },
                 ),
                 expected_characters=expected_characters,
+                source_language=source.get("source_language", "und"),
             )
             scene_count = parsed.scene_count()
             validate_canonical_analysis(

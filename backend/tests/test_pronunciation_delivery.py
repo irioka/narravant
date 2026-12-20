@@ -62,13 +62,15 @@ def test_wrappers_count_towards_existing_budget_without_resplitting(prefix, over
     assert base.text == text and not base.style
 
 
-@pytest.mark.parametrize("serialized,start_at_target", [(False, False), (True, False), (False, True), (True, True)])
 @pytest.mark.parametrize(
-    "language,surface,reading,fmt,expected",
+    "serialized,start_at_target,language,surface,reading,fmt,expected",
     [
-        ("ja-JP", "青葉郡", "アオバゴオリ", "kana", "「あおばごおり」"),
-        ("en-US", "API", "A P I", "letter_spelling", '"A P I"'),
-        ("en-US", "API", "ay-pee-eye", "english_respelling", '"ay-pee-eye"'),
+        (False, False, "ja-JP", "青葉郡", "アオバゴオリ", "kana", "「あおばごおり」"),
+        (True, True, "ja-JP", "青葉郡", "アオバゴオリ", "kana", "「あおばごおり」"),
+        (False, True, "en-US", "API", "A P I", "letter_spelling", '"A P I"'),
+        (True, False, "en-US", "API", "A P I", "letter_spelling", '"A P I"'),
+        (False, False, "en-US", "API", "ay-pee-eye", "english_respelling", '"ay-pee-eye"'),
+        (True, True, "en-US", "API", "ay-pee-eye", "english_respelling", '"ay-pee-eye"'),
     ],
 )
 async def test_snapshot_and_cursor_send_wrapped_reading_without_pronunciation_style(

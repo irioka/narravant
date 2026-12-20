@@ -64,14 +64,15 @@ it('posts the captured current script as UTF-8 with the selected shortening para
   }), { status: 202, headers: { 'Content-Type': 'application/json' } }))
   const fountain = 'INT. 合成 #1#\n\n@ミナ\n「到着しました」'
   await shortenDocument(
-    { sourceKey: 'local-only', title: 'Original', sourceFountain: fountain },
+    { sourceKey: 'local-only', title: 'Original', sourceFountain: fountain, sourceLanguage: 'ja' },
     { targetDurationMinutes: 15, instructions: 'Keep the ending.' },
     fetcher,
   )
   const [url, request] = fetcher.mock.calls[0]
   expect(url).toBe('/api/v1/documents/shorten')
   const form = request?.body as FormData
-  expect([...form.keys()].sort()).toEqual(['file', 'instructions', 'source_title', 'target_duration_minutes'])
+  expect([...form.keys()].sort()).toEqual(['file', 'instructions', 'source_language', 'source_title', 'target_duration_minutes'])
+  expect(form.get('source_language')).toBe('ja')
   expect(form.get('source_title')).toBe('Original')
   expect(form.get('target_duration_minutes')).toBe('15')
   expect(form.get('instructions')).toBe('Keep the ending.')

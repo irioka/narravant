@@ -337,7 +337,7 @@ describe('Import後、Save前の操作', () => {
 
     fireEvent.change(screen.getByRole('textbox', { name: '脚本本文' }), { target: { value: editedSource } })
     fireEvent.click(await screen.findByRole('button', { name: 'Open Emotional Arc reanalysis' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Reanalyze' }))
+    fireEvent.click(screen.getByRole('button', { name: '再分析' }))
     await waitFor(() => expect(reanalyzeImportDraftEmotionArc).toHaveBeenCalledWith('import-task-2', editedSource))
     expect(saveImportDraft).not.toHaveBeenCalled()
     fireEvent.click(await screen.findByRole('button', { name: 'Dismiss task progress' }))
@@ -480,4 +480,168 @@ it('keeps the unsaved source until the shortened result is opened and saves only
     vi.unstubAllGlobals()
   }
   client.clear()
+})
+
+it.each(['web', 'desktop'])('%s の検索・置換は未保存本文の一致位置に移動し、保存した変更だけを開き直せる', async (platform) => {
+  if (platform === 'desktop') vi.stubGlobal('narravantDesktop', {})
+  try {
+    const active = renderPage('/analysis/existing-document')
+    const editor = await screen.findByRole('textbox', { name: '脚本本文' }) as HTMLTextAreaElement
+    const text = savedDocument.source_fountain + '\n星🌟 test. 星🌟 test.'
+    fireEvent.change(editor, { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: '検索・置換' }))
+    const query = screen.getByRole('textbox', { name: '検索文字列' })
+    fireEvent.change(query, { target: { value: '存在しない' } })
+    expect(screen.getByRole('button', { name: '置換' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'すべて置換' })).toBeDisabled()
+    fireEvent.change(query, { target: { value: '星🌟' } })
+    fireEvent.click(screen.getByRole('button', { name: '前の一致' }))
+    expect(screen.getByText('2 / 2')).toBeVisible()
+    expect(editor.selectionStart).toBe(text.lastIndexOf('星'))
+    expect(editor).toHaveFocus()
+    const replacement = screen.getByRole('textbox', { name: '置換文字列' })
+    fireEvent.change(replacement, { target: { value: '明るい星空' } })
+    fireEvent.click(screen.getByRole('button', { name: '置換' }))
+    expect(editor).toHaveValue(text.slice(0, text.lastIndexOf('星')) + '明るい星空 test.')
+    fireEvent.keyDown(editor, { ctrlKey: true, key: 'z' })
+    expect(editor.selectionStart).toBe(text.lastIndexOf('星'))
+    expect(await screen.findByText('2 / 2')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '次の一致' }))
+    expect(editor.selectionStart).toBe(text.indexOf('星'))
+    fireEvent.click(screen.getByRole('button', { name: '置換' }))
+    expect(screen.getByText('1 / 1')).toBeVisible()
+    expect(editor.selectionStart).toBe(editor.value.indexOf('星🌟'))
+    fireEvent.change(query, { target: { value: 'test.' } })
+    fireEvent.change(replacement, { target: { value: '$&!' } })
+    fireEvent.click(screen.getByRole('button', { name: 'すべて置換' }))
+    const expected = text.replace('星🌟', '明るい星空').split('test.').join('$&!')
+    expect(editor).toHaveValue(expected)
+    expect(editor).toHaveFocus()
+    const afterAll = [editor.selectionStart, editor.selectionEnd]
+    fireEvent.keyDown(editor, { ctrlKey: true, key: 'z' })
+    const single = text.replace('星🌟', '明るい星空')
+    expect(editor).toHaveValue(single)
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([single.indexOf('test.'), single.indexOf('test.') + 5])
+    fireEvent.keyDown(editor, { metaKey: true, key: 'z' })
+    expect(editor).toHaveValue(text)
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([text.indexOf('星'), text.indexOf('星') + 3])
+    fireEvent.keyDown(editor, { ctrlKey: true, key: 'z' })
+    expect(editor).toHaveValue(savedDocument.source_fountain)
+    fireEvent.keyDown(editor, { ctrlKey: true, key: 'y' })
+    fireEvent.keyDown(editor, { metaKey: true, shiftKey: true, key: 'Z' })
+    fireEvent.keyDown(editor, { ctrlKey: true, shiftKey: true, key: 'z' })
+    expect(editor).toHaveValue(expected)
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual(afterAll)
+    expect(updateDocument).not.toHaveBeenCalled()
+    const saved = { ...savedDocument, source_fountain: expected, version_id: 2, current_version_id: 2, expected_version: 2 }
+    vi.mocked(updateDocument).mockResolvedValueOnce(saved)
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(updateDocument).toHaveBeenCalledWith(savedDocument.document_id, expect.objectContaining({ fountain_text: expected })))
+    await waitFor(() => expect(screen.getByRole('button', { name: '保存' })).toBeDisabled())
+    fireEvent.keyDown(editor, { ctrlKey: true, key: 'z' })
+    expect(editor).toHaveValue(single)
+    expect(updateDocument).toHaveBeenCalledTimes(1)
+    active.unmount()
+    active.client.clear()
+    vi.mocked(getDocument).mockResolvedValueOnce(saved)
+    const reopened = renderPage('/analysis/existing-document')
+    const fresh = await screen.findByRole('textbox', { name: '脚本本文' })
+    fireEvent.keyDown(fresh, { ctrlKey: true, key: 'z' })
+    expect(fresh).toHaveValue(expected)
+    reopened.client.clear()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('脚本の右クリックで切り取り・貼り付けを戻せる。権限エラーや遅れて届いた貼り付けは本文を壊さない', async () => {
+  const readText = vi.fn<() => Promise<string>>().mockResolvedValue('星\r\n月')
+  const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(undefined)
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText, writeText } })
+  const active = renderPage('/analysis/existing-document')
+  try {
+    const input = await screen.findByRole('textbox', { name: '脚本本文' }) as HTMLTextAreaElement
+    const source = input.value
+    const open = async () => {
+      fireEvent.contextMenu(input)
+      await screen.findByRole('menu')
+    }
+    const click = async (name: string) => {
+      fireEvent.click(screen.getByRole('menuitem', { name }))
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    }
+    act(() => { input.focus(); input.setSelectionRange(0, 5, 'backward') })
+    await open()
+    expect(screen.getByRole('menuitem', { name: '元に戻す' })).toHaveAttribute('aria-disabled', 'true')
+    await click('切り取り')
+    expect(writeText).toHaveBeenCalledWith('Title')
+    expect(input).toHaveValue(source)
+    await open()
+    await click('切り取り')
+    expect(input).toHaveValue(source.slice(5))
+    await open()
+    await click('貼り付け')
+    expect(input).toHaveValue('星\n月' + source.slice(5))
+    await open()
+    await click('元に戻す')
+    expect(input).toHaveValue(source.slice(5))
+    fireEvent.keyDown(input, { ctrlKey: true, key: 'z' })
+    expect(input).toHaveValue(source)
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([0, 5, 'backward'])
+    let finishRead!: (text: string) => void
+    readText.mockReturnValueOnce(new Promise(resolve => { finishRead = resolve }))
+    await open()
+    await click('貼り付け')
+    fireEvent.change(input, { target: { value: source + 'new' } })
+    await act(async () => finishRead('stale'))
+    fireEvent.keyDown(input, { ctrlKey: true, key: 'y' })
+    expect(input).toHaveValue(source + 'new')
+  } finally {
+    active.client.clear()
+    if (original) Object.defineProperty(navigator, 'clipboard', original)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+})
+
+it('デスクトップの編集メニューは脚本にフォーカスがある間だけ日本語の変換確定を一度に戻す', async () => {
+  const setScriptHistory = vi.fn()
+  const handlers = new Set<(action: 'undo' | 'redo') => void>()
+  const command = (action: 'undo' | 'redo') => act(() => handlers.forEach(handler => handler(action)))
+  vi.stubGlobal('narravantDesktop', {
+    setScriptHistory,
+    onMenuAction(handler: (action: 'undo' | 'redo') => void) {
+      handlers.add(handler)
+      return () => handlers.delete(handler)
+    },
+  })
+  const active = renderPage('/analysis/existing-document')
+  try {
+    const input = await screen.findByRole('textbox', { name: '脚本本文' }) as HTMLTextAreaElement
+    const source = input.value
+    act(() => { input.focus(); input.setSelectionRange(0, 0) })
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: 'ほし' + source } })
+    fireEvent.keyDown(input, { ctrlKey: true, key: 'z', isComposing: true })
+    expect(input).toHaveValue('ほし' + source)
+    fireEvent.change(input, { target: { value: '星' + source, selectionStart: 1, selectionEnd: 1 } })
+    fireEvent.compositionEnd(input)
+    expect(setScriptHistory).toHaveBeenLastCalledWith({ undo: true, redo: false })
+    command('undo')
+    expect(input).toHaveValue(source)
+    expect(input.selectionStart).toBe(0)
+    expect(setScriptHistory).toHaveBeenLastCalledWith({ undo: false, redo: true })
+    command('redo')
+    expect(input).toHaveValue('星' + source)
+    expect(input.selectionStart).toBe(1)
+    fireEvent.keyDown(input, { ctrlKey: true, key: 'f' })
+    expect(screen.getByRole('textbox', { name: '検索文字列' })).toHaveFocus()
+    expect(setScriptHistory).toHaveBeenLastCalledWith(null)
+    command('undo')
+    expect(input).toHaveValue('星' + source)
+  } finally {
+    active.unmount()
+    active.client.clear()
+    vi.unstubAllGlobals()
+  }
 })

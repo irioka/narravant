@@ -1,6 +1,6 @@
 import { VoiceLibraryProvider } from '@/features/analysis/VoiceLibraryProvider'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -130,7 +130,9 @@ describe('AnalysisPage の未保存本文 Reanalyze', () => {
     const editor = await screen.findByRole('textbox', { name: '脚本本文' })
     fireEvent.change(editor, { target: { value: draftSource } })
     fireEvent.click(await screen.findByRole('button', { name: 'Open Emotional Arc reanalysis' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Reanalyze' }))
+    const dialog = within(screen.getByRole('dialog', { name: '感情アークの再分析' }))
+    expect(dialog.getByRole('button', { name: 'キャンセル' })).toBeEnabled()
+    fireEvent.click(dialog.getByRole('button', { name: '再分析' }))
 
     await waitFor(() => expect(reanalyzeEmotionArc).toHaveBeenCalledWith(baseDocument.document_id, draftSource))
     expect(updateDocument).not.toHaveBeenCalled()

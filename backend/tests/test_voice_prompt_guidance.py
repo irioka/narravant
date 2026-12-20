@@ -81,12 +81,7 @@ def test_scene_direction_overrides_default_delivery():
     assert u.performance_direction.endswith("urgently")
 
 
-@pytest.mark.parametrize("language", ["ja", "en"])
-def test_analysis_uses_grounded_bilingual_research_guidance(language):
-    prompt = VertexDocumentAnalyzer._analysis_prompt(
-        FountainParser.parse("INT. ROOM - DAY #1#\n\n@ALICE\nHi."), max_main_characters=4, source_language=language
-    )
-    assert prompt.count(build_voice_traits_guidance()) == 1
+def test_grounded_bilingual_voice_guidance():
     guidance = build_voice_traits_guidance()
     for term in (
         "preschool",
@@ -103,6 +98,25 @@ def test_analysis_uses_grounded_bilingual_research_guidance(language):
         assert term in guidance
     assert "Do not invent a numeric age" in guidance
     assert "character-specific accent" in guidance
+
+
+def test_analysis_includes_voice_guidance_and_casting_rules():
+    prompt = VertexDocumentAnalyzer._analysis_prompt(
+        FountainParser.parse("INT. ROOM - DAY #1#\n\n@ALICE\nHi."), max_main_characters=4, source_language="en"
+    )
+    assert prompt.count(build_voice_traits_guidance()) == 1
+    assert "Keep voice_cast separate from both sections" in prompt
+    assert "specify the intended base voice gender in Voice/声質" in prompt
+    assert "ALWAYS choose a specific age and gender" in prompt
+    assert "Describe the base voice itself" in prompt
+    assert "naturally deep baritone" in prompt
+    assert "natural human voice only" not in prompt
+    assert "metallic" in prompt and "robot" in prompt
+    assert "adult performer" in prompt
+    assert "Keep Delivery about how to speak" in prompt
+    assert "8 Japanese characters" in prompt and "3 English words" in prompt
+    assert "中性的な男性" in prompt and "機械的な声" in prompt
+    assert "infants" in prompt and "toddlers" in prompt
 
 
 def test_source_grounded_boy_candidates_reach_analysis_prompt_without_refusal_rewriting():
@@ -201,6 +215,7 @@ def test_english_document_routes_short_utterances_to_english_tts():
     plan = build_playback_plan(
         {
             "source_fountain": source,
+            "source_language": "en",
             "voice_assignments": [
                 {"speaker": "Narrator", "voice_id": "voice_narrator"},
                 {"speaker": "ALICE", "voice_id": "voice_alice", "voice_traits": "Voice: Clear.\nDelivery: Natural."},
@@ -212,3 +227,17 @@ def test_english_document_routes_short_utterances_to_english_tts():
     assert segment.language_code == "en-US"
     payload = build_tts_request(segment, "synthetic", "ja-JP")
     assert payload["generationConfig"]["speechConfig"]["languageCode"] == "en-US"
+
+
+@pytest.mark.parametrize("language", [None, "und"])
+def test_unknown_language_does_not_force_a_tts_language(language):
+    plan = build_playback_plan({
+        "source_fountain": "INT. ROOM #1#\n\n@A\nShe and her friends were waiting with the group.",
+        "source_language": language,
+        "voice_assignments": [
+            {"speaker": "A", "voice_id": "voice_A"}, {"speaker": "Narrator", "voice_id": "voice_narrator"},
+        ],
+    })
+    segment = build_speech_segments(plan.utterances[-1])[0]
+    assert segment.language_code is None
+    assert "languageCode" not in build_tts_request(segment, "synthetic", None)["generationConfig"]["speechConfig"]

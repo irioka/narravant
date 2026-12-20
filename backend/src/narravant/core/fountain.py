@@ -305,7 +305,7 @@ class FountainParser:
         return without_classification.strip()
 
     @classmethod
-    def parse(cls, content: str) -> ParsedScript:
+    def parse(cls, content: str, *, narrator_cue_name: str = "Narrator") -> ParsedScript:
         """Parse raw Fountain screenplay text into a ParsedScript instance."""
         sanitized = sanitize_fountain_text(content)
         lines = sanitized.splitlines()
@@ -363,12 +363,6 @@ class FountainParser:
                         run = j
                 text_offset += len(text) + 1
             return tuple(spans)
-
-        # Detect script language for narrator cue name: same test used by
-        # _wrap_bare_narration in vertex_analysis.py and narratorSpeakerName()
-        # in the frontend so all three paths agree on the cue name.
-        _has_japanese = any("\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" for ch in sanitized)
-        narrator_cue_name = "ナレーター" if _has_japanese else "Narrator"
 
         metadata = ScriptMetadata()
         in_title_page = True

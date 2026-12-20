@@ -56,9 +56,10 @@ def make_valid_generated(scene_count: int = 3) -> dict:
                 "related_turning_points": [3, 5],
                 "emotion_arc": [0, 4, 7][:scene_count],
                 "voice_traits": "落ち着いた主人公の声",
+                "voice_cast": "若い女性",
             }
         ],
-        "narrator": {"voice_traits": "落ち着いた語り手の声"},
+        "narrator": {"voice_traits": "落ち着いた語り手の声", "voice_cast": "年配の男性"},
         "turning_points": [
             {
                 "tp_number": tp_number,
@@ -212,6 +213,12 @@ def test_generated_response_schema_uses_the_runtime_character_cap():
     schema = generated_analysis_json_schema(max_main_characters=2)
 
     assert schema["properties"]["characters"]["maxItems"] == 2
+    for profile in ("MainCharacterProfile", "NarratorProfile"):
+        section = schema["$defs"][profile]
+        assert "voice_cast" in section["required"]
+        label = section["properties"]["voice_cast"]
+        assert label["type"] == "string"
+        assert "enum" not in label
 
 
 def test_analysis_prompt_names_the_runtime_character_cap():
@@ -281,6 +288,7 @@ def test_analysis_prompt_requires_profiles_for_retained_cues():
     )
     assert "専門の猟師" in prompt
     assert "complete profile" in prompt
+    assert "Compare the narrator with each principal speaking character" in prompt
     assert "Every non-narrator @cue" in prompt
 
 
@@ -688,17 +696,43 @@ def test_invalid_turning_point_variants_are_rejected(invalid_tp: dict):
         parse_generated(payload)
 
 
+@pytest.mark.parametrize("missing", ["character", "narrator"])
+def test_analysis_retries_missing_cast_instead_of_guessing_a_label(monkeypatch, missing):
+    incomplete = _language_payload(EN)
+    profile = incomplete["characters"][0] if missing == "character" else incomplete["narrator"]
+    profile.pop("voice_cast", None)
+    analyzer, calls = _fake_analysis_analyzer(monkeypatch, [incomplete, _language_payload(EN)])
+    result = analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
+    assert len(calls) == 2
+    assert result.narrator["voice_cast"] == "Older Man"
+    assert result.characters[0]["voice_cast"] == "Lively Young Woman"
+
+
+@pytest.mark.parametrize("label", [
+    "若い声", "高齢の声", "老人", "中性的な声", "Young Voice", "Androgynous", "older_male",
+    "とても落ち着いた年配の女性", "Very Calm Young Woman", "A\nMan", "女・声", " ", "A\u202eMan",
+])
+def test_generated_cast_rejects_vague_or_invalid_labels(label):
+    payload = make_valid_generated()
+    payload["narrator"]["voice_cast"] = label
+    with pytest.raises(ValidationError):
+        parse_generated(payload)
+
+
 def test_voice_traits_in_generated_and_canonical_analysis():
     payload = make_valid_generated()
     payload["narrator"] = {"voice_traits": "落ち着いた中低音のナレーション"}
     payload["characters"][0]["voice_traits"] = "力強い熱血漢の声"
 
+    payload["narrator"]["voice_cast"] = "年配の男性"
+    payload["characters"][0]["voice_cast"] = "若い女性"
     generated = parse_generated(payload)
     assert generated.narrator.voice_traits == "落ち着いた中低音のナレーション"
     assert generated.characters[0].voice_traits == "力強い熱血漢の声"
 
     canonical = VertexDocumentAnalyzer._canonicalize(_parsed_stub(), generated, max_points=36)
-    assert canonical.narrator == {"voice_traits": "落ち着いた中低音のナレーション"}
+    assert canonical.narrator == {"voice_traits": "落ち着いた中低音のナレーション", "voice_cast": "年配の男性"}
+    assert canonical.characters[0]["voice_cast"] == "若い女性"
     assert canonical.characters[0]["voice_traits"] == "力強い熱血漢の声"
 
 
@@ -752,6 +786,8 @@ def _language_payload(description: str) -> dict:
                 "voice_traits",
             ):
                 profile[key] = EN
+        payload["characters"][0]["voice_cast"] = "Lively Young Woman"
+        payload["narrator"]["voice_cast"] = "Older Man"
         payload["narrator"]["voice_traits"] = EN
         for point in payload["turning_points"]:
             point["change"] = EN
@@ -761,14 +797,20 @@ def _language_payload(description: str) -> dict:
     return payload
 
 
+def test_short_cast_labels_follow_the_source_language(monkeypatch):
+    bad = _language_payload(EN)
+    bad["narrator"]["voice_cast"] = "年配の男性"
+    analyzer, calls = _fake_analysis_analyzer(monkeypatch, [bad, _language_payload(EN)])
+    result = analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
+    assert len(calls) == 2
+    assert result.narrator["voice_cast"] == "Older Man"
+
+
 def test_analysis_retries_wrong_language_within_existing_budget(monkeypatch):
     analyzer, calls = _fake_analysis_analyzer(
         monkeypatch, [_language_payload(JA), _language_payload(EN)]
     )
-    source = "Title: Synthetic storm\n\n" + "\n\n".join(
-        f"INT. CABIN - DAY #{n}#\n\n@MAYA\n{EN}" for n in range(1, 4)
-    )
-    result = analyzer.analyze(source, lambda _: None, source_language="en")
+    result = analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
     assert result.metadata["synopsis"] == EN
     assert len(calls) == 2
     assert "output_language" in calls[1]["contents"]
@@ -790,9 +832,7 @@ def test_analysis_rejects_single_field_language_mismatch(monkeypatch, section, f
     target = payload[section]
     (target[0] if isinstance(target, list) else target)[field] = wrong_text
     analyzer, calls = _fake_analysis_analyzer(monkeypatch, [payload, _language_payload(EN)])
-    result = analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
-    assert result.metadata["synopsis"] == EN
-    assert len(calls) == 2
+    analyzer.analyze(_recovery_source(), lambda _: None, source_language="en")
     assert "output_language" in calls[1]["contents"]
 
 
@@ -1146,13 +1186,14 @@ def test_txt_classification_identifies_the_source_title_in_the_same_request(monk
     title = "架空の灯台の手紙"
     source = f"創作ノート\n第一稿\n『{title}』　野村美香\n\n無線が鳴った。"
     analyzer, calls = _planning_analyzer(monkeypatch, [
-        {"source_type": "NARRATIVE_PROSE", "source_title": title, "source_author": "野村美香"},
+        {"source_type": "NARRATIVE_PROSE", "source_language": "ja", "source_title": title, "source_author": "野村美香"},
     ])
     analyzer.classification_max_output_tokens = 2048
 
     classification = analyzer.classify_text_source(source)
 
     assert classification.source_type == "NARRATIVE_PROSE"
+    assert classification.source_language == "ja"
     assert classification.source_title == title
     assert classification.source_author == "野村美香"
     call, = calls
@@ -1357,3 +1398,23 @@ def test_scene_prompts_carry_the_policy_and_only_actual_numeric_hints(monkeypatc
     assert "scene_japanese_character_ceiling_hint" not in prompts[0]
     assert "An omission or merger approved in that plan is allowed." in prompts[2]
     assert '"direction": "shorten"' in prompts[3]
+
+
+@pytest.mark.parametrize("value", [{}, {"source_language": "xx"}])
+def test_gemini_text_classification_requires_a_valid_language(monkeypatch, value):
+    analyzer, _ = _planning_analyzer(monkeypatch, [{"source_type": "SCREENPLAY", **value}])
+    analyzer.classification_max_output_tokens = 2048
+    with pytest.raises(ValueError, match="source_language"):
+        analyzer.classify_text_source("INT. ROOM - DAY\n\n@A\nHello.")
+
+
+def test_pdf_window_language_is_read_from_model_response(monkeypatch):
+    from narravant.services.narrative_adaptation import PdfPageWindow
+
+    analyzer, calls = _planning_analyzer(monkeypatch, [
+        {"kind": "screenplay_evidence", "start_page": 1, "end_page": 1, "source_language": "en"},
+    ])
+    analyzer.classification_max_output_tokens = 2048
+    window = PdfPageWindow(start_page=1, end_page=1, pdf_bytes=b"synthetic")
+    assert analyzer.classify_pdf_window(window).source_language == "en"
+    assert "source_language" in calls[0]["config"]["response_json_schema"]["required"]

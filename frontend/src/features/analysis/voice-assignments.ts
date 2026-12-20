@@ -10,7 +10,7 @@ export function voiceLibraryKey(voiceId: string): string {
 
 /**
  * Fallback narrator speaker name for Japanese scripts.
- * Prefer `narratorSpeakerName(document.source_fountain)` when the Fountain
+ * Prefer `narratorSpeakerName(document.source_fountain, document.source_language)` when the Fountain
  * source is available so the key matches the actual cue in the script.
  */
 export const NARRATOR_SPEAKER = 'ナレーター'
@@ -78,7 +78,7 @@ export function upsertVoiceAssignment(
 
 /** All speakers that need a voice: every character plus the narrator. */
 export function speakersNeedingVoice(document: DocumentDetail): { speaker: string; voice_traits: string }[] {
-  const narrator = narratorSpeakerName(document.source_fountain)
+  const narrator = narratorSpeakerName(document.source_fountain, document.source_language)
   const spokenNames = new Set(spokenCharacterNames(document.source_fountain))
   const characters = charactersWithSpokenCues(document).filter((character) => spokenNames.has(character.name)).map((character) => ({
     speaker: character.name,

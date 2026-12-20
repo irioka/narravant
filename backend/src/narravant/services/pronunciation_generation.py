@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic import Field, StrictInt, model_validator
 
+from narravant.core.content_language import SourceLanguage, speech_language_code
 from narravant.core.fountain import FountainParser
 from narravant.domain.pronunciation import (
     PronunciationDictionary,
@@ -138,6 +139,7 @@ class PronunciationGenerationService:
         processing_deadline=None,
         should_cancel=None,
         max_source_bytes=None,
+        source_language: SourceLanguage | None = None,
     ):
         def check():
             if should_cancel and should_cancel():
@@ -145,9 +147,8 @@ class PronunciationGenerationService:
 
         check()
         parsed = FountainParser.parse(source_fountain)
-        from narravant.services.pronunciation import reading_language
+        lang = speech_language_code(source_language)
 
-        lang = reading_language(parsed)
         windows, current, size, bindings = [], [], 0, {}
         for u in parsed.all_utterances():
             for a, b in ordinary_ranges(u):

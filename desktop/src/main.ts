@@ -8,9 +8,10 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, screen, shell, 
 
 import { BackendProcess, isStateId, type BackendOptions, type ConfigurationIssue } from './backend-process'
 import { permitsIpc, permitsRequest, sessionHeader, type RendererBoundary } from './boundary'
-import { channels, closeReasons, type CloseAction, type CloseReason, type CloseReport, type DocumentMenuState, type MenuAction } from './channels'
+import { channels, closeReasons, type CloseAction, type CloseReason, type CloseReport, type DocumentMenuState, type MenuAction, type ScriptHistoryState } from './channels'
 import { CredentialStore, validCredential } from './credential-store'
 import { prepareConfigurationFile } from './config-file'
+import { checkForUpdates } from './updates'
 import { Diagnostics } from './diagnostics'
 
 const bundledRoot = resolve(__dirname, '..')
@@ -54,6 +55,7 @@ let settingsUrl: string | undefined
 let desktopLocale: 'en' | 'ja' = 'en'
 const emptyDocumentMenu: DocumentMenuState = { save: false, shorten: false, exportable: false, removable: false }
 let documentMenu = emptyDocumentMenu
+let scriptHistory: ScriptHistoryState | null = null
 let backend: BackendProcess | undefined
 let startup: Promise<void> | undefined
 let closeFlow: Promise<void> | undefined
@@ -129,11 +131,13 @@ async function showSettings(): Promise<void> {
   const exact = url.href
   const window = makeWindow(600, 560, false, { parent: work, modal: true, frame: false, resizable: false })
   settingsWindow = window
+  if (scriptHistory) refreshApplicationMenu()
   settingsUrl = exact
   if (process.platform !== 'darwin') window.removeMenu()
   window.once('closed', () => {
     if (settingsWindow === window) {
       settingsWindow = undefined
+      if (scriptHistory) refreshApplicationMenu()
       settingsUrl = undefined
     }
   })
@@ -189,6 +193,11 @@ async function showWorkbench(origin: string, sidecar: BackendProcess): Promise<v
   }
   const window = makeWindow(width, height, true, { ...bounds, fullscreenable: false })
   work = window
+  scriptHistory = null
+  window.webContents.on('context-menu', (_event, params) => {
+    if (window !== work || !scriptHistory || !params.isEditable || settingsWindow || closeFlow) return
+    Menu.buildFromTemplate(editCommands(params.editFlags)).popup({ window })
+  })
   documentMenu = emptyDocumentMenu
   refreshApplicationMenu()
   await attachLocalRenderer(window, sidecar, origin)
@@ -417,6 +426,67 @@ function removeMacApplication(): void {
   })().finally(() => { closeFlow = undefined })
 }
 
+let checkingUpdates = false
+
+async function showUpdateCheck() {
+  if (checkingUpdates || !work || !workspaceIsOpen() || settingsWindow || closeFlow) return
+  const parent = work
+  checkingUpdates = true
+  try {
+    const current = app.getVersion()
+    const result = await checkForUpdates(current, process.platform, process.arch)
+    if (parent.isDestroyed() || work !== parent || closeFlow) return
+    if (result.status !== 'available') {
+      const messages = {
+        current: localize('No newer stable release is available.', 'お使いの版は最新です。'),
+        empty: localize('No stable release was found.', '公開済みの安定版が見つかりません。'),
+        failed: localize('Could not check GitHub Releases. Try again later.', 'GitHub Releases に接続できません。しばらくしてから再度お試しください。'),
+      }
+      await dialog.showMessageBox(parent, { message: messages[result.status], detail: 'NARRAVANT ' + current })
+      return
+    }
+    const buttons = [localize('Close', '閉じる'), localize('Release notes', 'リリースノート')]
+    if (result.download) buttons.push(localize('Download from GitHub', 'GitHub からダウンロード'))
+    const { response } = await dialog.showMessageBox(parent, {
+      message: localize(`NARRAVANT ${result.version} is available`, `NARRAVANT ${result.version} が利用できます`),
+      detail: localize(
+        `Installed version ${current}. This release is from GitHub and may differ from itch.io. After a data upgrade, older versions may no longer open your library.`,
+        `現在は ${current} です。GitHub 版は itch.io 版と異なる場合があります。保存データの更新後は旧版で起動できなくなることがあります。`,
+      ) + (result.download ? '' : localize(' No matching download for this computer.', ' この環境用の配布物は見つかりません。')),
+      buttons, defaultId: 0, cancelId: 0,
+    })
+    const url = response === 1 ? result.notes : response === 2 ? result.download : undefined
+    if (url) await shell.openExternal(url)
+  } catch {
+    dialog.showErrorBox('NARRAVANT', localize('Could not show the update.', '更新情報を開けませんでした。'))
+  } finally {
+    checkingUpdates = false
+  }
+}
+
+function editCommands(flags?: Electron.EditFlags): MenuItemConstructorOptions[] {
+  const historyCommand = (action: 'undo' | 'redo', label: string, accelerator: string): MenuItemConstructorOptions => {
+    if (!scriptHistory || settingsWindow) return { role: action, label }
+    return {
+      label, accelerator, enabled: scriptHistory[action],
+      click: () => {
+        if (workspaceIsOpen() && !settingsWindow && !closeFlow && scriptHistory?.[action]) {
+          work?.webContents.send(channels.menuAction, action)
+        }
+      },
+    }
+  }
+  return [
+    historyCommand('undo', localize('Undo', '元に戻す'), 'CmdOrCtrl+Z'),
+    historyCommand('redo', localize('Redo', 'やり直す'), process.platform === 'win32' ? 'Ctrl+Y' : 'CmdOrCtrl+Shift+Z'),
+    { type: 'separator' },
+    { role: 'cut', label: localize('Cut', '切り取り'), enabled: flags?.canCut ?? true },
+    { role: 'copy', label: localize('Copy', 'コピー'), enabled: flags?.canCopy ?? true },
+    { role: 'paste', label: localize('Paste', '貼り付け'), enabled: flags?.canPaste ?? true },
+    { role: 'selectAll', label: localize('Select All', 'すべて選択'), enabled: flags?.canSelectAll ?? true },
+  ]
+}
+
 function createApplicationMenu(): Menu {
   const mac = process.platform === 'darwin'
   const command = (action: MenuAction) => {
@@ -472,12 +542,7 @@ function createApplicationMenu(): Menu {
     },
     {
       id: 'edit', label: localize('Edit', '編集'), submenu: [
-        { role: 'undo', label: localize('Undo', '元に戻す') },
-        { role: 'redo', label: localize('Redo', 'やり直す') }, { type: 'separator' },
-        { role: 'cut', label: localize('Cut', '切り取り') },
-        { role: 'copy', label: localize('Copy', 'コピー') },
-        { role: 'paste', label: localize('Paste', '貼り付け') },
-        { role: 'selectAll', label: localize('Select All', 'すべて選択') },
+        ...editCommands(),
         { type: 'separator' },
         { label: localize('Manage Voices…', '声を管理…'), accelerator: 'CmdOrCtrl+Shift+M', click: () => command('voices') },
       ],
@@ -511,6 +576,9 @@ function createApplicationMenu(): Menu {
     { label: localize('View Releases…', 'リリース情報…'), click: openHelpPage('https://github.com/irioka/narravant/releases') },
     { label: localize('Support Development…', '開発を支援…'), click: openHelpPage('https://github.com/sponsors/irioka') },
     { type: 'separator' },
+    { label: localize('Online Help (English)', 'オンラインヘルプ（日本語）'), click: openHelpPage(localize('https://irioka.github.io/narravant/en/', 'https://irioka.github.io/narravant/ja/')) },
+    { label: localize('Check for Updates', 'アップデートを確認'), click: () => { void showUpdateCheck() } },
+    { type: 'separator' },
     { id: 'log-folder', label: localize('Open Log Folder…', 'ログフォルダーを開く…'), click: () => {
       void openLogDirectory().then(opened => {
         if (!opened) dialog.showErrorBox('NARRAVANT', localize('Could not open the log folder.', 'ログフォルダーを開けませんでした。'))
@@ -539,6 +607,21 @@ async function openLogDirectory(): Promise<boolean> {
 
 ipcMain.handle(channels.openLogDirectory, event =>
   fromSpecificWindow(event, setup, setupUrl) ? openLogDirectory() : false)
+
+ipcMain.handle(channels.scriptHistory, (event, payload: unknown) => {
+  if (!fromWorkbench(event)) return
+  if (payload === null) {
+    if (!scriptHistory) return
+    scriptHistory = null
+  } else {
+    if (!payload || typeof payload !== 'object') return
+    const { undo, redo } = payload as Partial<ScriptHistoryState>
+    if (typeof undo !== 'boolean' || typeof redo !== 'boolean') return
+    if (scriptHistory?.undo === undo && scriptHistory.redo === redo) return
+    scriptHistory = { undo, redo }
+  }
+  refreshApplicationMenu()
+})
 
 ipcMain.handle(channels.documentMenu, (event, payload: unknown) => {
   if (!fromWorkbench(event) || !payload || typeof payload !== 'object') return
@@ -596,7 +679,11 @@ ipcMain.handle(channels.openConfigDirectory, event => {
 async function changeCredential(key: string | null) {
   if (!backend?.available || startup || closeFlow || quitting) return { code: 'CREDENTIAL_UNAVAILABLE' }
   try {
-    return await credentials.change(key, backend)
+    const status = await credentials.change(key, backend)
+    if (work && !work.isDestroyed()) {
+      work.webContents.send(channels.menuAction, key === null ? 'voiceKeyCleared' : 'voiceKeySet')
+    }
+    return status
   } catch (error) {
     const code = error instanceof Error ? error.message : ''
     return { code: ['CREDENTIAL_INVALID', 'CREDENTIAL_UNAVAILABLE', 'CREDENTIAL_SAVE_FAILED',

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * NARRAVANT API
  * Intelligent screenplay analysis and narrative arc workbench API
- * OpenAPI spec version: 0.11.1
+ * OpenAPI spec version: 0.12.0
  */
 import * as zod from 'zod';
 
@@ -127,6 +127,8 @@ export const SaveImportDraftApiV1DocumentsImportTaskIdSavePostParams = zod.objec
   "task_id": zod.string()
 })
 
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyAnalysisCharactersItemVoiceCastOneMax = 20;
+
 export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyAnalysisCharactersItemVoiceTraitsDefault = ``;
 export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyAnalysisTurningPointsItemOneAvailabilityDefault = `identified`;
 
@@ -162,6 +164,8 @@ export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyEmotionArcVale
 
 
 
+export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyNarratorVoiceCastOneMax = 20;
+
 export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyNarratorVoiceTraitsDefault = ``;
 export const saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyPronunciationDictionaryEntriesItemReadingOneMax = 80;
 
@@ -190,6 +194,7 @@ export const SaveImportDraftApiV1DocumentsImportTaskIdSavePostBody = zod.object(
   "name": zod.string(),
   "obstacle": zod.union([zod.string(),zod.null()]).optional(),
   "related_turning_points": zod.array(zod.int()).optional(),
+  "voice_cast": zod.union([zod.string().min(1).max(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyAnalysisCharactersItemVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyAnalysisCharactersItemVoiceTraitsDefault)
 }).describe('Main character analysis stored in the canonical v1 document payload.')),
   "status": zod.enum(['completed', 'not_requested']),
@@ -246,6 +251,7 @@ export const SaveImportDraftApiV1DocumentsImportTaskIdSavePostBody = zod.object(
   "title": zod.string().min(1)
 }),
   "narrator": zod.object({
+  "voice_cast": zod.union([zod.string().min(1).max(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyNarratorVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(saveImportDraftApiV1DocumentsImportTaskIdSavePostBodyNarratorVoiceTraitsDefault)
 }).optional().describe('Voice configuration for the narrator.'),
   "pronunciation_dictionary": zod.object({
@@ -285,6 +291,7 @@ export const shortenDocumentApiV1DocumentsShortenPostBodyInstructionsDefault = `
 export const ShortenDocumentApiV1DocumentsShortenPostBody = zod.object({
   "file": zod.instanceof(Blob),
   "instructions": zod.string().default(shortenDocumentApiV1DocumentsShortenPostBodyInstructionsDefault),
+  "source_language": zod.union([zod.enum(['en', 'ja', 'und']),zod.null()]).optional(),
   "source_title": zod.string(),
   "target_duration_minutes": zod.string()
 })
@@ -321,6 +328,8 @@ export const GetDocumentDetailApiV1DocumentsDocIdGetQueryParams = zod.object({
   "requested_version_id": zod.union([zod.int(),zod.null()]).optional()
 })
 
+export const getDocumentDetailApiV1DocumentsDocIdGetResponseAnalysisCharactersItemVoiceCastOneMax = 20;
+
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseAnalysisCharactersItemVoiceTraitsDefault = ``;
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseAnalysisTurningPointsItemOneAvailabilityDefault = `identified`;
 
@@ -351,6 +360,8 @@ export const getDocumentDetailApiV1DocumentsDocIdGetResponseAnalysisTurningPoint
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseEmotionArcValenceVectorMin = 10;
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseEmotionArcValenceVectorMax = 10;
 
+export const getDocumentDetailApiV1DocumentsDocIdGetResponseNarratorVoiceCastOneMax = 20;
+
 export const getDocumentDetailApiV1DocumentsDocIdGetResponseNarratorVoiceTraitsDefault = ``;
 export const getDocumentDetailApiV1DocumentsDocIdGetResponsePronunciationDictionaryEntriesItemReadingOneMax = 80;
 
@@ -378,6 +389,7 @@ export const GetDocumentDetailApiV1DocumentsDocIdGetResponse = zod.object({
   "name": zod.string(),
   "obstacle": zod.union([zod.string(),zod.null()]).optional(),
   "related_turning_points": zod.array(zod.int()).optional(),
+  "voice_cast": zod.union([zod.string().min(1).max(getDocumentDetailApiV1DocumentsDocIdGetResponseAnalysisCharactersItemVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(getDocumentDetailApiV1DocumentsDocIdGetResponseAnalysisCharactersItemVoiceTraitsDefault)
 }).describe('Main character analysis stored in the canonical v1 document payload.')),
   "status": zod.enum(['completed', 'not_requested']),
@@ -439,6 +451,7 @@ export const GetDocumentDetailApiV1DocumentsDocIdGetResponse = zod.object({
   "is_saved": zod.boolean(),
   "metadata": zod.record(zod.string(), zod.unknown()),
   "narrator": zod.object({
+  "voice_cast": zod.union([zod.string().min(1).max(getDocumentDetailApiV1DocumentsDocIdGetResponseNarratorVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(getDocumentDetailApiV1DocumentsDocIdGetResponseNarratorVoiceTraitsDefault)
 }).optional().describe('Voice configuration for the narrator.'),
   "owner_email": zod.string(),
@@ -468,6 +481,7 @@ export const GetDocumentDetailApiV1DocumentsDocIdGetResponse = zod.object({
 }).describe('Structured scene in a screenplay.')),
   "shared_count": zod.int(),
   "source_fountain": zod.string(),
+  "source_language": zod.union([zod.enum(['en', 'ja', 'und']),zod.null()]).optional(),
   "title": zod.string(),
   "updated_at": zod.string(),
   "version_id": zod.int(),
@@ -486,6 +500,8 @@ export const GetDocumentDetailApiV1DocumentsDocIdGetResponse = zod.object({
 export const UpdateDocumentApiV1DocumentsDocIdPutParams = zod.object({
   "doc_id": zod.string()
 })
+
+export const updateDocumentApiV1DocumentsDocIdPutBodyAnalysisOneCharactersItemVoiceCastOneMax = 20;
 
 export const updateDocumentApiV1DocumentsDocIdPutBodyAnalysisOneCharactersItemVoiceTraitsDefault = ``;
 export const updateDocumentApiV1DocumentsDocIdPutBodyAnalysisOneTurningPointsItemOneAvailabilityDefault = `identified`;
@@ -518,6 +534,8 @@ export const updateDocumentApiV1DocumentsDocIdPutBodyAnalysisOneTurningPointsIte
 export const updateDocumentApiV1DocumentsDocIdPutBodyEmotionArcOneValenceVectorMin = 10;
 export const updateDocumentApiV1DocumentsDocIdPutBodyEmotionArcOneValenceVectorMax = 10;
 
+export const updateDocumentApiV1DocumentsDocIdPutBodyNarratorOneVoiceCastOneMax = 20;
+
 export const updateDocumentApiV1DocumentsDocIdPutBodyNarratorOneVoiceTraitsDefault = ``;
 export const updateDocumentApiV1DocumentsDocIdPutBodyPronunciationDictionaryEntriesItemReadingOneMax = 80;
 
@@ -545,6 +563,7 @@ export const UpdateDocumentApiV1DocumentsDocIdPutBody = zod.object({
   "name": zod.string(),
   "obstacle": zod.union([zod.string(),zod.null()]).optional(),
   "related_turning_points": zod.array(zod.int()).optional(),
+  "voice_cast": zod.union([zod.string().min(1).max(updateDocumentApiV1DocumentsDocIdPutBodyAnalysisOneCharactersItemVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(updateDocumentApiV1DocumentsDocIdPutBodyAnalysisOneCharactersItemVoiceTraitsDefault)
 }).describe('Main character analysis stored in the canonical v1 document payload.')),
   "status": zod.enum(['completed', 'not_requested']),
@@ -597,6 +616,7 @@ export const UpdateDocumentApiV1DocumentsDocIdPutBody = zod.object({
   "fountain_text": zod.union([zod.string(),zod.null()]).optional(),
   "metadata": zod.union([zod.record(zod.string(), zod.unknown()),zod.null()]).optional(),
   "narrator": zod.union([zod.object({
+  "voice_cast": zod.union([zod.string().min(1).max(updateDocumentApiV1DocumentsDocIdPutBodyNarratorOneVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(updateDocumentApiV1DocumentsDocIdPutBodyNarratorOneVoiceTraitsDefault)
 }).describe('Voice configuration for the narrator.'),zod.null()]).optional(),
   "pronunciation_dictionary": zod.object({
@@ -620,6 +640,8 @@ export const UpdateDocumentApiV1DocumentsDocIdPutBody = zod.object({
   "voice_traits": zod.string().default(updateDocumentApiV1DocumentsDocIdPutBodyVoiceAssignmentsOneItemVoiceTraitsDefault)
 }).describe('Assignment of a voice to a speaker (narrator or character).')),zod.null()]).optional()
 }).describe('Request to update document metadata and/or script text with optimistic locking.')
+
+export const updateDocumentApiV1DocumentsDocIdPutResponseAnalysisCharactersItemVoiceCastOneMax = 20;
 
 export const updateDocumentApiV1DocumentsDocIdPutResponseAnalysisCharactersItemVoiceTraitsDefault = ``;
 export const updateDocumentApiV1DocumentsDocIdPutResponseAnalysisTurningPointsItemOneAvailabilityDefault = `identified`;
@@ -651,6 +673,8 @@ export const updateDocumentApiV1DocumentsDocIdPutResponseAnalysisTurningPointsIt
 export const updateDocumentApiV1DocumentsDocIdPutResponseEmotionArcValenceVectorMin = 10;
 export const updateDocumentApiV1DocumentsDocIdPutResponseEmotionArcValenceVectorMax = 10;
 
+export const updateDocumentApiV1DocumentsDocIdPutResponseNarratorVoiceCastOneMax = 20;
+
 export const updateDocumentApiV1DocumentsDocIdPutResponseNarratorVoiceTraitsDefault = ``;
 export const updateDocumentApiV1DocumentsDocIdPutResponsePronunciationDictionaryEntriesItemReadingOneMax = 80;
 
@@ -678,6 +702,7 @@ export const UpdateDocumentApiV1DocumentsDocIdPutResponse = zod.object({
   "name": zod.string(),
   "obstacle": zod.union([zod.string(),zod.null()]).optional(),
   "related_turning_points": zod.array(zod.int()).optional(),
+  "voice_cast": zod.union([zod.string().min(1).max(updateDocumentApiV1DocumentsDocIdPutResponseAnalysisCharactersItemVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(updateDocumentApiV1DocumentsDocIdPutResponseAnalysisCharactersItemVoiceTraitsDefault)
 }).describe('Main character analysis stored in the canonical v1 document payload.')),
   "status": zod.enum(['completed', 'not_requested']),
@@ -739,6 +764,7 @@ export const UpdateDocumentApiV1DocumentsDocIdPutResponse = zod.object({
   "is_saved": zod.boolean(),
   "metadata": zod.record(zod.string(), zod.unknown()),
   "narrator": zod.object({
+  "voice_cast": zod.union([zod.string().min(1).max(updateDocumentApiV1DocumentsDocIdPutResponseNarratorVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(updateDocumentApiV1DocumentsDocIdPutResponseNarratorVoiceTraitsDefault)
 }).optional().describe('Voice configuration for the narrator.'),
   "owner_email": zod.string(),
@@ -768,6 +794,7 @@ export const UpdateDocumentApiV1DocumentsDocIdPutResponse = zod.object({
 }).describe('Structured scene in a screenplay.')),
   "shared_count": zod.int(),
   "source_fountain": zod.string(),
+  "source_language": zod.union([zod.enum(['en', 'ja', 'und']),zod.null()]).optional(),
   "title": zod.string(),
   "updated_at": zod.string(),
   "version_id": zod.int(),
@@ -856,6 +883,8 @@ export const GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetParams = z
   "version_id": zod.int()
 })
 
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseAnalysisCharactersItemVoiceCastOneMax = 20;
+
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseAnalysisCharactersItemVoiceTraitsDefault = ``;
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseAnalysisTurningPointsItemOneAvailabilityDefault = `identified`;
 
@@ -886,6 +915,8 @@ export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseAn
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseEmotionArcValenceVectorMin = 10;
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseEmotionArcValenceVectorMax = 10;
 
+export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseNarratorVoiceCastOneMax = 20;
+
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseNarratorVoiceTraitsDefault = ``;
 export const getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponsePronunciationDictionaryEntriesItemReadingOneMax = 80;
 
@@ -913,6 +944,7 @@ export const GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponse =
   "name": zod.string(),
   "obstacle": zod.union([zod.string(),zod.null()]).optional(),
   "related_turning_points": zod.array(zod.int()).optional(),
+  "voice_cast": zod.union([zod.string().min(1).max(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseAnalysisCharactersItemVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseAnalysisCharactersItemVoiceTraitsDefault)
 }).describe('Main character analysis stored in the canonical v1 document payload.')),
   "status": zod.enum(['completed', 'not_requested']),
@@ -974,6 +1006,7 @@ export const GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponse =
   "is_saved": zod.boolean(),
   "metadata": zod.record(zod.string(), zod.unknown()),
   "narrator": zod.object({
+  "voice_cast": zod.union([zod.string().min(1).max(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseNarratorVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().default(getDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponseNarratorVoiceTraitsDefault)
 }).optional().describe('Voice configuration for the narrator.'),
   "owner_email": zod.string(),
@@ -1003,6 +1036,7 @@ export const GetDocumentVersionApiV1DocumentsDocIdVersionsVersionIdGetResponse =
 }).describe('Structured scene in a screenplay.')),
   "shared_count": zod.int(),
   "source_fountain": zod.string(),
+  "source_language": zod.union([zod.enum(['en', 'ja', 'und']),zod.null()]).optional(),
   "title": zod.string(),
   "updated_at": zod.string(),
   "version_id": zod.int(),
@@ -1027,6 +1061,8 @@ export const CreateDocumentVoiceApiV1DocumentsDocumentIdVoicesPostParams = zod.o
 })
 
 export const createDocumentVoiceApiV1DocumentsDocumentIdVoicesPostBodyLanguageCodeDefault = `ja-JP`;
+export const createDocumentVoiceApiV1DocumentsDocumentIdVoicesPostBodyVoiceCastOneMax = 20;
+
 
 
 
@@ -1034,6 +1070,7 @@ export const CreateDocumentVoiceApiV1DocumentsDocumentIdVoicesPostBody = zod.obj
   "display_name": zod.union([zod.string(),zod.null()]).optional().describe('Accepted for compatibility; new voices use a server-generated trait-based name'),
   "language_code": zod.string().default(createDocumentVoiceApiV1DocumentsDocumentIdVoicesPostBodyLanguageCodeDefault).describe('Language code'),
   "speaker": zod.string().min(1).describe('Speaker name (narrator or character)'),
+  "voice_cast": zod.union([zod.string().min(1).max(createDocumentVoiceApiV1DocumentsDocumentIdVoicesPostBodyVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().min(1).describe('Natural language voice description')
 }).describe('Request payload to create a new voice persona.')
 
@@ -1147,7 +1184,8 @@ export const GenerateDictionaryApiV1PronunciationDictionariesGenerationsPostBody
   "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionaryInitializationDefault),
   "schema_version": zod.int().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionarySchemaVersionMax).default(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodyPronunciationDictionarySchemaVersionDefault)
 }),
-  "source_fountain": zod.string().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodySourceFountainMax)
+  "source_fountain": zod.string().min(1).max(generateDictionaryApiV1PronunciationDictionariesGenerationsPostBodySourceFountainMax),
+  "source_language": zod.union([zod.enum(['en', 'ja', 'und']),zod.null()]).optional()
 })
 
 export const generateDictionaryApiV1PronunciationDictionariesGenerationsPostResponseStatusDefault = `queued`;
@@ -1203,7 +1241,8 @@ export const ResolveDictionaryApiV1PronunciationDictionariesResolvePostBody = zo
   "initialization": zod.enum(['not_started', 'completed', 'partial', 'failed']).default(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionaryInitializationDefault),
   "schema_version": zod.int().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionarySchemaVersionMax).default(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodyPronunciationDictionarySchemaVersionDefault)
 }),
-  "source_fountain": zod.string().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodySourceFountainMax)
+  "source_fountain": zod.string().min(1).max(resolveDictionaryApiV1PronunciationDictionariesResolvePostBodySourceFountainMax),
+  "source_language": zod.union([zod.enum(['en', 'ja', 'und']),zod.null()]).optional()
 })
 
 export const ResolveDictionaryApiV1PronunciationDictionariesResolvePostResponse = zod.object({
@@ -1270,6 +1309,12 @@ export const GetVersionApiV1VersionGetResponse = zod.record(zod.string(), zod.st
  * Return the current user's reconciled custom voice library.
  * @summary List Stored Voices
  */
+export const listStoredVoicesApiV1VoicesGetQueryIncludeUsageDefault = true;
+
+export const ListStoredVoicesApiV1VoicesGetQueryParams = zod.object({
+  "include_usage": zod.boolean().default(listStoredVoicesApiV1VoicesGetQueryIncludeUsageDefault)
+})
+
 export const ListStoredVoicesApiV1VoicesGetResponse = zod.object({
   "checked_at": zod.union([zod.string(),zod.null()]),
   "complete": zod.boolean(),
@@ -1295,6 +1340,8 @@ export const ListStoredVoicesApiV1VoicesGetResponse = zod.object({
  * @summary Create Draft Voice
  */
 export const createDraftVoiceApiV1VoicesPostBodyLanguageCodeDefault = `ja-JP`;
+export const createDraftVoiceApiV1VoicesPostBodyVoiceCastOneMax = 20;
+
 
 
 
@@ -1302,6 +1349,7 @@ export const CreateDraftVoiceApiV1VoicesPostBody = zod.object({
   "display_name": zod.union([zod.string(),zod.null()]).optional().describe('Accepted for compatibility; new voices use a server-generated trait-based name'),
   "language_code": zod.string().default(createDraftVoiceApiV1VoicesPostBodyLanguageCodeDefault).describe('Language code'),
   "speaker": zod.string().min(1).describe('Speaker name (narrator or character)'),
+  "voice_cast": zod.union([zod.string().min(1).max(createDraftVoiceApiV1VoicesPostBodyVoiceCastOneMax),zod.null()]).optional(),
   "voice_traits": zod.string().min(1).describe('Natural language voice description')
 }).describe('Request payload to create a new voice persona.')
 

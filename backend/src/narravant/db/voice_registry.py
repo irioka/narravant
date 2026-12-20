@@ -121,6 +121,16 @@ class VoiceRegistryRepository:
                 (owner, voice_id),
             )
 
+    def delete_if_unchanged(self, record: StoredVoiceRecord, *, connection: sqlite3.Connection) -> bool:
+        """A late provider 404 must not remove metadata refreshed by another process."""
+        result = connection.execute(
+            "DELETE FROM voice_registry WHERE owner_user_id = ? AND voice_id = ? "
+            "AND registered_at = ? AND last_checked_at IS ?",
+            (self._require_owner(record.owner_user_id), canonical_voice_id(record.voice_id),
+             record.registered_at, record.last_checked_at),
+        )
+        return result.rowcount == 1
+
     def delete(self, owner_user_id: str, voice_id: str, *, connection: sqlite3.Connection | None = None) -> None:
         owner = self._require_owner(owner_user_id)
         canonical_id = canonical_voice_id(voice_id)

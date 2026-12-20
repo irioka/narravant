@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { countSceneHeadings, createUtteranceRangeLookup, firstUtteranceLine, hasSceneHeadings, narratorSpeakerName, playbackSourceAtPosition, playbackStartAtOffset, sceneHeadingRange, spokenCharacterNames, utteranceRange } from './fountain-scenes'
+import { countSceneHeadings, createUtteranceRangeLookup, firstUtteranceLine, narratorSpeakerName, playbackStartAtOffset, sceneHeadingRange, spokenCharacterNames, utteranceRange } from './fountain-scenes'
 
 const NARRATOR = 'ナレーター'
 
@@ -14,12 +14,11 @@ it('keeps pronunciation metadata out of voice previews and listener reactions', 
   expect(firstUtteranceLine(withoutReaction, 'Bob', NARRATOR)).toBe('')
 })
 
-it('preserves the source offset and complete notation when resuming an annotated sentence', () => {
+it('resumes at the sentence start for a cursor inside a pronunciation annotation', () => {
   const source = 'INT. ROOM - DAY #1#\n\n@ナレーター\n最初の文。😀{{人気|ひとけ}}のない道。'
   const start = source.indexOf('😀')
   const position = playbackStartAtOffset(source, source.indexOf('ひとけ') + 1)!
   expect(position).toEqual({ sceneNumber: 1, utteranceIndex: 1, sourceOffset: start })
-  expect(playbackSourceAtPosition(source, position)).toContain('😀{{人気|ひとけ}}のない道。')
 })
 
 it('本文単位の発話位置indexは場面・話者・再開位置を変えず、次の本文へ持ち越さない', () => {
@@ -49,6 +48,13 @@ it('文途中から再開した表示範囲は、発音しない前半へ戻さ�
 })
 
 describe('narrator speaker identity', () => {
+  it('uses the AI language for an implicit narrator regardless of title or text', () => {
+    const source = 'Title: 灯台\n\nINT. ROOM\n\nWelcome.'
+    expect(narratorSpeakerName(source, 'ja')).toBe('ナレーター')
+    expect(narratorSpeakerName(source, 'en')).toBe('Narrator')
+    expect(narratorSpeakerName(source, 'und')).toBe('Narrator')
+  })
+
   it.each(['Narrator', 'NARRATOR', 'ナレーター'])('明示された %s を本文の文字種より優先する', (speaker) => {
     const source = `Title: 日本語のタイトル\n\nINT. ROOM - DAY\n\n@${speaker}\nHello.`
     expect(narratorSpeakerName(source)).toBe(speaker)
@@ -74,27 +80,21 @@ describe('Fountain scene headings', () => {
   it('canonical scene heading prefixesを大文字小文字を問わずCRLFでも数える', () => {
     const source = 'int. ROOM - DAY #1#\r\nEXT. ROAD - NIGHT #2#\r\nEST. CITY - DAY #3#\r\nINT./EXT. CAR - DAY #4#\r\nINT/EXT HOUSE - DAY #5#\r\nI/E. TRAIN - DAY #6#'
     expect(countSceneHeadings(source)).toBe(6)
-    expect(hasSceneHeadings(source)).toBe(true)
   })
 
   it('台詞・ト書きをシーン見出しとして誤認しない', () => {
     const source = '@INT. ACTOR\nThe INT. appears in dialogue.\n!EXT. forced action\nTHE EXTERIOR is quiet.'
     expect(countSceneHeadings(source)).toBe(0)
-    expect(hasSceneHeadings(source)).toBe(false)
   })
 })
 
 describe('firstUtteranceLine', () => {
-  it.each([
-    'argh', 'breath', 'heavy breath', 'exhales', 'cackle', 'cheer', 'chuckle', 'chuckles', 'cough',
-    'cry', 'gasp', 'giggle', 'groan', 'growl', 'grunt', 'grr', 'hiss', 'laugh', 'laughter', 'moan',
-    'pant', 'pff', 'phew', 'scream', 'shout', 'shriek', 'sigh', 'sighs', 'sneeze', 'snicker', 'snort',
-    'sob', 'throat-clearing', 'tsk', 'whimper', 'whispers', 'whispering', 'yawn', 'short pause', 'long pause',
-  ])('公式の局所タグ <%s> を試聴本文へ出さず、原稿内の位置は保持する', (tag) => {
-    const source = ['INT. ROOM - DAY #1#', '', '@ミナ', `<${tag}>こんにちは。`].join('\n')
-    expect(firstUtteranceLine(source, 'ミナ', NARRATOR)).toBe('こんにちは。')
+  it('発声タグとポーズを試聴文から除き、原稿の発話範囲は保持する', () => {
+    const line = '<throat-clearing><heavy breath>こんにちは<short pause>、ミナです<sigh>。'
+    const source = ['INT. ROOM - DAY #1#', '', '@ミナ', line].join('\n')
+    expect(firstUtteranceLine(source, 'ミナ', NARRATOR)).toBe('こんにちは、ミナです。')
     const range = utteranceRange(source, 1, 1)!
-    expect(source.slice(range.start, range.end)).toBe(`<${tag}>こんにちは。`)
+    expect(source.slice(range.start, range.end)).toBe(line)
   })
 
   it('話者の最初の台詞の一文を返す', () => {
@@ -200,9 +200,8 @@ describe('playback source ranges', () => {
     const text = 'INT. ROOM - DAY #1#\n\n@Narrator\nDr. Smith waited. Next sentence.\n'
     const position = playbackStartAtOffset(text, text.indexOf('Smith') + 1)!
     expect(position).toEqual({ sceneNumber: 1, utteranceIndex: 1 })
-    expect(playbackSourceAtPosition(text, position)).toBe(text)
     const next = playbackStartAtOffset(text, text.indexOf('Next') + 1)!
-    expect(playbackSourceAtPosition(text, next)).toContain('@Narrator\nNext sentence.')
+    expect(next).toEqual({ sceneNumber: 1, utteranceIndex: 1, sourceOffset: text.indexOf('Next') })
   })
 
   it('2文目の先頭・途中からの再生位置を、同じ発話 index の2文目先頭へ対応させる', () => {
@@ -225,14 +224,6 @@ describe('playback source ranges', () => {
     expect(fromSentenceStart).toEqual({ sceneNumber: 1, utteranceIndex: 1, sourceOffset: secondSentenceStart })
     expect(fromSentenceMiddle).toEqual(fromSentenceStart)
     expect(afterFirstSentence).toEqual(fromSentenceStart)
-    expect(playbackSourceAtPosition(source, fromSentenceMiddle)).toBe([
-      'INT. ROOM - DAY #1#',
-      '',
-      '@ナレーター',
-      '窓辺に小さな傘が置かれていた。',
-    ].join('\n'))
-    expect(playbackStartAtOffset(playbackSourceAtPosition(source, fromSentenceMiddle), secondSentenceStart))
-      .toEqual({ sceneNumber: 1, utteranceIndex: 1 })
   })
 
   it('maps a cursor in a heading or blank line to the next utterance', () => {

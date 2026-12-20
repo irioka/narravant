@@ -7,8 +7,10 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from narravant.core.content_language import SourceLanguage
 from narravant.domain.import_duration import GenerationOperation, GenerationReason
 from narravant.domain.pronunciation import PronunciationDictionary
+from narravant.domain.voice_cast import VoiceCast
 from narravant.services.pronunciation_generation import PronunciationGenerationResult
 
 
@@ -105,6 +107,7 @@ class CharacterAnalysisSchema(BaseModel):
     goal_to_outcome: str | None = None
     related_turning_points: list[int] = Field(default_factory=list)
     voice_traits: str = ""
+    voice_cast: VoiceCast | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class NarratorSchema(BaseModel):
@@ -112,6 +115,7 @@ class NarratorSchema(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
     voice_traits: str = ""
+    voice_cast: VoiceCast | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class VoiceAssignmentSchema(BaseModel):
@@ -193,6 +197,7 @@ class DocumentDetailResponse(BaseModel):
     gcs_uri: str | None = None
     generation: int | None = None
     source_fountain: str
+    source_language: SourceLanguage | None = None
     capabilities: DocumentCapabilitiesSchema
     metadata: dict[str, Any]
     scenes: list[SceneSchema]
@@ -463,6 +468,7 @@ class ImportDraftResponse(BaseModel):
     version_id: int = Field(ge=1)
     title: str
     source_fountain: str
+    source_language: SourceLanguage | None = Field(default_factory=lambda: None)
     metadata: dict[str, Any]
     scenes: list[SceneSchema]
     analysis: AnalysisSchema

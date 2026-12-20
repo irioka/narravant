@@ -98,7 +98,7 @@ def _path_error(exc: OSError) -> WorkspaceBackupError:
     return WorkspaceBackupError("NO_SPACE" if no_space else "PATH_INVALID")
 
 
-def _validate_saved_documents(conn: sqlite3.Connection) -> dict[str, int]:
+def validate_saved_documents(conn: sqlite3.Connection) -> dict[str, int]:
     # An initial unsaved draft is valid, but cannot hide a broken pointer to saved history.
     broken_current = conn.execute(
         """
@@ -205,7 +205,7 @@ def copy_workspace_database(source: Path, destination: Path, *, portable: bool) 
             with open_inspected_copy(source, SCHEMA_SQL, scratch_directory=Path(directory)) as inspected:
                 if inspected is None:
                     raise WorkspaceBackupError("SOURCE_CHANGED")
-                summary = _validate_saved_documents(inspected)
+                summary = validate_saved_documents(inspected)
                 with closing(sqlite3.connect(snapshot_file)) as snapshot:
                     inspected.backup(snapshot)
                     snapshot.execute("PRAGMA journal_mode=DELETE")
@@ -219,7 +219,7 @@ def copy_workspace_database(source: Path, destination: Path, *, portable: bool) 
             with closing(sqlite3.connect(output)) as conn:
                 load_vector_extension(conn)
                 check_baseline(conn, SCHEMA_SQL)
-                if _validate_saved_documents(conn) != summary:
+                if validate_saved_documents(conn) != summary:
                     raise WorkspaceBackupError("LIBRARY_INVALID")
             with output.open("r+b") as handle:
                 os.fsync(handle.fileno())

@@ -466,6 +466,7 @@ INT. SALON - NIGHT #1#
         },
         "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "a" * 64},
         "source_fountain": fountain_text,
+        "source_language": "ja",
         "scenes": [s.to_dict() for s in parsed.scenes],
         "analysis": {
             "status": "completed",
@@ -569,6 +570,7 @@ INT. ROOM - DAY #1#
         },
         "source": {"filename": "test.fountain", "media_type": "text/x-fountain", "sha256": "b" * 64},
         "source_fountain": fountain_text,
+        "source_language": "ja",
         "scenes": [s.to_dict() for s in parsed.scenes],
         "analysis": {
             "status": "completed",
@@ -920,6 +922,7 @@ INT. 古時計店 - NIGHT #1#
                     "action": "start",
                     "draft": {
                         "source_fountain": source_fountain,
+                        "source_language": "ja",
                         "voice_assignments": assignments,
                     },
                 },

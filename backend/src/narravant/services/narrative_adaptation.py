@@ -23,8 +23,6 @@ from pypdf import PdfReader, PdfWriter
 from narravant.core.content_language import (
     ContentLanguageMismatch,
     SourceLanguage,
-    infer_audible_source_language,
-    infer_source_language,
     validate_text_language,
 )
 from narravant.core.fountain import FountainParser, ParsedScript, normalize_speaker_name
@@ -110,6 +108,7 @@ class SourceKind(StrEnum):
 class TextSourceClassification(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_type: SourceKind
+    source_language: SourceLanguage
     source_title: str | None = None
     source_author: str | None = None
 
@@ -204,6 +203,7 @@ class PdfWindowClassification(BaseModel):
     model_config = ConfigDict(extra="forbid")
     window: PdfPageWindow
     kind: PdfWindowKind
+    source_language: SourceLanguage
 
 
 class ReaderWindowResult(BaseModel):
@@ -1257,6 +1257,7 @@ class NarrativeGenerationClient(Protocol):
         *,
         on_progress: Callable[[int], None] | None = None,
         deadline: float | None = None,
+        source_language: SourceLanguage = "und",
     ) -> ReaderWindowResult: ...
 
     def build_causal_edges(
@@ -1328,22 +1329,6 @@ class NarrativeGenerationClient(Protocol):
         source_language: SourceLanguage = "und",
     ) -> str: ...
 
-    def normalize_screenplay_text(
-        self,
-        text: str,
-        on_progress: Callable[[int], None] | None = None,
-        *,
-        deadline: float | None = None,
-    ) -> str: ...
-
-    def normalize_screenplay_pdf(
-        self,
-        source_pdf: bytes,
-        on_progress: Callable[[int], None] | None = None,
-        *,
-        deadline: float | None = None,
-    ) -> str: ...
-
 
 class NarrativeAdaptationService:
     """Coordinates classification, Reading, DAG construction, Planning, Writing, and Verification."""
@@ -1375,7 +1360,7 @@ class NarrativeAdaptationService:
         on_progress: Callable[[int], None] | None = None,
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
-    ) -> SourceKind:
+    ) -> TextSourceClassification:
         if ensure_not_cancelled:
             ensure_not_cancelled()
         windows = split_pdf_windows(
@@ -1393,7 +1378,15 @@ class NarrativeAdaptationService:
                 deadline=deadline,
             )
             classifications.append(cls_result)
-        return aggregate_pdf_classifications(classifications)
+        kind = aggregate_pdf_classifications(classifications)
+        languages = {
+            item.source_language for item in classifications
+            if item.kind in (PdfWindowKind.SCREENPLAY_EVIDENCE, PdfWindowKind.NARRATIVE_PROSE)
+            and item.source_language != "und"
+        }
+        return TextSourceClassification(
+            source_type=kind, source_language=languages.pop() if len(languages) == 1 else "und",
+        )
 
     def adapt_text(
         self,
@@ -1405,8 +1398,6 @@ class NarrativeAdaptationService:
         source_language: SourceLanguage = "und",
         generation_policy: GenerationPolicy | None = None,
     ) -> AdaptationResult:
-        if source_language == "und":
-            source_language = infer_source_language(source_text)
         return self._adapt_text_source(
             source_text, on_progress, ensure_not_cancelled, deadline, source_language, generation_policy
         )
@@ -1428,8 +1419,6 @@ class NarrativeAdaptationService:
             raise NarrativeAdaptationError("INVALID_SCRIPT_STRUCTURE") from None
         if parsed.scene_count() < 1 or parsed.utterance_count() < 1:
             raise NarrativeAdaptationError("INVALID_SCRIPT_STRUCTURE")
-        if source_language == "und":
-            source_language = infer_audible_source_language(parsed)
         return self._adapt_text_source(
             source_fountain,
             on_progress,
@@ -1543,6 +1532,7 @@ class NarrativeAdaptationService:
         on_progress: Callable[[str, int], None] | None = None,
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
+        source_language: SourceLanguage = "und",
         generation_policy: GenerationPolicy | None = None,
     ) -> AdaptationResult:
         if ensure_not_cancelled:
@@ -1559,7 +1549,7 @@ class NarrativeAdaptationService:
         for window in windows:
             if ensure_not_cancelled:
                 ensure_not_cancelled()
-            result = self.client.read_pdf_window(window, deadline=deadline)
+            result = self.client.read_pdf_window(window, deadline=deadline, source_language=source_language)
             reader_results.append(result)
 
         expected_windows = {(window.start_page, window.end_page) for window in windows}
@@ -1590,6 +1580,7 @@ class NarrativeAdaptationService:
             on_progress,
             ensure_not_cancelled,
             deadline,
+            source_language=source_language,
             generation_policy=generation_policy,
         )
 

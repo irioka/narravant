@@ -130,6 +130,9 @@ class Credentials:
             if self.state == "prepared" and frame.type in {"credential_apply", "credential_abort"}:
                 if frame.type == "credential_apply":
                     key = self.pending.get_secret_value() if self.pending is not None else None
+                    if hasattr(self.app.state, "voice_catalog"):
+                        self.app.state.voice_catalog.retire()
+                        del self.app.state.voice_catalog
                     self.app.state.settings = replace(self.app.state.settings, gemini_api_key=key)
                 self.pending = None
                 self.state = "applied" if frame.type == "credential_apply" else "aborted"

@@ -12,7 +12,7 @@ const initial = '1'.repeat(32)
 const origin = 'http://127.0.0.1:50001'
 
 async function launch(t, {
-  hasWorkspace = true, workArea = { x: 0, y: 0, width: 1920, height: 1040 }, scaleFactor = 1,
+  hasWorkspace = true, dialog, workArea = { x: 0, y: 0, width: 1920, height: 1040 }, scaleFactor = 1,
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'narravant-host-'))
   let log
@@ -40,6 +40,7 @@ async function launch(t, {
   const openedPaths = []
   const openedLinks = []
   let startup
+  let contextMenu
   let applicationMenu
   let backendOnline = false
   class Window extends EventEmitter {
@@ -55,6 +56,7 @@ async function launch(t, {
           webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {}, onCompleted() {}, onErrorOccurred() {} },
         }),
         send: (channel, id, action) => {
+          if (channel === 'narravant:menu-action') operations.push(id)
           if (channel !== 'narravant:close-request') return
           operations.push(action)
           listeners.get('narravant:close-reply')(this.event(), id, { canSave: false, reasons: [] })
@@ -77,6 +79,7 @@ async function launch(t, {
     focus() {}
   }
   const Electron = {
+    dialog,
     app: {
       isPackaged: true, getPath: () => directory, getVersion: () => '0.10.0', getLocale: () => 'ja-JP',
       setPath() {}, setAppUserModelId() {}, requestSingleInstanceLock: () => true, on() {},
@@ -84,10 +87,14 @@ async function launch(t, {
     },
     BrowserWindow: Window,
     screen: { getPrimaryDisplay: () => ({ workArea, scaleFactor }) },
-    Menu: { buildFromTemplate: template => template, setApplicationMenu(menu) { applicationMenu = menu } },
+    Menu: { buildFromTemplate: template => Object.assign(template, { popup() { contextMenu = template } }), setApplicationMenu(menu) { applicationMenu = menu } },
     shell: { async openPath(path) { openedPaths.push(path); return '' }, async openExternal(url) { openedLinks.push(url) } },
     ipcMain: { handle: (name, callback) => handlers.set(name, callback), on: (name, callback) => listeners.set(name, callback) },
-    safeStorage: {},
+    safeStorage: {
+      getSelectedStorageBackend: () => 'test',
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async () => Buffer.from('synthetic ciphertext'),
+    },
   }
   const backendProcess = require('../dist/backend-process.js')
   const { Diagnostics } = require('../dist/diagnostics.js')
@@ -96,6 +103,9 @@ async function launch(t, {
     BackendProcess: class {
       origin = origin
       get available() { return backendOnline }
+      async send({ type }) {
+        return { credential_prepare: 'prepared', credential_apply: 'applied' }[type]
+      }
       async start() {
         operations.push('start:' + state())
         assert.equal(backendOnline, false)
@@ -135,7 +145,7 @@ async function launch(t, {
   if (work) await handlers.get('narravant:open-settings')(work.event())
   const trusted = windows.findLast(window => !window.isDestroyed() && window !== work)
   return { directory, operations, state, work, startupWindows, trusted, handlers, openedPaths, openedLinks,
-    menu: () => work.menu ?? applicationMenu,
+    menu: () => work.menu ?? applicationMenu, contextMenu: () => contextMenu,
     configPath: join(workspaceRoot, 'states', initial, 'config.yaml') }
 }
 
@@ -148,12 +158,41 @@ test('desktop menu follows the app language instead of the operating system lang
   assert.equal(file().label, 'File')
   language('locale-ja').click()
   assert.equal(file().label, 'ファイル')
+  const help = host.menu().find(item => item.id === 'help').submenu
+  help.find(item => item.label === 'オンラインヘルプ（日本語）').click()
+  assert.equal(host.openedLinks.pop(), 'https://irioka.github.io/narravant/ja/')
   assert.equal(view().submenu.find(item => item.role === 'resetZoom').label, 'ズームのリセット')
   assert.equal(language('locale-ja').checked, true)
   language('locale-en').click()
   assert.equal(file().label, 'File')
   assert.equal(language('locale-en').checked, true)
   assert.equal(view().submenu.some(item => item.role === 'togglefullscreen'), false)
+})
+
+test('script history is scoped to the focused workbench editor and clipboard commands stay native', async t => {
+  const host = await launch(t)
+  const edit = () => host.menu().find(item => item.id === 'edit').submenu
+  const setHistory = host.handlers.get('narravant:script-history')
+  const state = { undo: true, redo: false }
+  setHistory(host.trusted.event(), state)
+  host.trusted.destroy()
+  setHistory(host.work.event(), { undo: 'true', redo: false })
+  assert.equal(edit()[0].role, 'undo')
+  setHistory(host.work.event(), state)
+  assert.equal(edit()[0].accelerator, 'CmdOrCtrl+Z')
+  assert.equal(edit()[1].enabled, false)
+  edit()[0].click()
+  assert.equal(host.operations.at(-1), 'undo')
+  host.work.webContents.emit('context-menu', {}, {
+    isEditable: true, editFlags: { canCopy: true, canCut: true, canPaste: false, canSelectAll: true },
+  })
+  const popup = host.contextMenu()
+  assert.equal(popup[0].label, 'Undo')
+  assert.equal(popup.find(item => item.role === 'paste').enabled, false)
+  assert.equal(popup.find(item => item.role === 'cut').enabled, true)
+  setHistory(host.work.event(), null)
+  assert.equal(edit()[0].role, 'undo')
+  assert.equal(edit()[1].role, 'redo')
 })
 
 test('document commands and shortcuts respect document capabilities', async t => {
@@ -219,6 +258,18 @@ test('the workbench fits a Full HD display at 125% scaling after the taskbar is 
   assert.deepEqual(work.bounds, { x: 2, y: 2, width: 1532, height: 822 })
 })
 
+test('notifies the work window only after a key change succeeds, without passing the key', async t => {
+  const { handlers, trusted, operations } = await launch(t)
+  const set = handlers.get('narravant:credential-set')
+  const clear = handlers.get('narravant:credential-clear')
+  const start = operations.length
+  assert.equal((await set(trusted.event(), ' invalid ')).code, 'CREDENTIAL_INVALID')
+  assert.equal((await set(trusted.event(), 'SYNTHETIC-TEST')).status, 'configured')
+  assert.equal((await set(trusted.event(), 'SYNTHETIC-REPLACEMENT')).status, 'configured')
+  assert.equal((await clear(trusted.event())).status, 'missing')
+  assert.deepEqual(operations.slice(start), ['voiceKeySet', 'voiceKeySet', 'voiceKeyCleared'])
+})
+
 test('only the exact isolated Settings window can access credential IPC', async t => {
   const { handlers, work, trusted } = await launch(t)
   const status = handlers.get('narravant:credential-status')
@@ -256,4 +307,32 @@ test('opening configuration rejects a linked workspace directory', async t => {
   assert.equal(await handlers.get('narravant:open-config-directory')(trusted.event()), false)
   assert.deepEqual(openedPaths, [])
   assert.equal(existsSync(join(outside, 'config.yaml')), false)
+})
+
+
+test('update check requires a menu click and warns before opening GitHub', async t => {
+  let dialogOptions
+  const request = t.mock.method(global, 'fetch', async () => Response.json({
+    tag_name: 'v0.12.0', draft: false, prerelease: false, assets: [],
+  }))
+  const host = await launch(t, { dialog: {
+    async showMessageBox(_window, options) {
+      dialogOptions = options
+      assert.deepEqual(host.openedLinks, [])
+      return { response: 1 }
+    },
+  } })
+  host.trusted.destroy()
+  assert.equal(request.mock.callCount(), 0)
+  const help = host.menu().find(item => item.id === 'help').submenu
+  help.find(item => item.label === 'Online Help (English)').click()
+  assert.equal(host.openedLinks.pop(), 'https://irioka.github.io/narravant/en/')
+  const item = help.find(item => item.label === 'Check for Updates')
+  item.click()
+  item.click()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(request.mock.callCount(), 1)
+  assert.match(dialogOptions.detail, /GitHub.*itch\.io.*older versions/)
+  assert.deepEqual(dialogOptions.buttons, ['Close', 'Release notes'])
+  assert.deepEqual(host.openedLinks, ['https://github.com/irioka/narravant/releases/tag/v0.12.0'])
 })

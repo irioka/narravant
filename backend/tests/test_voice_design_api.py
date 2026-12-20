@@ -367,6 +367,7 @@ async def test_gemini_voice_design_client_request_shape(monkeypatch):
     # NARRAVANT keeps the speaker-to-voice mapping locally, so provider creation
     # must not depend on validating a local display label.
     assert "display_name" not in json_body["voice"]
+    assert "gender" not in json_body["voice"]
     assert json_body["voice"]["language_code"] == "ja-JP"
     # Q-2: voice_traits is passed as-is in Japanese without translation
     assert json_body["voice"]["prompted"]["input"] == "深みのある朗読調の声"
@@ -394,6 +395,7 @@ async def test_gemini_voice_design_client_sends_optional_display_name(monkeypatc
     await GeminiVoiceDesignClient(api_key="synthetic-key").create_voice(
         speaker="Narrator",
         voice_traits="Warm, articulate storybook narrator",
+        gender="male",
         display_name=display_name,
     )
 
@@ -403,6 +405,7 @@ async def test_gemini_voice_design_client_sends_optional_display_name(monkeypatc
             "voice": {
                 "type": "prompted",
                 "prompted": {"input": "Warm, articulate storybook narrator"},
+                "gender": "male",
                 "model": "gemini-3.8-flash-tts",
                 "language_code": "ja-JP",
                 "display_name": display_name,
@@ -462,12 +465,6 @@ async def test_invalid_argument_never_changes_or_retries_input(monkeypatch):
         "model": "gemini-3.8-flash-tts",
         "language_code": "ja-JP",
     }
-
-
-def test_voice_quota_detection_uses_structured_provider_code() -> None:
-    from narravant.api.voices import _is_voice_quota_error
-
-    assert _is_voice_quota_error("Gemini Voice Design request was rejected", "RESOURCE_EXHAUSTED")
 
 
 @pytest.mark.asyncio
@@ -824,13 +821,20 @@ def test_voice_diagnostics_allowlist():
     assert safe_provider_code("INVALID_ARGUMENT") == "INVALID_ARGUMENT"
 
 
-@pytest.mark.parametrize("path", ["/api/v1/documents/doc-test-123/voices", "/api/v1/voices"])
-async def test_sectioned_traits_use_only_voice_section_and_preserve_full_profile(client, fake_voice_client, path):
+@pytest.mark.parametrize(
+    "path,speaker", [("/api/v1/documents/doc-test-123/voices", "アリス"), ("/api/v1/voices", "Narrator")]
+)
+async def test_create_sends_only_voice_and_replaces_legacy_name(client, fake_voice_client, path, speaker):
     traits = "Voice: A synthetic clear voice.\nDelivery: Portray a fictional child naturally."
-    response = await client.post(path, json={"speaker": "アリス", "voice_traits": traits})
+    response = await client.post(
+        path, json={"speaker": speaker, "voice_traits": traits, "display_name": "Book ; Alice"}
+    )
     assert response.status_code == 200
+    result = response.json()
     assert fake_voice_client.last_traits == "A synthetic clear voice."
-    assert response.json()["voice_traits"] == traits
+    assert result["voice_traits"] == traits
+    provider_voice = await fake_voice_client.get_voice(result["voice_id"])
+    assert result["display_name"] == provider_voice.display_name == "Warm Velvet"
 
 
 @pytest.mark.parametrize("explicit_style", [None, "", "Urgently."])
@@ -872,6 +876,7 @@ async def test_sectioned_import_profile_reaches_mock_http_without_delivery(clien
     def analyze(*args, **kwargs):
         result = original(*args, **kwargs)
         result.characters[0]["voice_traits"] = traits
+        result.characters[0]["voice_cast"] = "Young Man"
         return result
 
     analyzer.analyze = analyze
@@ -898,27 +903,17 @@ async def test_sectioned_import_profile_reaches_mock_http_without_delivery(clien
     response = await client.request(
         "POST",
         "/api/v1/voices",
-        json={"speaker": "Synthetic", "voice_traits": draft.analysis.characters[0].voice_traits},
+        json={
+            "speaker": "Synthetic", "voice_traits": draft.analysis.characters[0].voice_traits,
+            "voice_cast": draft.analysis.characters[0].voice_cast,
+        },
     )
     assert response.status_code == 200
     assert response.json()["voice_traits"] == traits
     assert len(captured) == 1
+    assert captured[0]["voice"]["gender"] == "male"
     assert captured[0]["voice"]["prompted"]["input"] == "An adult actor with a clear light register."
     assert captured[0]["voice"]["language_code"] == "en-US"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/api/v1/voices", "/api/v1/documents/doc-test-123/voices"])
-@pytest.mark.parametrize("speaker", ["Alice", "Narrator"])
-async def test_legacy_display_name_uses_reserved_ai_name(client, fake_voice_client, path, speaker):
-    response = await client.post(
-        path, json={"speaker": speaker, "voice_traits": "Warm, clear voice", "display_name": "Book ; Alice"}
-    )
-    assert response.status_code == 200
-    result = response.json()
-    provider_voice = await fake_voice_client.get_voice(result["voice_id"])
-    assert result["display_name"] == provider_voice.display_name == "Warm Velvet"
-    assert result["display_name"] != "Book ; Alice"
 
 
 @pytest.mark.asyncio

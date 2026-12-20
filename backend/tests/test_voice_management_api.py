@@ -152,6 +152,7 @@ async def test_list_failure_on_second_page_keeps_registry_snapshot(management_se
 
     assert raised.value.code == "VOICE_PROVIDER_UNAVAILABLE"
     assert calls == [None, "second-page"]
+    assert service.catalog.voices is None
     assert registry.get("owner-a", "voice_shared_1") == cached
 
 
@@ -210,36 +211,17 @@ async def test_foreign_owner_voice_id_is_never_imported_or_managed(management_se
 
 
 @pytest.mark.asyncio
-async def test_failed_get_marks_list_response_stale_without_overwriting_cached_check(
-    management_setup, monkeypatch
-) -> None:
-    from datetime import timedelta
-
+async def test_complete_empty_catalog_is_authoritative_without_get_or_loss_of_metadata(management_setup):
     _, _, registry, _, provider, service = management_setup
-    cached = StoredVoiceRecord(
-        **{
-            **_stored_record("owner-a").__dict__,
-            "last_checked_at": utc_iso(datetime.now(UTC) - timedelta(minutes=1)),
-        }
-    )
+    cached = _stored_record("owner-a")
     registry.upsert(cached)
-
-    async def empty_page(page_token: str | None = None) -> VoicePage:
-        return VoicePage((), None)
-
-    async def denied_get(_voice_id: str) -> ProviderVoice:
-        raise VoiceDesignError("synthetic permission failure", provider_status=403, provider_code="PERMISSION_DENIED")
-
-    monkeypatch.setattr(provider, "list_voices", empty_page)
-    monkeypatch.setattr(provider, "get_voice", denied_get)
-
     result = await service.list_voices("owner-a")
-
-    assert result.complete is False
-    assert result.voices[0].availability == "unknown"
-    assert result.voices[0].expiry_state == "stale"
-    assert result.voices[0].last_checked_at == cached.last_checked_at
-    assert registry.get("owner-a", "voice_shared_1") == cached
+    assert result.complete and result.voices == []
+    assert (await service.get_voice("owner-a", cached.voice_id)).availability == "missing"
+    assert provider.get_call_count == 0
+    assert registry.get("owner-a", cached.voice_id).voice_traits == cached.voice_traits
+    provider.voices[cached.voice_id] = _provider_voice(cached.voice_id)
+    assert (await service.list_voices("owner-a")).voices[0].voice_traits == cached.voice_traits
 
 
 @pytest.mark.asyncio
@@ -517,9 +499,9 @@ async def test_playback_validation_blocks_missing_voice_before_tts_boundary(mana
         await service.validate_voice_ids("owner-a", ["voice_shared_1"])
 
     assert raised.value.code == "VOICE_NOT_FOUND"
-    assert provider.get_call_count == 1
+    assert provider.get_call_count == 0
     assert provider.call_count == 0
-    assert registry.get("owner-a", "voice_shared_1").availability == "missing"
+    assert registry.get("owner-a", "voice_shared_1").voice_traits == "warm and clear"
 
 
 @pytest.mark.asyncio
@@ -693,8 +675,8 @@ async def test_invalid_voice_preview_stops_before_tts(management_setup) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("include_list_match,expected_state", [(True, "unknown"), (False, "confirmed")])
-async def test_claim_reconciliation_includes_successful_gets(
+@pytest.mark.parametrize("include_list_match,expected_state", [(True, "confirmed"), (False, "unknown")])
+async def test_claim_reconciliation_uses_only_the_complete_list(
     management_setup, monkeypatch, include_list_match, expected_state
 ):
     from unittest.mock import AsyncMock
@@ -727,7 +709,8 @@ async def test_claim_reconciliation_includes_successful_gets(
     with db.session() as conn:
         claim = conn.execute("SELECT state, voice_id FROM voice_name_claims").fetchone()
     assert claim["state"] == expected_state
-    assert claim["voice_id"] == (None if include_list_match else fetched.voice_id)
+    assert claim["voice_id"] == (listed.voice_id if include_list_match else None)
+    assert provider.get_call_count == 0
 
 
 @pytest.mark.asyncio
@@ -770,6 +753,7 @@ async def test_provider_name_replaces_local_alias_and_never_falls_back_to_speake
     provider.voices[voice_id] = replace(provider.voices[voice_id], display_name=None)
     assert (await service.get_voice("owner-a", voice_id)).display_name is None
     assert registry.get("owner-a", voice_id).display_name is None
+    assert (await service.list_voices("owner-a", refresh=False)).voices[0].display_name is None
     provider.voices.clear()
     missing = await service.get_voice("owner-a", voice_id)
     assert missing.display_name is None
@@ -854,3 +838,140 @@ async def test_delayed_not_found_does_not_overwrite_newer_provider_cache(managem
     current = registry.get("owner-a", voice_id)
     assert current.availability == "available"
     assert current.display_name == "Current provider name"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_lost_delete_response_without_resending(management_setup, monkeypatch):
+    _, _, registry, storage, provider, service = management_setup
+    registry.upsert(_stored_record("owner-a"))
+    provider.voices["voice_shared_1"] = _provider_voice("voice_shared_1")
+    _add_document(storage, document_id="lost-response", voice_id="voice_shared_1")
+    original = provider.delete_voice
+
+    async def lose_response(voice_id):
+        await original(voice_id)
+        raise TimeoutError
+
+    monkeypatch.setattr(provider, "delete_voice", lose_response)
+    with pytest.raises(VoiceManagementError):
+        await service.delete_voice("owner-a", "voice_shared_1")
+    snapshot = await service.list_voices("owner-a")
+    assert snapshot.complete
+    assert snapshot.voices == []
+    assert provider.get_call_count == 0
+    assert (await service.get_usages("owner-a", "voice_shared_1")).usages[0].document_id == "lost-response"
+    assert provider.delete_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_list_never_probes_document_only_ids_or_recreates_deleted_registry_rows(management_setup):
+    _, _, registry, storage, provider, service = management_setup
+    for i in range(6):
+        _add_document(storage, document_id=f"old-{i}", voice_id=f"voice_old_{i}")
+    for _ in range(4):
+        result = await service.list_voices("owner-a")
+        assert result.complete
+        assert not any(v.availability == "available" for v in result.voices)
+    assert provider.list_call_count == 4
+    assert provider.get_call_count == 0
+    with pytest.raises(VoiceManagementError) as error:
+        await service.validate_voice_ids("owner-a", ["voice_old_0"])
+    assert error.value.code == "VOICE_NOT_FOUND"
+    assert provider.get_call_count == 0
+    assert registry.list("owner-a") == []
+
+    provider.voices["voice_old_1"] = _provider_voice("voice_old_1")
+    restored = await service.list_voices("owner-a")
+    assert restored.complete and restored.voices[0].availability == "available"
+    assert restored.voices[0].usage_count == 1
+    assert provider.get_call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_unlisted_claim_is_released_without_deleting_local_traits(management_setup):
+    db, _, registry, storage, provider, service = management_setup
+    registry.upsert(_stored_record("owner-a"))
+    _add_document(storage, document_id="old", voice_id="voice_shared_1")
+    names = VoiceNameRepository(db)
+    claim = names.reserve("owner-a", "Warm narrator", [])
+    names.confirm(claim, "voice_shared_1")
+    for _ in range(3):
+        assert (await service.list_voices("owner-a")).complete
+    assert provider.get_call_count == 0
+    assert registry.get("owner-a", "voice_shared_1").voice_traits == "warm and clear"
+    assert names.reserve("owner-a", "Warm narrator", []).display_name == "Warm narrator"
+    assert provider.delete_call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_background_list_reused_for_naming_and_updated_on_creation_and_delete(management_setup, monkeypatch):
+    from fastapi import Response
+
+    from narravant.api.voices import CreateVoiceRequest, _create_voice
+
+    _, documents, registry, storage, provider, service = management_setup
+    other = VoiceManagementService(
+        provider, registry, documents, storage, local_owner_id="owner-a",
+        catalog=service.catalog, owner_locks=service.owner_locks,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_scan_usages", lambda _: pytest.fail("Startup scanned documents"))
+        await service.list_voices("owner-a", include_usage=False)
+    created = await _create_voice(
+        CreateVoiceRequest(speaker="Alice", voice_traits="warm voice"), provider, registry,
+        "owner-a", Response(), other.lock_for_owner("owner-a"),
+        naming_service=VoiceNamingService(FakeVoiceNameClient("Warm Velvet"), other, VoiceNameRepository(registry.db)),
+        catalog=other.catalog,
+    )
+    assert [v.voice_id for v in (await service.list_voices("owner-a", refresh=False)).voices] == [created.voice_id]
+    await service.delete_voice("owner-a", created.voice_id)
+    assert not (await other.list_voices("owner-a", refresh=False)).voices
+    assert provider.list_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_retired_credential_cannot_publish_catalog_or_update_names(management_setup, monkeypatch):
+    from starlette.datastructures import State
+
+    from narravant.api.dependencies import voice_catalog_for
+
+    _, _, registry, _, provider, service = management_setup
+    state = State()
+    state.settings = object()
+    assert not voice_catalog_for(state, object()).active
+    service.catalog = voice_catalog_for(state, state.settings)
+
+    async def old_page(page_token=None):
+        service.catalog.retire()
+        return VoicePage(voices=(_provider_voice("voice_old"),), next_page_token=None)
+
+    monkeypatch.setattr(provider, "list_voices", old_page)
+    with pytest.raises(VoiceManagementError):
+        await service.list_voices("owner-a")
+    assert registry.list("owner-a") == []
+    assert service.catalog.voices is None
+
+
+@pytest.mark.asyncio
+async def test_creation_after_key_change_preserves_traits_without_reserving_name(management_setup, monkeypatch):
+    from fastapi import Response
+
+    from narravant.api.voices import CreateVoiceRequest, _create_voice
+
+    _, _, registry, _, provider, service = management_setup
+    create = provider.create_voice
+
+    async def delayed_create(*args, **kwargs):
+        service.catalog.retire()
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "create_voice", delayed_create)
+    names = VoiceNameRepository(registry.db)
+    result = await _create_voice(
+        CreateVoiceRequest(speaker="Alice", voice_traits="warm voice"), provider, registry,
+        "owner-a", Response(), service.lock_for_owner("owner-a"),
+        naming_service=VoiceNamingService(FakeVoiceNameClient("Warm Velvet"), service, names),
+        catalog=service.catalog,
+    )
+    assert registry.get("owner-a", result.voice_id).voice_traits == "warm voice"
+    assert names.reserve("owner-a", "Warm Velvet", []).display_name == "Warm Velvet"

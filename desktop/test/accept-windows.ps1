@@ -97,7 +97,7 @@ function New-SyntheticWork($Client) {
     return @{ Id = $saved.document_id; Version = $saved.version_id; Fountain = $draft.source_fountain }
 }
 
-function Test-Workspace([string]$Version, $Saved = $null, [switch]$ExpectOlderVersionRejection) {
+function Test-Workspace([string]$Version, $Saved = $null, [switch]$ExpectOlderVersionRejection, [switch]$SaveRevision) {
     $resources = Join-Path $install 'app\resources'
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $resources 'sidecar\narravant-sidecar.exe'))
     $start.WorkingDirectory = $profile
@@ -163,7 +163,21 @@ function Test-Workspace([string]$Version, $Saved = $null, [switch]$ExpectOlderVe
             if ($detail.document_id -ne $Saved.Id -or $detail.version_id -ne $Saved.Version -or
                 $detail.source_fountain -cne $Saved.Fountain -or $detail.title -ne 'Synthetic Lighthouse' -or
                 $detail.pronunciation_dictionary.entries[0].surface -cne 'LED') {
-                throw 'The saved work, first revision, Fountain text or pronunciation entry changed.'
+                throw 'The saved work, revision, Fountain text or pronunciation entry changed.'
+            }
+            if ($SaveRevision) {
+                $text = $detail.source_fountain.TrimEnd() + "`nThe lamp is still lit.`n"
+                $update = @{
+                    expected_version = $detail.expected_version
+                    fountain_text = $text
+                    pronunciation_dictionary = $detail.pronunciation_dictionary
+                    narrator = @{ voice_traits = $detail.narrator.voice_traits; voice_cast = 'Older Man' }
+                } | ConvertTo-Json -Depth 50 -Compress
+                $body = [Net.Http.StringContent]::new($update, [Text.Encoding]::UTF8, 'application/json')
+                $next = Invoke-LocalRequest $client 'PUT' "/api/v1/documents/$($Saved.Id)" 200 $body | ConvertFrom-Json
+                if ($next.version_id -ne ($Saved.Version + 1) -or $next.source_fountain.TrimEnd() -cne $text.TrimEnd() -or
+                    $next.narrator.voice_cast -cne 'Older Man') { throw 'Upgrade did not save the new revision.' }
+                $Saved = @{ Id = $Saved.Id; Version = $next.version_id; Fountain = $next.source_fountain }
             }
         } finally { $client.Dispose() }
         $child.StandardInput.WriteLine('{"type":"shutdown"}')
@@ -241,20 +255,28 @@ $original = Get-WorkspaceSnapshot
 Write-Host 'PASS clean install, no-key HTTP/SSE, Native JSON v2 import and Save'
 Invoke-Setup $target.Path
 Assert-Installed $target
-$null = Test-Workspace $target.Version $saved
+$compatibleUpgrade = $target.Version -eq '0.12.0' -and $initial.Version -in @('0.11.0', '0.11.1')
+$saved = Test-Workspace $target.Version $saved -SaveRevision:$compatibleUpgrade
 $updated = Get-WorkspaceSnapshot
+if ($compatibleUpgrade -and $updated.State -ne $original.State) {
+    throw 'A compatible upgrade must preserve the existing workspace generation.'
+}
 if ($UpgradeInstaller) {
-    if ($updated.State -eq $original.State) { throw 'The new version did not activate a new workspace generation.' }
-    Write-Host "PASS update $($initial.Version) -> $($target.Version), workspace generation and saved revision"
     Invoke-Setup $initial.Path
     Assert-Installed $initial
-    Test-Workspace $initial.Version -ExpectOlderVersionRejection
-    $afterRejection = Get-WorkspaceSnapshot
-    if ($afterRejection.PointerHash -ne $updated.PointerHash -or $afterRejection.DatabaseHash -ne $updated.DatabaseHash -or
-        $afterRejection.WalHash -ne $updated.WalHash) {
-        throw 'The older version changed the active workspace.'
+    if ($updated.State -eq $original.State) {
+        $null = Test-Workspace $initial.Version $saved
+        if ((Get-WorkspaceSnapshot).State -ne $original.State) { throw 'Compatible reopen changed generation.' }
+        Write-Host 'PASS compatible upgrade and older version reopened the saved revision'
+    } else {
+        Test-Workspace $initial.Version -ExpectOlderVersionRejection
+        $afterRejection = Get-WorkspaceSnapshot
+        if ($afterRejection.PointerHash -ne $updated.PointerHash -or $afterRejection.DatabaseHash -ne $updated.DatabaseHash -or
+            $afterRejection.WalHash -ne $updated.WalHash) {
+            throw 'The older version changed the active workspace.'
+        }
+        Write-Host 'PASS older version rejected the new workspace without modifying it'
     }
-    Write-Host 'PASS older version rejected the new workspace without modifying it'
 } else {
     if ($updated.State -ne $original.State) { throw 'The same version unexpectedly activated a new workspace generation.' }
     Write-Host "PASS same-version update $($target.Version) and saved revision"

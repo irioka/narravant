@@ -7,7 +7,7 @@ import { toast } from 'sonner'
 
 import { VOICE_BATCH_RETRY_BACKOFF_MS } from '@/config/narravant'
 import type { Character, DocumentDetail, IdentifiedTurningPoint, NotApplicableTurningPoint, TurningPoint } from '@/api/contracts'
-import { createVoice, getVoice, type VoiceSummary } from '@/api/voices'
+import { createVoice, type VoiceSummary } from '@/api/voices'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -85,7 +85,6 @@ export interface AnalysisContentProps {
 export function AnalysisContent({ document, isDraft = false, onDraftChange, titleMode, onInteractionStateChange }: AnalysisContentProps) {
   const { t } = useTranslation(['analysis', 'common', 'errors'])
   const { t: tErrors } = useTranslation('errors')
-  const desktop = Boolean(window.narravantDesktop)
   const characters = useMemo(() => charactersWithSpokenCues(document), [document])
   const [editor, setEditor] = useState<EditableSection>()
   const [characterIndex, setCharacterIndex] = useState<number>()
@@ -107,29 +106,28 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
   const [voiceGenerationProgress, setVoiceGenerationProgress] = useState<VoiceGenerationProgress>()
   const [limitExceeded, setLimitExceeded] = useState(false)
   const [voiceCreationFailureState, setVoiceCreationFailureState] = useState<VoiceCreationFailure>()
-  const { voicesById: voiceStates, openManagement, mergeVoices: updateVoiceStates, markDeleted: markVoiceDeleted, rememberCreatedVoice } = useVoiceLibrary()
-  const [checkingAssignedVoices, setCheckingAssignedVoices] = useState(false)
+  const { voicesById, status: catalogStatus, session, openManagement, mergeVoices: updateVoiceStates, markDeleted: markVoiceDeleted, rememberCreatedVoice } = useVoiceLibrary()
+  useEffect(() => () => voiceBatchController.current?.abort(), [session])
   if (batchDocumentId !== document.document_id) {
     setBatchDocumentId(document.document_id)
     setGeneratingAll(false)
     setVoiceGenerationProgress(undefined)
     setVoiceBatchResult(undefined)
   }
-  const assignedVoiceIdsKey = useMemo(() => {
-    const ids = (document.voice_assignments ?? [])
-      .map((assignment) => assignment.voice_id)
-      .filter((voiceId): voiceId is string => typeof voiceId === 'string')
-      .map(voiceLibraryKey)
-      .filter((voiceId) => /^voice_[A-Za-z0-9_-]+$/.test(voiceId))
-    return [...new Set(ids)].sort().join('\n')
-  }, [document.voice_assignments])
-  const assignedVoiceIds = assignedVoiceIdsKey ? assignedVoiceIdsKey.split('\n') : []
-  const voiceStatusLoading = !desktop && assignedVoiceIds.length > 0
-    && (checkingAssignedVoices || assignedVoiceIds.some((voiceId) => !voiceStates[voiceId]))
-  const voiceStatusNeedsRetry = !desktop && assignedVoiceIds.some((voiceId) => {
-    const voice = voiceStates[voiceId]
-    return Boolean(voice && !voiceCanBeUsed(voice) && voice.availability !== 'missing' && voice.expiry_state !== 'expired')
-  })
+  const assignedVoiceIds = useMemo(() => [...new Set((document.voice_assignments ?? [])
+    .map(assignment => voiceLibraryKey(assignment.voice_id ?? ''))
+    .filter(id => /^voice_[A-Za-z0-9_-]+$/.test(id)))], [document.voice_assignments])
+  const voiceStates = { ...voicesById }
+  for (const id of assignedVoiceIds) {
+    if (catalogStatus === 'ready' && !voiceStates[id]) {
+      voiceStates[id] = { ...unavailableVoiceSummary(id), availability: 'missing', expiry_state: 'unknown' }
+    }
+  }
+  const voiceStatusLoading = assignedVoiceIds.length > 0 && catalogStatus === 'loading'
+  const voiceStatusNeedsRetry = assignedVoiceIds.length > 0 && (catalogStatus === 'unknown' || assignedVoiceIds.some(id => {
+    const voice = voiceStates[id]
+    return voice && !voiceCanBeUsed(voice) && voice.availability !== 'missing' && voice.expiry_state !== 'expired'
+  }))
   const canEdit = titleMode === 'editable' && Boolean(onDraftChange)
   const editorOpen = editor !== undefined || addCharacterOpen || Boolean(deleteCharacterName)
   useDesktopCloseGuard(editorOpen && canEdit ? 'draft' : undefined)
@@ -141,34 +139,6 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
   const persistAssignments = (next: VoiceAssignment[]) => {
     onDraftChange?.({ voice_assignments: next })
   }
-
-
-  useEffect(() => {
-    const voiceIds = assignedVoiceIdsKey ? assignedVoiceIdsKey.split('\n') : []
-    if (desktop || voiceIds.length === 0) return
-
-    let active = true
-    // The assignments need a fresh provider check before the bulk action can act on them.
-    // oxlint-disable-next-line react/set-state-in-effect
-    setCheckingAssignedVoices(true)
-    void Promise.all(voiceIds.map(async (voiceId) => {
-      try {
-        const voice = await getVoice(voiceId)
-        return voice.voice_id === voiceId ? voice : unavailableVoiceSummary(voiceId)
-      } catch {
-        return unavailableVoiceSummary(voiceId)
-      }
-    })).then((voices) => {
-      if (active) {
-        updateVoiceStates(voices)
-        setCheckingAssignedVoices(false)
-      }
-    })
-
-    return () => {
-      active = false
-    }
-  }, [assignedVoiceIdsKey, desktop, updateVoiceStates])
 
 
   const openCharacterEditor = (index: number) => {
@@ -273,35 +243,15 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
     setVoiceBatchResult(undefined)
     const completed: VoiceBatchResult = { generated: [], failed: [] }
     try {
-      const states = { ...voiceStates }
-      if (desktop && assignedVoiceIds.length > 0) {
-        try {
-          const checked = await Promise.all(assignedVoiceIds.map((voiceId) => getVoice(voiceId)))
-          if (controller.signal.aborted) return
-          updateVoiceStates(checked)
-          if (checked.some((voice, index) => voice.voice_id !== assignedVoiceIds[index] || (
-            !voiceCanBeUsed(voice) && voice.availability !== 'missing' && voice.expiry_state !== 'expired'
-          ))) {
-            toast.error(t('analysis:voices.assignedVoiceCheckFailed'))
-            return
-          }
-          for (const voice of checked) states[voice.voice_id] = voice
-        } catch (error) {
-          if (controller.signal.aborted) return
-          const detail = toUiError(error, 'HTTP_ERROR')
-          toast.error(isGeminiAccessError(detail.code) ? localizeUiError(tErrors, detail).message : t('analysis:voices.assignedVoiceCheckFailed'))
-          return
-        }
-      }
       const spokenNames = new Set(spokenCharacterNames(document.source_fountain))
       const targets = [
-        { speaker: narratorSpeakerName(document.source_fountain), voice_traits: narratorTraits },
-        ...characters.filter((character) => spokenNames.has(character.name)).map((character) => ({ speaker: character.name, voice_traits: character.voice_traits ?? '' })),
+        { speaker: narratorSpeakerName(document.source_fountain, document.source_language), voice_traits: narratorTraits, voice_cast: document.narrator?.voice_cast },
+        ...characters.filter((character) => spokenNames.has(character.name)).map((character) => ({ speaker: character.name, voice_traits: character.voice_traits ?? '', voice_cast: character.voice_cast })),
       ].filter((target) => {
         if (!target.voice_traits.trim()) return false
         const assignedId = voiceIdForSpeaker(assignments, target.speaker)
         if (!assignedId) return true
-        const state = states[voiceLibraryKey(assignedId)]
+        const state = voiceStates[voiceLibraryKey(assignedId)]
         return /^voice_[A-Za-z0-9_-]+$/.test(voiceLibraryKey(assignedId)) && Boolean(state && (state.availability === 'missing' || state.expiry_state === 'expired'))
       })
       if (targets.length === 0) {
@@ -313,6 +263,7 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
         const input = {
           speaker: target.speaker,
           voice_traits: target.voice_traits,
+          voice_cast: target.voice_cast,
         }
         for (let attempt = 1; attempt <= 2; attempt += 1) {
           if (controller.signal.aborted) return
@@ -381,7 +332,7 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto"><div className="space-y-4 p-4">
-        <NarratorSummary voiceId={voiceIdForSpeaker(assignments, narratorSpeakerName(document.source_fountain))} canEdit={canEdit} onEdit={openNarratorEditor} voiceTraits={narratorTraits} />
+        <NarratorSummary voiceId={voiceIdForSpeaker(assignments, narratorSpeakerName(document.source_fountain, document.source_language))} canEdit={canEdit} onEdit={openNarratorEditor} voiceTraits={narratorTraits} />
         {characters.map((character, index) => {
           const registered = document.analysis.characters.some((item) => item.name === character.name)
           return <div className="flex items-start gap-2" key={character.name}><div className="min-w-0 flex-1"><CharacterSummary voiceId={voiceIdForSpeaker(assignments, character.name)} canEdit={canEdit} character={character} onEdit={() => openCharacterEditor(index)} /></div>{canEdit && registered && <Button aria-label={t('analysis:characterManagement.delete', { name: character.name })} className="mt-1 shrink-0" onClick={() => setDeleteCharacterName(character.name)} size="icon" variant="ghost"><Trash2 className="text-destructive" /></Button>}{canEdit && !registered && <div className="mt-1 flex shrink-0 flex-col items-end gap-1"><span className="text-[10px] text-muted-foreground">{t('analysis:characterManagement.unregistered')}</span><Button onClick={() => addCharacter(character)} size="sm" variant="outline">{t('analysis:characterManagement.register')}</Button></div>}</div>
@@ -389,7 +340,7 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
       </div></div>
     </section>
     <AnalysisEditorDialog
-      key={`${editor ?? 'closed'}-${characterIndex ?? ''}`}
+      key={`${session}-${editor ?? 'closed'}-${characterIndex ?? ''}`}
       canEdit={canEdit}
       character={editor === 'narrator' ? undefined : characterIndex === undefined ? undefined : charactersDraft[characterIndex]}
       characterNameError={characterNameError}
@@ -397,6 +348,8 @@ export function AnalysisContent({ document, isDraft = false, onDraftChange, titl
       documentTitle={document.title}
       isDraft={isDraft}
       editor={editor}
+      narratorCast={document.narrator?.voice_cast}
+      sourceLanguage={document.source_language}
       narratorTraits={narratorDraft}
       onBusyChange={setEditorVoiceBusy}
       onCharacterChange={(value) => { setCharacterNameError(false); if (characterIndex !== undefined) setCharactersDraft(charactersDraft.map((character, index) => index === characterIndex ? value : character)) }}
@@ -527,6 +480,8 @@ export interface AnalysisEditorDialogProps {
   documentTitle: string
   isDraft: boolean
   editor: EditableSection
+  narratorCast?: Character['voice_cast']
+  sourceLanguage?: DocumentDetail['source_language']
   narratorTraits: string
   onCharacterChange: (value: Character) => void
   onNarratorChange: (value: string) => void
@@ -545,11 +500,12 @@ export interface AnalysisEditorDialogProps {
   voiceStates?: Record<string, VoiceSummary>
 }
 
-export function AnalysisEditorDialog({ onBusyChange, canEdit, character, characterNameError = false, documentId, documentTitle, isDraft, editor, narratorTraits, onCharacterChange, onNarratorChange, onOpenChange, onSave, onSynopsisChange, synopsis, tp, onTurningPointChange, onVoiceCreationFailed = () => undefined, onVoiceLimitExceeded, onVoicesChange = () => undefined, onVoiceDeleted = () => undefined, sourceFountain, voiceAssignments, voiceStates = {} }: AnalysisEditorDialogProps) {
+export function AnalysisEditorDialog({ onBusyChange, canEdit, character, characterNameError = false, documentId, documentTitle, isDraft, editor, narratorCast, narratorTraits, sourceLanguage, onCharacterChange, onNarratorChange, onOpenChange, onSave, onSynopsisChange, synopsis, tp, onTurningPointChange, onVoiceCreationFailed = () => undefined, onVoiceLimitExceeded, onVoicesChange = () => undefined, onVoiceDeleted = () => undefined, sourceFountain, voiceAssignments, voiceStates = {} }: AnalysisEditorDialogProps) {
   const { t } = useTranslation(['analysis', 'common'])
   const [tpTab, setTpTab] = useState(0)
   const voiceDraft = useEditorVoiceDraft({
     assignments: voiceAssignments, documentId, documentTitle, isDraft,
+    voiceCast: editor === 'narrator' ? narratorCast : character?.voice_cast,
     onCreationFailed: onVoiceCreationFailed,
     onLimitExceeded: onVoiceLimitExceeded,
     onDeleted: (voiceId) => onVoiceDeleted(unavailableVoiceSummary(voiceId)),
@@ -568,7 +524,7 @@ export function AnalysisEditorDialog({ onBusyChange, canEdit, character, charact
     if (!open) void voiceDraft.cancel(() => onOpenChange(false))
   }
   const invalidPending = voiceDraft.pending?.voice_id && voiceStates[voiceLibraryKey(voiceDraft.pending.voice_id)]
-  const pendingUnavailable = Boolean(invalidPending && !voiceCanBeUsed(invalidPending))
+  const pendingUnavailable = Boolean(voiceDraft.pendingDeletion || (invalidPending && !voiceCanBeUsed(invalidPending)))
   const saveEditor = () => { if (!pendingUnavailable) voiceDraft.save(onSave) }
   const handleDeletedVoice = (voice: VoiceSummary) => {
     voiceDraft.forgetDeleted(voice.voice_id)
@@ -594,7 +550,7 @@ export function AnalysisEditorDialog({ onBusyChange, canEdit, character, charact
   }
   const activePersonIndex = tp && tp.availability === 'identified' ? Math.min(tpTab, tp.involved_characters.length - 1) : 0
   const personTabLabel = (name: string, index: number) => name.trim() || `#${index + 1}`
-  return <Dialog onOpenChange={closeEditor} open={editor !== undefined}><DialogContent className="sm:max-w-xl">{voiceDraft.error && <p className="text-sm text-destructive" role="alert">{voiceDraft.error}</p>}{voiceDraft.cancelling && <p role="status">{t('analysis:voices.cancellingVoiceChanges')}</p>}{editor === 'synopsis' && <DialogHeader><DialogTitle>{t('analysis:sections.synopsis')}</DialogTitle></DialogHeader>}{editor === 'narrator' && <DialogHeader><DialogTitle>{t('analysis:sections.narrator')}</DialogTitle></DialogHeader>}{editor === 'character' && <DialogTitle className="sr-only">{t('analysis:sections.characters')}</DialogTitle>}{editor === 'turning_point' && tp && <DialogTitle className="sr-only">TP{tp.tp_number}</DialogTitle>}{editor === 'synopsis' && <Textarea aria-label={t('analysis:editor.synopsisAria')} disabled={!canEdit} onChange={(event) => onSynopsisChange(event.target.value)} rows={9} value={synopsis} />}{editor === 'narrator' && <div className="space-y-3"><label className="grid gap-1 text-sm font-medium">{t('analysis:attributes.voiceTraits')}<Textarea aria-label={`${t('analysis:sections.narrator')} ${t('analysis:attributes.voiceTraits')}`} disabled={!canEdit} onChange={(event) => onNarratorChange(event.target.value)} rows={4} value={narratorTraits} /></label><VoiceControls canEdit={canEdit} documentId={documentId} isDraft={isDraft} onGenerate={voiceDraft.generate} onAssign={voiceDraft.assign} busy={voiceDraft.busy} generating={voiceDraft.generating} onVoiceDeleted={handleDeletedVoice} onVoicesChange={onVoicesChange} sourceFountain={sourceFountain} speaker={narratorSpeakerName(sourceFountain)} voiceAssignments={voiceDraft.assignments} voiceState={voiceStates[voiceLibraryKey(voiceIdForSpeaker(voiceDraft.assignments, narratorSpeakerName(sourceFountain)) ?? '')]} voiceTraits={narratorTraits} /></div>}
+  return <Dialog onOpenChange={closeEditor} open={editor !== undefined}><DialogContent className="sm:max-w-xl">{voiceDraft.error && <p className="text-sm text-destructive" role="alert">{voiceDraft.error}</p>}{voiceDraft.cancelling && <p role="status">{t('analysis:voices.cancellingVoiceChanges')}</p>}{editor === 'synopsis' && <DialogHeader><DialogTitle>{t('analysis:sections.synopsis')}</DialogTitle></DialogHeader>}{editor === 'narrator' && <DialogHeader><DialogTitle>{t('analysis:sections.narrator')}</DialogTitle></DialogHeader>}{editor === 'character' && <DialogTitle className="sr-only">{t('analysis:sections.characters')}</DialogTitle>}{editor === 'turning_point' && tp && <DialogTitle className="sr-only">TP{tp.tp_number}</DialogTitle>}{editor === 'synopsis' && <Textarea aria-label={t('analysis:editor.synopsisAria')} disabled={!canEdit} onChange={(event) => onSynopsisChange(event.target.value)} rows={9} value={synopsis} />}{editor === 'narrator' && <div className="space-y-3"><label className="grid gap-1 text-sm font-medium">{t('analysis:attributes.voiceTraits')}<Textarea aria-label={`${t('analysis:sections.narrator')} ${t('analysis:attributes.voiceTraits')}`} disabled={!canEdit} onChange={(event) => onNarratorChange(event.target.value)} rows={4} value={narratorTraits} /></label><VoiceControls canEdit={canEdit} documentId={documentId} isDraft={isDraft} onGenerate={voiceDraft.generate} onAssign={voiceDraft.assign} busy={voiceDraft.busy} generating={voiceDraft.generating} onVoiceDeleted={handleDeletedVoice} onVoicesChange={onVoicesChange} sourceFountain={sourceFountain} speaker={narratorSpeakerName(sourceFountain, sourceLanguage)} voiceAssignments={voiceDraft.assignments} voiceState={voiceStates[voiceLibraryKey(voiceIdForSpeaker(voiceDraft.assignments, narratorSpeakerName(sourceFountain, sourceLanguage)) ?? '')]} voiceTraits={narratorTraits} /></div>}
     {editor === 'turning_point' && tp && tp.availability === 'identified' && <div className="space-y-3"><div className="flex items-center justify-between pr-8"><h3 className="text-sm font-semibold">TP{tp.tp_number}：{tpLabel(t as unknown as (key: string) => string, tp)}</h3><Badge variant="outline">{t('analysis:turningPoints.scene', { count: tp.scene_number })}</Badge></div><label className="grid gap-1 text-sm font-medium">{t('analysis:attributes.storyChange')}<Textarea aria-label={t('analysis:attributes.storyChange')} disabled={!canEdit} onChange={(event) => onTurningPointChange({ ...tp, change: event.target.value })} rows={3} value={tp.change} /></label>{tp.involved_characters.length > 0 && <Tabs onValueChange={(value) => setTpTab(Number(value))} value={String(activePersonIndex)}><TabsList className="w-full justify-start" variant="line">{tp.involved_characters.map((person, index) => <TabsTrigger key={`${tp.tp_number}-${index}`} value={String(index)}>{personTabLabel(person.name, index)}</TabsTrigger>)}</TabsList>{tp.involved_characters.map((person, index) => <TabsContent className="space-y-2" key={`${tp.tp_number}-${index}`} value={String(index)}><label className="grid gap-1 text-sm font-medium">{t('analysis:attributes.name')}<Input aria-label={t('analysis:editor.personName', { count: index + 1 })} disabled={!canEdit} onChange={(event) => updatePerson(index, 'name', event.target.value)} value={person.name} /></label>{(['goal', 'conflict', 'choice', 'action', 'change'] as const).map((field) => <label className="grid gap-1 text-sm font-medium" key={field}>{t(`analysis:attributes.${field}`)}<Textarea aria-label={`${t('analysis:editor.personName', { count: index + 1 })} ${t(`analysis:attributes.${field}`)}`} disabled={!canEdit} onChange={(event) => updatePerson(index, field, event.target.value)} rows={2} value={person[field]} /></label>)}</TabsContent>)}</Tabs>}{canEdit && <div className="flex items-center gap-2"><Button onClick={() => { setTpTab(tp.involved_characters.length); onTurningPointChange({ ...tp, involved_characters: [...tp.involved_characters, { name: '', goal: '', conflict: '', choice: '', action: '', change: '' }] }) }} size="sm" variant="outline"><Plus />{t('analysis:editor.addPerson')}</Button>{tp.involved_characters.length > 0 && <Button aria-label={t('analysis:editor.removePerson', { count: activePersonIndex + 1 })} onClick={() => removePerson(activePersonIndex)} size="sm" variant="outline"><Trash2 />{t('common:actions.delete')}</Button>}</div>}</div>}{editor === 'character' && character && <div className="space-y-3"><label className="grid gap-1 text-sm font-medium">{t('analysis:attributes.name')}<Input aria-label={t('analysis:editor.characterName')} disabled={!canEdit} onChange={(event) => updateCharacter('name', event.target.value)} value={character.name} /></label>{characterNameError && <p className="text-sm text-destructive" role="alert">{t('analysis:characterManagement.invalidName')}</p>}<label className="grid gap-1 text-sm font-medium">{t('analysis:attributes.voiceTraits')}<Textarea aria-label={`${character.name} ${t('analysis:attributes.voiceTraits')}`} disabled={!canEdit} onChange={(event) => updateCharacter('voice_traits', event.target.value)} rows={2} value={character.voice_traits ?? ''} /></label><VoiceControls canEdit={canEdit} documentId={documentId} isDraft={isDraft} onGenerate={voiceDraft.generate} onAssign={voiceDraft.assign} busy={voiceDraft.busy} generating={voiceDraft.generating} onVoiceDeleted={handleDeletedVoice} onVoicesChange={onVoicesChange} sourceFountain={sourceFountain} speaker={character.name} voiceAssignments={voiceDraft.assignments} voiceState={voiceStates[voiceLibraryKey(voiceIdForSpeaker(voiceDraft.assignments, character.name) ?? '')]} voiceTraits={character.voice_traits ?? ''} />{([['external_goal', 'externalGoal'], ['internal_need', 'internalNeed'], ['fear_or_cost', 'fearCost'], ['obstacle', 'obstacle'], ['choice', 'choice'], ['agency', 'agency'], ['goal_to_outcome', 'goalOutcome']] as const).map(([field, label]) => <CharacterFieldCollapsible defaultOpen={false} fieldLabel={t(`analysis:attributes.${label}`)} key={field}><Textarea aria-label={`${character.name} ${t(`analysis:attributes.${label}`)}`} disabled={!canEdit} onChange={(event) => updateCharacter(field, event.target.value)} rows={2} value={character[field] ?? ''} /></CharacterFieldCollapsible>)}<div className="text-sm font-medium">{t('analysis:attributes.relatedTurningPoints')}<div className="mt-1 flex gap-3">{[1, 2, 3, 4, 5].map((tpNumber) => <label className="flex items-center gap-1 text-xs font-normal" key={tpNumber}><input aria-label={`${character.name} TP${tpNumber}`} checked={(character.related_turning_points ?? []).includes(tpNumber)} className="size-4" disabled={!canEdit} onChange={() => toggleTurningPoint(tpNumber)} type="checkbox" />TP{tpNumber}</label>)}</div></div></div>}<DialogFooter><Button disabled={voiceDraft.cancelling} onClick={() => closeEditor(false)} variant="outline">{canEdit ? t('common:actions.cancel') : t('common:actions.ok')}</Button>{canEdit && <Button disabled={voiceDraft.busy || pendingUnavailable} onClick={saveEditor}>{t('common:actions.ok')}</Button>}</DialogFooter></DialogContent></Dialog>
 }
 

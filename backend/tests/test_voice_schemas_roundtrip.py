@@ -168,6 +168,9 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
         {"speaker": "A", "voice_id": "voices/voice-a-123", "voice_traits": "快活な少年声"}
     ]
 
+    # Newly analyzed drafts may carry casting even though the v2 exchange format predates it.
+    structured["narrator"]["voice_cast"] = "品のある老紳士"
+    structured["analysis"]["characters"][0]["voice_cast"] = "boy"
     # Verify draft_response includes them
     draft = ImportDraft(
         task_id="task-1",
@@ -194,7 +197,8 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
         voice_assignments=draft_res.voice_assignments,
     )
     edited_structured = _apply_import_draft_edits(draft.structured, save_request, max_points=36)
-    assert edited_structured["narrator"] == {"voice_traits": "落ち着いた中低音の語り手"}
+    assert edited_structured["narrator"] == {"voice_traits": "落ち着いた中低音の語り手", "voice_cast": "品のある老紳士"}
+    assert edited_structured["analysis"]["characters"][0]["voice_cast"] == "boy"
     assert edited_structured["voice_assignments"] == [
         {"speaker": "A", "voice_id": "voices/voice-a-123", "voice_traits": "快活な少年声"}
     ]
@@ -209,6 +213,7 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
 
     # 3. GET document detail
     detail = await get_document_detail(doc_id, repo, storage, user=user)
+    assert detail.narrator.voice_cast == "品のある老紳士"
     assert detail.narrator.voice_traits == "落ち着いた中低音の語り手"
     assert len(detail.voice_assignments) == 1
     assert detail.voice_assignments[0].speaker == "A"
@@ -216,7 +221,7 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
     assert detail.voice_assignments[0].voice_traits == "快活な少年声"
 
     # 4. PUT document update (modify narrator voice_traits and add a voice assignment)
-    updated_narrator = NarratorSchema(voice_traits="深みのあるバリトン")
+    updated_narrator = NarratorSchema(voice_traits="深みのあるバリトン", voice_cast=detail.narrator.voice_cast)
     updated_assignments = [
         VoiceAssignmentSchema(speaker="A", voice_id="voices/voice-a-new", voice_traits="大人びた青年声"),
         VoiceAssignmentSchema(
@@ -252,6 +257,8 @@ async def test_import_save_get_put_roundtrip_preserves_voice_data() -> None:
 
     # 5. Re-read to confirm persistence in storage
     reread_detail = await get_document_detail(doc_id, repo, storage, user=user)
+    assert reread_detail.narrator.voice_cast == "品のある老紳士"
+    assert reread_detail.analysis.characters[0].voice_cast == "boy"
     assert reread_detail.narrator.voice_traits == "深みのあるバリトン"
     assert len(reread_detail.voice_assignments) == 2
     assert reread_detail.voice_assignments[0].voice_id == "voices/voice-a-new"

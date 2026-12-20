@@ -25,8 +25,14 @@ from narravant.db.migrations import (
     initialize_new_database,
     load_vector_extension,
     migrate_working_copy,
+    open_inspected_copy,
 )
-from narravant.workspace_backup import copy_workspace_database, extract_backup_archive, write_backup_archive
+from narravant.workspace_backup import (
+    copy_workspace_database,
+    extract_backup_archive,
+    validate_saved_documents,
+    write_backup_archive,
+)
 
 DB_NAME = "narravant.sqlite3"
 CONFIG_NAME = "config.yaml"
@@ -57,6 +63,8 @@ class WorkspaceTarget:
     database_version: int = BASELINE_VERSION
     migrations: Mapping[int, Sequence[str]] = field(default_factory=dict)
     validate_migration: Callable[[sqlite3.Connection], None] | None = None
+    # Raise when older readers can no longer safely round-trip saved content.
+    minimum_app_version: str = "0.11.0"
 
 
 @dataclass(frozen=True)
@@ -72,6 +80,7 @@ class ActiveState:
     directory: Path
     app_version: str
     database_version: int
+    minimum_app_version: str
     previous_state_id: str | None = None
 
 
@@ -218,8 +227,23 @@ def _read_state(root: Path, state_id: str, previous: str | None = None) -> Activ
         type(manifest.get(key)) is not type(value) or manifest.get(key) != value for key, value in _STATE_FORMAT.items()
     ):
         raise WorkspaceError("WORKSPACE_INCOMPATIBLE")
-    _version(manifest.get("app_version"))
-    return ActiveState(state_id, directory, manifest["app_version"], manifest["database_version"], previous)
+    writer = manifest.get("app_version")
+    minimum = manifest.get("minimum_app_version", writer)
+    if _version(minimum) > _version(writer):
+        raise WorkspaceError("WORKSPACE_INVALID")
+    return ActiveState(state_id, directory, writer, manifest["database_version"], minimum, previous)
+
+
+def _manifest(state_id: str, target: WorkspaceTarget) -> dict:
+    if _version(target.minimum_app_version) > _version(target.app_version):
+        raise WorkspaceError("WORKSPACE_INVALID")
+    return {
+        **_STATE_FORMAT,
+        "state_id": state_id,
+        "app_version": target.app_version,
+        "minimum_app_version": target.minimum_app_version,
+        "database_version": target.database_version,
+    }
 
 
 def read_active_workspace(root: Path) -> ActiveState | None:
@@ -231,7 +255,7 @@ def read_active_workspace(root: Path) -> ActiveState | None:
 
 def _check_compatible(state: ActiveState, target: WorkspaceTarget) -> None:
     if (
-        _version(state.app_version) > _version(target.app_version)
+        _version(state.minimum_app_version) > _version(target.app_version)
         or not BASELINE_VERSION <= state.database_version <= target.database_version
     ):
         raise WorkspaceError("WORKSPACE_INCOMPATIBLE")
@@ -420,15 +444,7 @@ def _prepare_locked(root: Path, source: WorkspaceSource, target: WorkspaceTarget
             raise WorkspaceError("WORKSPACE_INVALID")
         _migrate(destination, target)
         _verify_sources(checks)
-        _write_json(
-            directory / "manifest.json",
-            {
-                **_STATE_FORMAT,
-                "state_id": identifier,
-                "app_version": target.app_version,
-                "database_version": target.database_version,
-            },
-        )
+        _write_json(directory / "manifest.json", _manifest(identifier, target))
         saved = _staged_snapshot(directory)
         for name, snapshot in saved.items():
             if snapshot is not None:
@@ -487,12 +503,7 @@ def _activate_locked(
     if pointer.state_id != expected_current:
         raise WorkspaceError("SOURCE_CHANGED")
     manifest = _safe_json(prepared / "manifest.json")
-    if manifest != {
-        **_STATE_FORMAT,
-        "state_id": state_id,
-        "app_version": target.app_version,
-        "database_version": target.database_version,
-    }:
+    if manifest != _manifest(state_id, target):
         raise WorkspaceError("WORKSPACE_INCOMPATIBLE")
     if _staged_snapshot(prepared) != metadata.get("files") or any(
         path.name not in (DB_NAME, CONFIG_NAME, "manifest.json", marker.name) for path in prepared.iterdir()
@@ -509,7 +520,10 @@ def _activate_locked(
     _sync_directory(root / "staging")
     retired = pointer.retired_state_ids + ((pointer.previous_state_id,) if pointer.previous_state_id else ())
     _write_pointer(root, _Pointer(state_id, pointer.state_id, retired))
-    return ActiveState(state_id, destination, target.app_version, target.database_version, pointer.state_id)
+    return ActiveState(
+        state_id, destination, target.app_version, target.database_version,
+        manifest["minimum_app_version"], pointer.state_id,
+    )
 
 
 def activate_workspace(root: Path, prepared: PreparedState, *, expected_current: str | None) -> ActiveState:
@@ -557,7 +571,20 @@ def resolve_workspace_locked(root: Path, target: WorkspaceTarget) -> ActiveState
     active = read_active_workspace(root)
     if active is not None:
         _check_compatible(active, target)
-        if active.app_version == target.app_version and active.database_version == target.database_version:
+        # Reuse the original manifest so earlier compatible binaries can still open it.
+        if (
+            active.database_version == target.database_version
+            and _version(active.minimum_app_version) >= _version(target.minimum_app_version)
+        ):
+            _file_stamp(active.directory / CONFIG_NAME)
+            if active.app_version != target.app_version:
+                try:
+                    with open_inspected_copy(active.directory / DB_NAME, SCHEMA_SQL) as snapshot:
+                        if snapshot is None:
+                            raise WorkspaceError("LIBRARY_INVALID")
+                        validate_saved_documents(snapshot)
+                except (RuntimeError, sqlite3.Error, ValueError, TypeError, KeyError):
+                    raise WorkspaceError("LIBRARY_INVALID") from None
             return active
     source = WorkspaceSource("empty" if active is None else "active_state")
     prepared = _prepare_locked(root, source, target)

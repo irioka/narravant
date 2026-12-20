@@ -305,6 +305,7 @@ EXT. 深い山奥 - 昼 #1#
     plan = build_playback_plan(
         {
             "document_id": "doc-test-japanese-prose",
+            "source_language": "ja",
             "version_id": 1,
             "source_fountain": source_fountain,
             "voice_assignments": [

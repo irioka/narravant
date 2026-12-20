@@ -125,6 +125,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             settings.sse_poll_interval_milliseconds / 1000,
         ).recover_interrupted()
         app.state.settings = settings
+        if hasattr(app.state, "voice_catalog"):
+            del app.state.voice_catalog
         del settings
         app.state.db_manager = db_manager
         app.state.storage_client = repository

@@ -61,3 +61,11 @@ describe('NarravantHeader', () => {
   })
 
 })
+
+it.each([['en', 'Online Help (English)'], ['ja', 'オンラインヘルプ（日本語）']] as const)('links to the %s guide from the web toolbar', (initialLocale, title) => {
+  render(<LocaleProvider runtime={createLocaleRuntime({ initialLocale })}><VoiceLibraryProvider><NarravantHeader /></VoiceLibraryProvider></LocaleProvider>)
+  const link = screen.getByRole('link', { name: title })
+  expect(link).toHaveAttribute('href', `https://irioka.github.io/narravant/${initialLocale}/`)
+  expect(link).toHaveAttribute('target', '_blank')
+  expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+})

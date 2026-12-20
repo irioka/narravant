@@ -1,9 +1,10 @@
 import type { z } from 'zod'
+import type { DocumentDetail } from '@/api/contracts'
 import type { GetImportGenerationOptionsApiV1DocumentsImportOptionsGetResponse } from '@/api/generated/contracts'
 
 export type ImportGenerationOptions = z.infer<typeof GetImportGenerationOptionsApiV1DocumentsImportOptionsGetResponse>
 export type GenerationOperation = 'import' | 'shorten'
-export type ShorteningSnapshot = Readonly<{ sourceKey: string; title: string; sourceFountain: string }>
+export type ShorteningSnapshot = Readonly<{ sourceKey: string; title: string; sourceFountain: string; sourceLanguage?: DocumentDetail['source_language'] }>
 
 export type GenerationDefaults =
   | { status: 'loading' | 'error' }

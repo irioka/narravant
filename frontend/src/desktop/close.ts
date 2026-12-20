@@ -4,13 +4,14 @@ type Reason = 'draft' | 'importResult' | 'importRunning' | 'voice' | 'playback' 
 type CloseAction = 'inspect' | 'save' | 'discard'
 type CloseReport = { reasons: Reason[]; canSave: boolean }
 type CloseHandler = () => boolean | Promise<boolean>
-type MenuAction = 'import' | 'save' | 'shorten' | 'export' | 'delete' | 'voices' | 'about' | 'en' | 'ja'
+type MenuAction = 'voiceKeySet' | 'voiceKeyCleared' | 'undo' | 'redo' | 'import' | 'save' | 'shorten' | 'export' | 'delete' | 'voices' | 'about' | 'en' | 'ja'
 export type DesktopAboutInfo = { configurationFile: string | null; applicationFolder: string }
 
 declare global {
   interface Window {
     narravantDesktop?: {
       openSettings: () => Promise<void>
+      setScriptHistory?: (state: { undo: boolean; redo: boolean } | null) => void
       setDocumentMenu?: (state: { save: boolean; shorten: boolean; exportable: boolean; removable: boolean }) => Promise<void>
       getAboutInfo?: () => Promise<DesktopAboutInfo | null>
       onMenuAction?: (callback: (action: MenuAction) => void) => () => void

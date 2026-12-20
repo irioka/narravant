@@ -56,7 +56,7 @@ export function PronunciationDictionaryPanel({ document, importTaskId, canEdit, 
     if (!entries.length) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      void resolveDictionary(context, document.source_fountain, dictionary, controller.signal).then((value) => {
+      void resolveDictionary(context, document.source_fountain, dictionary, controller.signal, document.source_language).then((value) => {
         if (!controller.signal.aborted) setResolution({ revision, value })
       }).catch((error: unknown) => { if (!controller.signal.aborted) { if (error instanceof ApiClientError && error.code === 'TASK_NOT_FOUND' && context.type === 'import') reportError(error); else setMessage('dictionary.resolveFailed') } })
     }, 200)
@@ -81,7 +81,7 @@ export function PronunciationDictionaryPanel({ document, importTaskId, canEdit, 
     generationRef.current = request
     setGenerating(true); setMessage('')
     try {
-      const accepted = await generateDictionary(context, document.source_fountain, dictionary, request.controller.signal)
+      const accepted = await generateDictionary(context, document.source_fountain, dictionary, request.controller.signal, document.source_language)
       request.taskId = accepted.task_id
       if (generationRef.current !== request) { void cancelTask(accepted.task_id).catch(() => undefined); return }
       await streamTaskProgress(accepted.task_id, {

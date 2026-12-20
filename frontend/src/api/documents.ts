@@ -90,6 +90,7 @@ export function shortenDocument(
   const form = new FormData()
   form.append('file', file, file.name)
   form.append('source_title', snapshot.title)
+  if (snapshot.sourceLanguage) form.append('source_language', snapshot.sourceLanguage)
   form.append('target_duration_minutes', String(options.targetDurationMinutes))
   form.append('instructions', options.instructions)
   return apiRequest('/api/v1/documents/shorten', ShortenDocumentApiV1DocumentsShortenPostResponse, {

@@ -56,26 +56,6 @@ def ordinary_ranges(utterance):
     return ranges
 
 
-def reading_language(parsed):
-    from narravant.core.content_language import infer_source_language
-
-    text = "\n".join(
-        "".join(
-            t.value
-            for t in (u.speech_notation or parse_speech_notation(u.text)).tokens
-            if t.kind in {"text", "pronunciation"}
-        )
-        for u in parsed.all_utterances()
-    )
-    detected = infer_source_language(text)
-    if detected != "und":
-        return {"ja": "ja-JP", "en": "en-US"}[detected]
-    # This fallback only selects a dictionary language; it never changes the TTS request language.
-    if re.search(r"[ぁ-ゖァ-ヺ\u3400-\u9fff]", text):
-        return "ja-JP"
-    return "en-US" if re.search(r"[A-Za-z]", text) else ""
-
-
 def _kanji(char):
     return bool(char) and ("\u3400" <= char <= "\u9fff" or char in "々〆")
 
@@ -109,7 +89,7 @@ def has_ordinary_surface(utterance, surface: str) -> bool:
 
 
 def resolve_readings(
-    utterance: UtteranceItem, dictionary: PronunciationDictionary, *, language_code: str
+    utterance: UtteranceItem, dictionary: PronunciationDictionary, *, language_code: str | None = None
 ) -> ReadingResolution:
     # Entry language controls pronunciation notation, not manuscript eligibility.
     text = utterance.text

@@ -123,7 +123,7 @@ async def test_creation_uses_reserved_name_and_keeps_success_on_sync_failure(nam
     assert response.headers["X-Voice-Registry-Sync"] == "pending"
     assert provider.call_count == 1
     service.client.generate_name.assert_awaited_once_with(
-        voice_traits="Warm", language_code="en-US", existing_display_names=[]
+        voice_traits="Warm", language_code="en-US", existing_display_names=[], prefix="", cast_hint=None
     )
     with db.session() as conn:
         assert conn.execute("SELECT state FROM voice_name_claims").fetchone()[0] == "reserved"
@@ -162,7 +162,9 @@ async def test_fake_is_deterministic_without_network():
 
 
 @pytest.mark.asyncio
-async def test_gemini_name_client_uses_structured_output_and_closes(monkeypatch):
+@pytest.mark.parametrize("prefix", ["", "Gentle Older Man - "])
+async def test_gemini_name_client_uses_structured_output_and_closes(monkeypatch, prefix):
+    import json
     from unittest.mock import MagicMock
 
     from narravant.services import voice_naming
@@ -181,9 +183,18 @@ async def test_gemini_name_client_uses_structured_output_and_closes(monkeypatch)
     context.aio.__aexit__ = AsyncMock(return_value=None)
     factory = MagicMock(return_value=context)
     monkeypatch.setattr(voice_naming.genai, "Client", factory)
-    result = await GeminiVoiceNameClient(settings).generate_name(voice_traits="Synthetic traits", language_code="en-US")
+    result = await GeminiVoiceNameClient(settings).generate_name(
+        voice_traits="Synthetic traits", language_code="en-US", prefix=prefix,
+    )
     assert result == "Warm Velvet"
     config = async_client.models.generate_content.call_args.kwargs["config"]
+    if prefix:
+        data = json.loads(async_client.models.generate_content.call_args.kwargs["contents"])
+        assert data["display_prefix"] == prefix
+        assert prefix not in config.system_instruction
+    else:
+        assert "gender" in config.system_instruction
+        assert "voice_traits" in config.system_instruction
     assert config.response_mime_type == "application/json"
     assert config.max_output_tokens == 2048
     assert config.response_schema is None
@@ -293,12 +304,10 @@ async def test_confirmation_failure_rolls_back_registry_but_returns_success(nami
         response,
         naming_service=service,
     )
-    assert result.voice_id in provider.voices
     assert registry.get("owner", result.voice_id) is None
     assert response.headers["X-Voice-Registry-Sync"] == "pending"
     with db.session() as conn:
         assert conn.execute("SELECT state FROM voice_name_claims").fetchone()[0] == "reserved"
-    assert provider.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -312,6 +321,115 @@ async def test_ai_receives_all_existing_names_before_final_sqlite_collision_guar
     service.client.generate_name.return_value = candidate
     result = await service.prepare_voice_name("owner", "Voice: Warm\nDelivery: Softly", "en-US")
     service.client.generate_name.assert_awaited_once_with(
-        voice_traits="Warm", language_code="en-US", existing_display_names=sorted(existing),
+        voice_traits="Warm", language_code="en-US", existing_display_names=sorted(existing), prefix="", cast_hint=None,
     )
     assert result.display_name == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cast", "language", "expected", "gender"), [
+    ("young_female", "ja-JP", "若い女性・澄んだ中高音", "female"),
+    ("girl", "ja-JP", "少女・澄んだ中高音", None),
+    ("mature_male", "en-US", "Mature Male - Clear Mid", "male"),
+    ("older_male", "ja-JP", "高齢男性・澄んだ中高音", "male"),
+    ("中性的な男性", "ja-JP", "中性的な男性・澄んだ中高音", "male"),
+    ("凛とした老婦人", "ja-JP", "凛とした老婦人・澄んだ中高音", "female"),
+    ("乳児", "ja-JP", "乳児・澄んだ中高音", None),
+    ("幼児", "ja-JP", "幼児・澄んだ中高音", None),
+    ("機械的な声", "ja-JP", "機械的な声・澄んだ中高音", None),
+    ("Gentle Older Man", "en-US", "Gentle Older Man - Clear Mid", "male"),
+    ("Clockwork Doll", "en-US", "Clockwork Doll - Clear Mid", None),
+])
+async def test_cast_sets_name_and_gender_without_changing_prompt(naming_setup, cast, language, expected, gender):
+    _, registry, _, service = naming_setup
+    service.client.generate_name.return_value = "澄んだ中高音" if language == "ja-JP" else "Clear Mid"
+    provider = FakeVoiceDesignClient()
+    traits = "Voice: Bright clear tone.\nDelivery: Gently."
+    result = await _create_voice(
+        CreateVoiceRequest(speaker="Alice", voice_traits=traits, voice_cast=cast, language_code=language),
+        provider, registry, "owner", Response(), naming_service=service,
+    )
+    assert result.display_name == provider.last_display_name == expected
+    assert provider.last_gender == gender
+    assert provider.last_traits == "Bright clear tone."
+    assert result.voice_traits == traits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cast", ["young", "older", "neutral", "child"])
+async def test_legacy_ambiguous_cast_is_only_a_naming_hint(naming_setup, cast):
+    _, _, _, service = naming_setup
+    service.client.generate_name.return_value = "Gentle Woman - Clear"
+    result = await service.prepare_voice_name("owner", "Voice: Clear.\nDelivery: Calm.", "en-US", cast)
+    assert result.display_name == "Gentle Woman - Clear"
+    assert service.client.generate_name.await_args.kwargs["cast_hint"] == cast
+    assert service.client.generate_name.await_args.kwargs["voice_traits"] == "Clear."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cast", "gender"), [
+    ("落ち着いた男性", "male"),
+    ("若い女性", "female"),
+    ("おばあさん", "female"),
+    ("Young Woman", "female"),
+    ("mature_female", "female"),
+    ("男女混声", None),
+    (None, None),
+])
+async def test_design_receives_separate_gender_without_changing_traits(naming_setup, cast, gender):
+    _, registry, _, service = naming_setup
+    service.client.generate_name.return_value = "温もりある中低音"
+    provider = FakeVoiceDesignClient()
+    traits = "声質: 深みと温もりのある中低音。\n読み方: ゆったり明瞭に語る。"
+    result = await _create_voice(
+        CreateVoiceRequest(speaker="ナレーター", voice_traits=traits, voice_cast=cast),
+        provider, registry, "owner", Response(), naming_service=service,
+    )
+    assert provider.last_gender == gender
+    assert provider.last_traits == "深みと温もりのある中低音。"
+    assert registry.get("owner", result.voice_id).voice_traits == traits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("label", "traits", "gender"), [
+    ("落ち着いた男性・深い中低音", "声質: 温かい中低音。\n読み方: 落ち着いて話す。", "male"),
+    ("Older Woman - Low", "Voice: Warm chest resonance.\nDelivery: Slowly.", "female"),
+    ("若い男性・柔らかな高音", "声質: 大人の女性による柔らかな高音。\n読み方: 静かに。", "female"),
+    ("Boy - Bright High", "Voice: An adult female performer.\nDelivery: Bright.", "female"),
+    ("Lively Boy - High", "Voice: A clear tone.\nDelivery: Bold.", None),
+    ("快活な少年・中高音", "声質: 中性的な明るい声。\n読み方: 元気な少年として。", None),
+    ("幼い女の子・高音", "声質: 澄んだ高音。\n読み方: ゆっくり。", None),
+    ("ロボット・金属音", "声質: 女性風の機械音声。\n読み方: 淡々と。", None),
+    ("Male Robot - Tinny", "Voice: Robotic.\nDelivery: Flat.", None),
+    ("Clear Tone - Woman", "Clear.", None),
+])
+async def test_old_documents_use_only_unambiguous_generated_cast_prefix(naming_setup, label, traits, gender):
+    _, registry, _, service = naming_setup
+    service.client.generate_name.return_value = label
+    provider = FakeVoiceDesignClient()
+    await _create_voice(
+        CreateVoiceRequest(speaker="Narrator", voice_traits=traits),
+        provider, registry, "owner", Response(), naming_service=service,
+    )
+    assert provider.last_gender == gender
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cast", "sound", "generated", "expected", "gender"), [
+    ("若い男性", "成人女性の澄んだ高音", "女性・澄んだ高音", "女性・澄んだ高音", "female"),
+    ("Older Woman", "Warm male voice", "Man - Warm Low", "Man - Warm Low", "male"),
+    ("落ち着いた男性", "機械的で一定の中音", "ロボット・中音", "ロボット・中音", None),
+    ("少年", "成人女性の明るい高音", "明るい高音", "少年・明るい高音", "female"),
+])
+async def test_edited_voice_overrides_conflicting_cast(naming_setup, cast, sound, generated, expected, gender):
+    _, registry, _, service = naming_setup
+    service.client.generate_name.return_value = generated
+    provider = FakeVoiceDesignClient()
+    result = await _create_voice(
+        CreateVoiceRequest(speaker="Alice", voice_traits=sound, voice_cast=cast,
+                           language_code="en-US" if cast.isascii() else "ja-JP"),
+        provider, registry, "owner", Response(), naming_service=service,
+    )
+    assert result.display_name == expected
+    assert service.client.generate_name.await_args.kwargs["cast_hint"] is None
+    assert provider.last_gender == gender

@@ -36,9 +36,8 @@ from narravant.api.schemas import (
 )
 from narravant.core.content_language import (
     ContentLanguageMismatch,
+    NormalizedScreenplay,
     SourceLanguage,
-    infer_audible_source_language,
-    infer_source_language,
     validate_text_language,
 )
 from narravant.core.emotion_arc_resolution import scene_mapping_payload
@@ -72,7 +71,7 @@ from narravant.services.narrative_adaptation import (
     SourceKind,
     TextSourceClassification,
 )
-from narravant.services.performance_review import PerformanceReviewService
+from narravant.services.performance_review import PerformanceReviewService, remove_mismatched_generated_directions
 from narravant.services.tasks import TaskManager, import_cancellation_message
 from narravant.services.vertex_analysis import (
     TURNING_POINT_LABELS,
@@ -375,14 +374,18 @@ def _local_name(tag: str) -> str:
 
 
 class DocumentAnalyzer(Protocol):
+    def classify_text_source(
+        self, text: str, *, on_progress: ProgressReporter, deadline: float,
+    ) -> TextSourceClassification: ...
+
     def normalize_screenplay_text(
         self,
         source_text: str,
         on_progress: ProgressReporter,
         *,
         deadline: float | None = None,
-        source_language: SourceLanguage = "und",
-    ) -> str: ...
+        source_language: SourceLanguage | None = None,
+    ) -> NormalizedScreenplay: ...
 
     def normalize_screenplay_pdf(
         self,
@@ -390,6 +393,7 @@ class DocumentAnalyzer(Protocol):
         on_progress: ProgressReporter,
         *,
         deadline: float | None = None,
+        source_language: SourceLanguage = "und",
     ) -> str: ...
 
     def analyze(
@@ -443,7 +447,7 @@ class NarrativeAdapter(Protocol):
         *,
         on_progress: ProgressReporter | None = None,
         deadline: float | None = None,
-    ) -> SourceKind: ...
+    ) -> TextSourceClassification: ...
 
     def adapt_text(
         self,
@@ -463,6 +467,7 @@ class NarrativeAdapter(Protocol):
         on_progress: Callable[[str, int], None] | None = None,
         ensure_not_cancelled: Callable[[], None] | None = None,
         deadline: float | None = None,
+        source_language: SourceLanguage = "und",
         generation_policy: GenerationPolicy | None = None,
     ) -> AdaptationResult: ...
 
@@ -668,10 +673,8 @@ class ImportService:
                         author = _validated_title_page_value(
                             original, title_page.get("author") or title_page.get("authors"),
                         )
-                        source_language = infer_audible_source_language(parsed_original)
                         known_source_speakers = parsed_original.dialogue_character_names()
                     else:
-                        source_language = infer_source_language(original)
                         try:
                             parsed_original = FountainParser.parse(original)
                             if parsed_original.scene_count() > 0:
@@ -682,6 +685,17 @@ class ImportService:
                 if shortening:
                     source_fountain = _required_text(imported)
                     parsed_source = parsed_original
+                    if options.source_language is not None:
+                        source_language = options.source_language
+                    else:
+                        # Legacy documents and Native JSON have no previous model decision to reuse.
+                        classification = self.analyzer.classify_text_source(
+                            source_fountain,
+                            on_progress=self._stream_reporter(task_id, "classifying", 10),
+                            deadline=deadline,
+                        )
+                        self._ensure_not_cancelled(task_id)
+                        source_language = classification.source_language
                 else:
                     if imported.extension in {".fountain", ".fdx"}:
                         self.tasks.publish(
@@ -689,23 +703,21 @@ class ImportService:
                             "progress",
                             {"phase": "writing", "percentage": 20, "message": "脚本を正規化しています。"},
                         )
-                        output = self.analyzer.normalize_screenplay_text(
+                        normalized = self.analyzer.normalize_screenplay_text(
                             _required_text(imported),
                             self._stream_reporter(task_id, "writing", 20),
                             deadline=deadline,
-                            source_language=source_language,
                         )
+                        output = normalized.fountain
+                        source_language = normalized.source_language
                     elif imported.extension == ".txt":
-                        output, title, author = self._route_text_import(
-                            task_id,
-                            imported,
-                            deadline,
-                            source_language=source_language,
-                            generation_policy=policy,
+                        output, title, author, source_language = self._route_text_import(
+                            task_id, imported, deadline, generation_policy=policy,
                         )
                     else:
-                        output = self._route_pdf_import(task_id, content, deadline, generation_policy=policy)
-                    self._ensure_not_cancelled(task_id)
+                        output, source_language = self._route_pdf_import(
+                            task_id, content, deadline, generation_policy=policy,
+                        )
                     if isinstance(output, AdaptationResult):
                         adaptation_result = output
                         source_fountain = output.fountain
@@ -713,8 +725,6 @@ class ImportService:
                         source_fountain = output
                     parsed_source = _validate_import_fountain(source_fountain, known_source_speakers, source_language)
 
-                if source_language == "und":
-                    source_language = infer_audible_source_language(parsed_source)
                 if shortening:
                     title = _shortened_title(source_title, source_language)
                 if adaptation_result is None:
@@ -844,9 +854,10 @@ class ImportService:
                         source_fountain = adaptation_result.fountain
                         source_cards = adaptation_result.source_character_cards
                         duration_reasons = adaptation_result.duration_reason_codes
+                source_fountain = remove_mismatched_generated_directions(source_fountain, original, source_language)
                 if self.performance_reviewer is not None:
                     source_fountain = self.performance_reviewer.review_performance(
-                        source_fountain, analysis, source_cards=source_cards,
+                        source_fountain, analysis, source_cards=source_cards, source_language=source_language,
                         deadline=deadline, ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
                         on_progress=self._stream_reporter(task_id, "analyzing", 90),
                         preserve_existing_directions=adaptation_result is None,
@@ -861,6 +872,7 @@ class ImportService:
                     max_points=self.emotion_arc_max_points,
                     author=author,
                 )
+                structured["source_language"] = source_language
             self._ensure_not_cancelled(task_id)
             if imported.extension != ".json" and self.initialize_pronunciation_dictionary:
                 from narravant.domain.pronunciation import PronunciationDictionary
@@ -892,6 +904,7 @@ class ImportService:
                         PronunciationDictionary(),
                         processing_deadline=deadline,
                         should_cancel=dictionary_cancelled,
+                        source_language=source_language,
                         max_source_bytes=self.max_size_bytes,
                         on_progress=lambda done, total: self.tasks.publish(
                             task_id,
@@ -1062,9 +1075,8 @@ class ImportService:
         imported: ValidatedImport,
         deadline: float,
         *,
-        source_language: SourceLanguage = "und",
         generation_policy: GenerationPolicy,
-    ) -> tuple[str | AdaptationResult, str | None, str | None]:
+    ) -> tuple[str | AdaptationResult, str | None, str | None, SourceLanguage]:
         text = _required_text(imported)
         self.tasks.publish(
             task_id,
@@ -1081,6 +1093,7 @@ class ImportService:
             deadline=deadline,
         )
         self._ensure_not_cancelled(task_id)
+        source_language = classification.source_language
         title = _validated_title_page_value(text, classification.source_title)
         author = _validated_title_page_value(text, classification.source_author)
         if classification.source_type == SourceKind.SCREENPLAY:
@@ -1093,13 +1106,13 @@ class ImportService:
                     "message": "脚本を正規化しています。",
                 },
             )
-            fountain = self.analyzer.normalize_screenplay_text(
+            normalized = self.analyzer.normalize_screenplay_text(
                 text,
                 on_progress=self._stream_reporter(task_id, "writing", 20),
                 deadline=deadline,
                 source_language=source_language,
             )
-            return fountain, title, author
+            return normalized.fountain, title, author, source_language
         result = self.adapter.adapt_text(
             text,
             on_progress=self._adaptation_reporter(task_id),
@@ -1108,7 +1121,7 @@ class ImportService:
             source_language=source_language,
             generation_policy=generation_policy,
         )
-        return result, title or _prose_text_title(text), author
+        return result, title or _prose_text_title(text), author, source_language
 
     def _route_pdf_import(
         self,
@@ -1117,7 +1130,7 @@ class ImportService:
         deadline: float,
         *,
         generation_policy: GenerationPolicy,
-    ) -> str | AdaptationResult:
+    ) -> tuple[str | AdaptationResult, SourceLanguage]:
         self.tasks.publish(
             task_id,
             "progress",
@@ -1127,13 +1140,14 @@ class ImportService:
                 "message": "PDFの種別を判定しています。",
             },
         )
-        kind = self.adapter.classify_pdf(
+        classification = self.adapter.classify_pdf(
             content,
             on_progress=self._stream_reporter(task_id, "classifying", 10),
             deadline=deadline,
         )
         self._ensure_not_cancelled(task_id)
-        if kind == SourceKind.SCREENPLAY:
+        language = classification.source_language
+        if classification.source_type == SourceKind.SCREENPLAY:
             self.tasks.publish(
                 task_id,
                 "progress",
@@ -1147,14 +1161,16 @@ class ImportService:
                 content,
                 on_progress=self._stream_reporter(task_id, "writing", 20),
                 deadline=deadline,
-            )
+                source_language=language,
+            ), language
         return self.adapter.adapt_pdf(
             content,
             on_progress=self._adaptation_reporter(task_id),
             ensure_not_cancelled=lambda: self._ensure_not_cancelled(task_id),
             deadline=deadline,
+            source_language=language,
             generation_policy=generation_policy,
-        )
+        ), language
 
     def _adaptation_reporter(self, task_id: str) -> Callable[[str, int], None]:
         phase_info: dict[str, tuple[int, str]] = {
@@ -1682,6 +1698,7 @@ def draft_response(draft: ImportDraft) -> ImportDraftResponse:
         version_id=int(structured["version_id"]),
         title=str(metadata["title"]),
         source_fountain=str(structured["source_fountain"]),
+        source_language=structured.get("source_language"),
         metadata=metadata,
         scenes=[SceneSchema(**scene) for scene in structured["scenes"]],  # type: ignore[arg-type]
         analysis=AnalysisSchema(**structured["analysis"]),
@@ -1691,13 +1708,6 @@ def draft_response(draft: ImportDraft) -> ImportDraftResponse:
         pronunciation_dictionary=structured.get("pronunciation_dictionary", {}),
         generation_report=draft.generation_report,
     )
-
-
-_JAPANESE_CHAR_PATTERN = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
-
-
-def _is_japanese_content(text: str) -> bool:
-    return bool(_JAPANESE_CHAR_PATTERN.search(text))
 
 
 def compose_enriched_fountain(source_fountain: str, analysis: CanonicalAnalysis, *, author: str | None = None) -> str:

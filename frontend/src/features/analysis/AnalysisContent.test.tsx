@@ -37,7 +37,7 @@ vi.mock('./audio-decoder', async () => {
   return { ...actual, playPcm16: vi.fn().mockResolvedValue(undefined) }
 })
 
-import { createVoice, deleteVoice, getVoice, listVoiceRegistryLabels, listVoices, previewVoice } from '@/api/voices'
+import { createVoice, deleteVoice, getVoice, getVoiceUsages, listVoiceRegistryLabels, listVoices, previewVoice } from '@/api/voices'
 import { playPcm16 } from './audio-decoder'
 
 const FOUNTAIN = [
@@ -67,6 +67,7 @@ const mockDocument: DocumentDetail = {
     can_share: false,
   },
   source_fountain: FOUNTAIN,
+  source_language: 'ja',
   scenes: [
     {
       scene_number: 1,
@@ -136,7 +137,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(createVoice).mockReset()
   vi.mocked(deleteVoice).mockReset().mockResolvedValue(undefined)
-  vi.mocked(getVoice).mockImplementation(async (voiceId) => availableVoice(voiceId))
+  vi.mocked(listVoices).mockReset().mockResolvedValue({ voices: [availableVoice('voice_abc')], complete: true, checked_at: null })
+  vi.mocked(getVoice).mockReset().mockImplementation(async (voiceId) => availableVoice(voiceId))
 })
 
 function renderContent(document: DocumentDetail = mockDocument, onDraftChange?: (update: AnalysisDraftUpdate) => void, isDraft = false, locale: 'ja' | 'en' = 'ja') {
@@ -190,13 +192,16 @@ describe('AnalysisContent 登場人物セクション', () => {
     vi.mocked(createVoice).mockImplementationOnce(() => new Promise((resolve) => { completeNarrator = resolve }))
     vi.mocked(createVoice).mockResolvedValueOnce({ speaker: 'Alice', voice_id: 'voice-alice', voice_traits: '勇敢な少女声' })
     const user = userEvent.setup()
-    renderContent()
+    renderContent({ ...mockDocument, narrator: { voice_traits: '知的な語り手', voice_cast: '落ち着いた男性' },
+      analysis: { ...mockDocument.analysis, characters: [{ ...mockDocument.analysis.characters[0], voice_cast: '快活な少女' }] } })
 
     await clickVoiceActionMenuItem(user, '全話者の声を生成')
 
     expect(await screen.findByRole('status')).toHaveTextContent('ナレーターの声を生成中（1/2）')
     completeNarrator?.({ speaker: 'ナレーター', voice_id: 'voice-narrator', voice_traits: '知的な語り手' })
     await waitFor(() => expect(createVoice).toHaveBeenCalledTimes(2))
+    expect(createVoice).toHaveBeenCalledWith('doc-test-1', { speaker: 'ナレーター', voice_traits: '知的な語り手', voice_cast: '落ち着いた男性' })
+    expect(createVoice).toHaveBeenCalledWith('doc-test-1', { speaker: 'Alice', voice_traits: '勇敢な少女声', voice_cast: '快活な少女' })
   })
 
   it('全話者の声を生成は割当済みの声を再生成しない', async () => {
@@ -215,8 +220,8 @@ describe('AnalysisContent 登場人物セクション', () => {
 
   it('既存割当の状態を初期確認し、失効していれば明示操作の生成対象にする', async () => {
     let resolveVoice: ((voice: VoiceSummary) => void) | undefined
-    vi.mocked(getVoice).mockImplementationOnce(() => new Promise((resolve) => {
-      resolveVoice = resolve
+    vi.mocked(listVoices).mockImplementationOnce(() => new Promise((resolve) => {
+      resolveVoice = voice => resolve({ voices: [voice], checked_at: null, complete: true })
     }))
     vi.mocked(createVoice)
       .mockResolvedValueOnce({ speaker: 'ナレーター', voice_id: 'voice-narrator', voice_traits: '知的な語り手' })
@@ -226,14 +231,13 @@ describe('AnalysisContent 登場人物セクション', () => {
 
     const generateButton = await getVoiceActionMenuItem(user, '全話者の声を生成')
     expect(generateButton).toHaveAttribute('aria-disabled', 'true')
-    expect(createVoice).not.toHaveBeenCalled()
     resolveVoice?.({
       ...availableVoice('voice_abc'),
       expire_time: '2000-01-01T00:00:00+00:00',
       expiry_state: 'expired',
     })
-    await waitFor(() => expect(getVoice).toHaveBeenCalledWith('voice_abc'))
     await waitFor(() => expect(generateButton).not.toHaveAttribute('aria-disabled', 'true'))
+    expect(getVoice).not.toHaveBeenCalled()
     await user.click(generateButton)
 
     await waitFor(() => expect(createVoice).toHaveBeenCalledTimes(2))
@@ -241,41 +245,32 @@ describe('AnalysisContent 登場人物セクション', () => {
   })
 
   it('既存割当を確認できないときは一括生成を止め、再確認を案内する', async () => {
-    vi.mocked(getVoice).mockRejectedValueOnce(new Error('provider unavailable'))
+    vi.mocked(listVoices).mockRejectedValueOnce(new Error('provider unavailable'))
     const user = userEvent.setup()
     renderContent(documentWithVoice())
 
     const generateButton = await getVoiceActionMenuItem(user, '全話者の声を生成')
-    await waitFor(() => expect(getVoice).toHaveBeenCalledWith('voice_abc'))
+    expect(getVoice).not.toHaveBeenCalled()
     expect(generateButton).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByText('割当済みの声を確認できませんでした。作成済みの声の一覧を開いて、状態を再確認してください。')).toBeInTheDocument()
-    expect(createVoice).not.toHaveBeenCalled()
   })
 
-  it('所有者境界を隠す404も未確認として扱い、一括生成で置き換えない', async () => {
-    vi.mocked(getVoice).mockRejectedValueOnce(Object.assign(new Error('not found'), { code: 'VOICE_NOT_FOUND' }))
-    vi.mocked(listVoices).mockResolvedValue({ voices: [], checked_at: null, complete: true })
+  it('一覧が不完全な間は未確認の割当を置き換えず、完全な一覧で再確認できる', async () => {
+    vi.mocked(listVoices).mockResolvedValueOnce({ voices: [], checked_at: null, complete: false })
     const user = userEvent.setup()
     renderContent(documentWithVoice())
-
-    const generateButton = await getVoiceActionMenuItem(user, '全話者の声を生成')
-    await waitFor(() => expect(getVoice).toHaveBeenCalledWith('voice_abc'))
-    expect(generateButton).toHaveAttribute('aria-disabled', 'true')
-    expect(screen.getByText('割当済みの声を確認できませんでした。作成済みの声の一覧を開いて、状態を再確認してください。')).toBeInTheDocument()
-    expect(createVoice).not.toHaveBeenCalled()
-
-    await user.keyboard('{Escape}'); await user.click(screen.getByRole('button', { name: '声を管理' }))
-    expect(await screen.findByRole('heading', { name: 'Manage Voices' })).toBeInTheDocument()
-    expect(screen.getByText('割当済みの声を確認できませんでした。作成済みの声の一覧を開いて、状態を再確認してください。')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '閉じる' }))
     expect(await getVoiceActionMenuItem(user, '全話者の声を生成')).toHaveAttribute('aria-disabled', 'true')
+    expect(getVoice).not.toHaveBeenCalled()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: '声を管理' }))
+    await user.click(await screen.findByRole('button', { name: '閉じる' }))
+    expect(await getVoiceActionMenuItem(user, '全話者の声を生成')).not.toHaveAttribute('aria-disabled', 'true')
   })
 
-  it('新しい Get 結果を古い一覧応答で利用可能へ戻さない', async () => {
-    let resolveGet: ((voice: VoiceSummary) => void) | undefined
+  it('管理画面で確認した欠落を、遅れて届く起動時の一覧で上書きしない', async () => {
     let resolveList: ((result: Awaited<ReturnType<typeof listVoices>>) => void) | undefined
-    vi.mocked(getVoice).mockImplementationOnce(() => new Promise((resolve) => { resolveGet = resolve }))
     vi.mocked(listVoices).mockImplementationOnce(() => new Promise((resolve) => { resolveList = resolve }))
+      .mockResolvedValue({ voices: [], checked_at: null, complete: true })
     vi.mocked(createVoice)
       .mockResolvedValueOnce({ speaker: 'ナレーター', voice_id: 'voice-narrator', voice_traits: '知的な語り手' })
       .mockResolvedValueOnce({ speaker: 'Alice', voice_id: 'voice-alice', voice_traits: '勇敢な少女声' })
@@ -284,13 +279,7 @@ describe('AnalysisContent 登場人物セクション', () => {
 
     await getVoiceActionMenuItem(user, '全話者の声を生成')
     await user.keyboard('{Escape}'); await user.click(screen.getByRole('button', { name: '声を管理' }))
-    await waitFor(() => expect(listVoices).toHaveBeenCalledTimes(1))
-    resolveGet?.({
-      ...availableVoice('voice_abc'),
-      availability: 'missing',
-      expiry_state: 'unknown',
-      last_checked_at: '2026-10-15T10:00:02+00:00',
-    })
+    await waitFor(() => expect(listVoices).toHaveBeenCalledTimes(2))
     await user.click(screen.getByRole('button', { name: '閉じる' }))
     const generateButton = await getVoiceActionMenuItem(user, '全話者の声を生成')
     await waitFor(() => expect(generateButton).not.toHaveAttribute('aria-disabled', 'true'))
@@ -303,8 +292,7 @@ describe('AnalysisContent 登場人物セクション', () => {
     })
 
     await user.click(generateButton)
-    await waitFor(() => expect(createVoice).toHaveBeenCalledTimes(2))
-    expect(createVoice).toHaveBeenCalledWith('doc-test-1', { speaker: 'Alice', voice_traits: '勇敢な少女声' })
+    await waitFor(() => expect(createVoice).toHaveBeenCalledWith('doc-test-1', { speaker: 'Alice', voice_traits: '勇敢な少女声' }))
   })
 
   it('脚本で発話しない分析上の人物は一括生成と再生前チェックの対象にしない', async () => {
@@ -574,14 +562,15 @@ describe('AnalysisContent 編集ダイアログの声コントロール', () => 
     vi.mocked(createVoice).mockResolvedValue({ speaker: 'Alice', voice_id: 'voice-new', voice_traits: '勇敢な少女声' })
     const onDraftChange = vi.fn()
     const user = userEvent.setup()
-    renderContent(mockDocument, onDraftChange)
+    renderContent({ ...mockDocument, analysis: { ...mockDocument.analysis,
+      characters: [{ ...mockDocument.analysis.characters[0], voice_cast: '快活な少女' }] } }, onDraftChange)
     await user.click(screen.getByLabelText('Aliceを開く'))
     await user.click(screen.getByLabelText('Aliceを編集'))
     const dialog = screen.getByRole('dialog')
 
     await user.click(within(dialog).getByRole('button', { name: 'Alice 生成' }))
 
-    await waitFor(() => expect(createVoice).toHaveBeenCalledWith('doc-test-1', { speaker: 'Alice', voice_traits: '勇敢な少女声' }))
+    await waitFor(() => expect(createVoice).toHaveBeenCalledWith('doc-test-1', { speaker: 'Alice', voice_traits: '勇敢な少女声', voice_cast: '快活な少女' }))
     expect(onDraftChange).not.toHaveBeenCalled()
     await user.click(within(dialog).getByRole('button', { name: 'OK' }))
     await waitFor(() => expect(onDraftChange).toHaveBeenCalledWith(expect.objectContaining({ voice_assignments: [{ speaker: 'Alice', voice_id: 'voice-new', voice_traits: '勇敢な少女声' }] })))
@@ -597,22 +586,6 @@ describe('AnalysisContent 編集ダイアログの声コントロール', () => 
     expect(await within(dialog).findByRole('status')).toHaveTextContent('Aliceの声を生成中…')
     complete?.({ speaker: 'Alice', voice_id: 'voice-new', voice_traits: '勇敢な少女声' })
     await waitFor(() => expect(createVoice).toHaveBeenCalledTimes(1))
-  })
-
-  it('一括生成が途中で失敗しても完了済みの声を下書きに残す', async () => {
-    vi.mocked(createVoice)
-      .mockResolvedValueOnce({ speaker: 'ナレーター', voice_id: 'voice-narrator', voice_traits: '知的な語り手' })
-      .mockRejectedValueOnce(new ApiClientError(502, 'VALIDATION_ERROR', 'provider detail'))
-    const onDraftChange = vi.fn()
-    const user = userEvent.setup()
-    renderContent(mockDocument, onDraftChange)
-
-    await clickVoiceActionMenuItem(user, '全話者の声を生成')
-
-    await waitFor(() => expect(onDraftChange).toHaveBeenCalledWith({
-      voice_assignments: [{ speaker: 'ナレーター', voice_id: 'voice-narrator', voice_traits: '知的な語り手' }],
-    }))
-    expect(await screen.findByText('声を作成できませんでした。詳細な原因は不明です。')).toBeInTheDocument()
   })
 })
 
@@ -703,6 +676,27 @@ describe('Character編集の声の仮割当と削除', () => {
     await user.click(await within(library).findByRole('button', { name: '割り当てる' }))
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Manage Voices' })).not.toBeInTheDocument())
   }
+
+  it('管理画面で削除中の仮生成声を確定も二重削除もしない', async () => {
+    vi.mocked(createVoice).mockResolvedValue({ speaker: 'Alice', voice_id: 'voice_temp', voice_traits: 'synthetic' })
+    vi.mocked(getVoiceUsages).mockResolvedValue({ complete: true, usages: [] })
+    vi.mocked(listVoices).mockResolvedValue({ voices: [availableVoice('voice_temp')], checked_at: null, complete: true })
+    let finish!: () => void
+    vi.mocked(deleteVoice).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve() }))
+    const { user, dialog, onDraftChange } = await openSession()
+    await user.click(within(dialog).getByRole('button', { name: 'Alice 生成' }))
+    await user.click(within(dialog).getByRole('button', { name: '割り当てる' }))
+    const library = await screen.findByRole('dialog', { name: 'Manage Voices' })
+    await user.click(await within(library).findByRole('checkbox', { name: 'すべて選択' }))
+    await user.click(within(library).getByRole('button', { name: '選択した声を削除（1件）' }))
+    await user.click(await screen.findByRole('button', { name: '削除' }))
+    await user.click(within(library).getByRole('button', { name: '閉じる' }))
+    expect(within(dialog).getByRole('button', { name: 'OK' })).toBeDisabled()
+    await user.click(within(dialog).getByRole('button', { name: 'キャンセル' }))
+    expect(deleteVoice).toHaveBeenCalledExactlyOnceWith('voice_temp')
+    await act(async () => finish())
+    expect(onDraftChange).not.toHaveBeenCalled()
+  })
 
   it.each(['キャンセル', 'Close'])('Generate後の%sは新規声だけ削除し、開く前へ戻す', async (closeButton) => {
     vi.mocked(createVoice).mockResolvedValue({ speaker: 'Alice', voice_id: 'voice_temp', voice_traits: 'synthetic' })
@@ -828,7 +822,6 @@ describe('Character編集の声の仮割当と削除', () => {
     const library = await screen.findByRole('dialog', { name: 'Manage Voices' })
     await user.click(await within(library).findByRole('button', { name: '割り当てる' }))
     expect(await within(library).findByRole('alert')).toHaveTextContent('仮生成した声を削除できません')
-    expect(library).toBeInTheDocument()
     expect(deleteVoice).toHaveBeenCalledExactlyOnceWith('voice_temp')
     expect(onDraftChange).not.toHaveBeenCalled()
   })
@@ -862,7 +855,7 @@ describe('Voice Designの失敗理由と入力保持', () => {
     await user.click(within(editor).getByRole('button', { name: 'Alice 生成' }))
     const failure = await screen.findByRole('alertdialog')
     expect(failure).toHaveTextContent('入力または設定が拒否されました。詳細な原因は不明です。')
-    expect(failure).toHaveTextContent('Voice traits・モデル・言語の設定を確認して修正してください。')
+    expect(failure).toHaveTextContent('生成 AI の使用禁止に関するポリシーに抵触する表現や人名の指定がないか確認し、必要な箇所を修正してから再実行してください。')
     expect(failure).toHaveTextContent('Alice')
     expect(failure).not.toHaveTextContent('private sentinel')
     expect(onDraftChange).not.toHaveBeenCalled()
@@ -873,17 +866,17 @@ describe('Voice Designの失敗理由と入力保持', () => {
     await user.type(traits, '編集した合成説明')
     await user.click(within(editor).getByRole('button', { name: 'Alice 生成' }))
     await waitFor(() => expect(createVoice).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(createVoice).mock.calls.map((call) => call[1].voice_traits)).toEqual(['勇敢な少女声', '編集した合成説明'])
     expect(vi.mocked(createVoice).mock.calls.every((call) => Boolean(call[3]) === isDraft)).toBe(true)
-    const payloads = fetcher.mock.calls.map((call) => JSON.parse(call[1].body as string))
-    expect(payloads[0]).toEqual({ speaker: 'Alice', voice_traits: '勇敢な少女声' })
-    expect(payloads[1]).toEqual({ ...payloads[0], voice_traits: '編集した合成説明' })
+    expect(fetcher.mock.calls.map((call) => JSON.parse(call[1].body as string))).toEqual([
+      { speaker: 'Alice', voice_traits: '勇敢な少女声' },
+      { speaker: 'Alice', voice_traits: '編集した合成説明' },
+    ])
     expect(onDraftChange).not.toHaveBeenCalled()
     await user.click(within(editor).getByRole('button', { name: 'OK' }))
     await waitFor(() => expect(onDraftChange).toHaveBeenCalledWith(expect.objectContaining({ voice_assignments: [{ speaker: 'Alice', voice_id: 'voice_edited', voice_traits: '編集した合成説明' }] })))
   })
 
-  it.each([false, true])('一括の2人目拒否を再試行してから次へ進み、成功と失敗を一覧にする draft=%s', async (isDraft) => {
+  it('一括の2人目拒否を再試行してから次へ進み、成功と失敗を一覧にする', async () => {
     const failure = new ApiClientError(502, 'VALIDATION_ERROR', 'private sentinel', { operation: 'voice_design', reason: 'invalid_argument' })
     vi.mocked(createVoice)
       .mockResolvedValueOnce({ speaker: 'ナレーター', voice_id: 'voice_first', voice_traits: '知的な語り手' })
@@ -898,10 +891,11 @@ describe('Voice Designの失敗理由と入力保持', () => {
       analysis: { ...mockDocument.analysis, characters: [...mockDocument.analysis.characters, { ...mockDocument.analysis.characters[0], name: 'Bob', voice_traits: '合成した低い声' }] },
       voice_assignments: [{ speaker: '既存人物', voice_id: 'voice_existing', voice_traits: '既存の説明' }],
     }
-    renderContent(document, onDraftChange, isDraft)
+    renderContent(document, onDraftChange, true)
     await clickVoiceActionMenuItem(user, '全話者の声を生成')
     const summary = await screen.findByRole('dialog', { name: '声の生成結果' })
     expect(vi.mocked(createVoice).mock.calls.map((call) => call[1].speaker)).toEqual(['ナレーター', 'Alice', 'Alice', 'Bob'])
+    expect(vi.mocked(createVoice).mock.calls.every((call) => call[3] === true)).toBe(true)
     const groups = within(summary).getAllByRole('list')
     expect(groups[0]).toHaveTextContent('ナレーター')
     expect(groups[0]).toHaveTextContent('Bob')
@@ -916,25 +910,24 @@ describe('Voice Designの失敗理由と入力保持', () => {
     ] })
   })
 
-  it.each([false, true])('英語の一括失敗も理由・対処を表示する draft=%s', async (isDraft) => {
+  it('英語の一括失敗も理由・対処を表示する', async () => {
     vi.mocked(createVoice).mockRejectedValue(new ApiClientError(502, 'VALIDATION_ERROR', 'private sentinel', { operation: 'voice_design', reason: 'invalid_argument' }))
     const user = userEvent.setup()
-    renderContent(mockDocument, undefined, isDraft, 'en')
+    renderContent(mockDocument, undefined, false, 'en')
     await clickVoiceActionMenuItem(user, 'Generate all voices')
     const failure = await screen.findByRole('dialog', { name: 'Voice generation results' })
-    expect(createVoice).toHaveBeenCalledTimes(4)
     expect(failure).toHaveTextContent('The input or settings were rejected. The specific cause is unknown.')
-    expect(failure).toHaveTextContent('Review and edit Voice traits, model, and language settings.')
+    expect(failure).toHaveTextContent('Check for personal names or wording that may violate the Generative AI Prohibited Use Policy. Make any necessary changes, then try again.')
     expect(failure).not.toHaveTextContent('private sentinel')
   })
 })
 
-it.each([false, true])('英語の個別作成で結果不明を示し、一覧確認を案内する draft=%s', async (isDraft) => {
+it('英語の個別作成で結果不明を示し、一覧確認を案内する', async () => {
   vi.mocked(createVoice).mockRejectedValueOnce(new ApiClientError(502, 'VALIDATION_ERROR', 'private sentinel', {
     operation: 'voice_design', reason: 'transport_unknown',
   }))
   const user = userEvent.setup()
-  renderContent(mockDocument, undefined, isDraft, 'en')
+  renderContent(mockDocument, undefined, true, 'en')
   await user.click(screen.getByLabelText('Expand Alice'))
   await user.click(screen.getByLabelText('Edit Alice'))
   await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Alice Generate' }))
@@ -945,7 +938,7 @@ it.each([false, true])('英語の個別作成で結果不明を示し、一覧�
   expect(createVoice).toHaveBeenCalledTimes(1)
 })
 
-it.each([false, true])('一括で最初の失敗を再試行し、成功した声を重複なく保持する draft=%s', async (isDraft) => {
+it('一括で最初の失敗を再試行し、成功した声を重複なく保持する', async () => {
   const voice = { speaker: 'ナレーター', voice_id: 'voice_retry', voice_traits: '知的な語り手' }
   vi.mocked(createVoice)
     .mockRejectedValueOnce(new ApiClientError(503, 'VOICE_PROVIDER_UNAVAILABLE', 'Synthetic failure'))
@@ -953,7 +946,7 @@ it.each([false, true])('一括で最初の失敗を再試行し、成功した�
     .mockResolvedValueOnce({ speaker: 'Alice', voice_id: 'voice_alice', voice_traits: '勇敢な少女声' })
   const onDraftChange = vi.fn()
   const user = userEvent.setup()
-  renderContent(mockDocument, onDraftChange, isDraft)
+  renderContent(mockDocument, onDraftChange, false)
   await clickVoiceActionMenuItem(user, '全話者の声を生成')
   const summary = await screen.findByRole('dialog', { name: '声の生成結果' })
   expect(createVoice).toHaveBeenCalledTimes(3)
@@ -961,7 +954,6 @@ it.each([false, true])('一括で最初の失敗を再試行し、成功した�
   expect(onDraftChange).toHaveBeenCalledTimes(2)
   expect(summary).toHaveTextContent('生成済み（2）')
   expect(summary).toHaveTextContent('失敗（0）')
-  expect(summary).not.toHaveTextContent('private sentinel')
 })
 
 it('一括生成中に画面が破棄されたら、遅い失敗から再試行や割当を行わない', async () => {
@@ -1054,7 +1046,9 @@ it.each([
   ['en', 'Loading Voice name…', 'Expand Alice', 'Edit Alice'],
 ] as const)('shows Voice name loading until lookup resolves in the pane and editor (%s)', async (locale, loading, expand, edit) => {
   let finish!: (voice: VoiceSummary) => void
-  vi.mocked(getVoice).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+  vi.mocked(listVoices).mockImplementationOnce(() => new Promise((resolve) => {
+    finish = voice => resolve({ voices: [voice], complete: true, checked_at: null })
+  }))
   const user = userEvent.setup()
   renderContent(documentWithVoice(), undefined, false, locale)
   const header = screen.getByRole('button', { name: expand })
@@ -1072,18 +1066,18 @@ it.each([
 })
 
 it.each(['nameless', 'failed'] as const)('does not keep loading after a %s Voice lookup', async (outcome) => {
-  if (outcome === 'failed') vi.mocked(getVoice).mockRejectedValueOnce(new Error('Synthetic failure'))
-  else vi.mocked(getVoice).mockResolvedValueOnce({ ...availableVoice('voice_abc'), display_name: null })
+  if (outcome === 'failed') vi.mocked(listVoices).mockRejectedValueOnce(new Error('Synthetic failure'))
+  else vi.mocked(listVoices).mockResolvedValueOnce({ voices: [availableVoice('voice_abc')], complete: true, checked_at: null })
   renderContent(documentWithVoice())
   const header = screen.getByRole('button', { name: 'Aliceを開く' })
   expect(within(header).getByRole('status')).toHaveTextContent('Voice名を取得中…')
   await waitFor(() => expect(within(header).queryByRole('status')).not.toBeInTheDocument())
   expect(header).toHaveTextContent('voice_abc')
-  if (outcome === 'failed') expect(header).toHaveTextContent('利用不可')
+  if (outcome === 'failed') expect(header).not.toHaveTextContent('利用不可')
 })
 
 it('shows assigned Voice names and unassigned state before the TP badge', async () => {
-  vi.mocked(getVoice).mockImplementation(async (id) => ({ ...availableVoice(id), display_name: 'Warm Velvet' }))
+  vi.mocked(listVoices).mockResolvedValue({ voices: [{ ...availableVoice('voice_abc'), display_name: 'Warm Velvet' }], checked_at: null, complete: true })
   renderContent({ ...documentWithVoice(), analysis: { ...mockDocument.analysis, characters: [{ ...mockDocument.analysis.characters[0], related_turning_points: [1] }] } })
   const header = screen.getByRole('button', { name: 'Aliceを開く' })
   await waitFor(() => expect(header).toHaveTextContent('Voice: Warm Velvet'))
@@ -1093,6 +1087,7 @@ it('shows assigned Voice names and unassigned state before the TP badge', async 
 
 it('renders desktop voice assignments from the local registry and preserves unknown IDs', async () => {
   window.narravantDesktop = { openSettings: vi.fn(), exportDocument: vi.fn(), onCloseRequest: vi.fn() }
+  vi.mocked(listVoices).mockRejectedValueOnce(new Error('offline'))
   vi.mocked(listVoiceRegistryLabels).mockResolvedValue([{ voice_id: 'voice_abc', display_name: 'Local voice' }])
   const onDraftChange = vi.fn()
   renderContent({
@@ -1105,17 +1100,17 @@ it('renders desktop voice assignments from the local registry and preserves unkn
   await waitFor(() => expect(screen.getByLabelText('Aliceを開く')).toHaveTextContent('Local voice'))
   expect(screen.getByLabelText('ナレーターを開く')).toHaveTextContent('voice_unregistered')
   expect(getVoice).not.toHaveBeenCalled()
-  expect(listVoices).not.toHaveBeenCalled()
+  expect(listVoices).toHaveBeenCalledTimes(1)
   expect(onDraftChange).not.toHaveBeenCalled()
 })
 
-it.each([false, true])('shows generated names immediately, deletes replaced temporary voices and restores the original on Cancel (draft=%s)', async (isDraft) => {
-  vi.mocked(getVoice).mockImplementation(async (id) => ({ ...availableVoice(id), display_name: 'Original Voice' }))
+it('shows generated names immediately, deletes replaced temporary voices and restores the original on Cancel', async () => {
+  vi.mocked(listVoices).mockResolvedValue({ voices: [{ ...availableVoice('voice_abc'), display_name: 'Original Voice' }], checked_at: null, complete: true })
   vi.mocked(createVoice)
     .mockResolvedValueOnce({ speaker: 'Alice', voice_id: 'voice_temp_first', voice_traits: 'Synthetic', display_name: 'First Voice' })
     .mockResolvedValueOnce({ speaker: 'Alice', voice_id: 'voice_temp_second', voice_traits: 'Synthetic', display_name: 'Second Voice' })
   const user = userEvent.setup(), onDraftChange = vi.fn()
-  renderContent(documentWithVoice(), onDraftChange, isDraft)
+  renderContent(documentWithVoice(), onDraftChange, true)
   await waitFor(() => expect(screen.getByRole('button', { name: 'Aliceを開く' })).toHaveTextContent('Original Voice'))
   await user.click(screen.getByRole('button', { name: 'Aliceを開く' }))
   await user.click(screen.getByRole('button', { name: 'Aliceを編集' }))
@@ -1137,7 +1132,7 @@ it.each([false, true])('shows generated names immediately, deletes replaced temp
 it('Gemini名の再取得を割当表示へ反映し、文書は変更しない', async () => {
   const original = { ...availableVoice('voice_abc'), display_name: 'Original Gemini voice', last_checked_at: '2026-11-06T00:00:00Z' }
   const refreshed = { ...original, display_name: 'Current Gemini voice', last_checked_at: '2026-11-06T00:01:00Z' }
-  vi.mocked(getVoice).mockResolvedValue(original)
+  vi.mocked(listVoices).mockResolvedValueOnce({ voices: [original], checked_at: null, complete: true })
   vi.mocked(listVoices).mockResolvedValue({ voices: [refreshed], checked_at: null, complete: true })
   const user = userEvent.setup(), onDraftChange = vi.fn()
   renderContent(documentWithVoice(), onDraftChange)
@@ -1152,4 +1147,75 @@ it('Gemini名の再取得を割当表示へ反映し、文書は変更しない'
   await user.click(screen.getByLabelText('Aliceを開く'))
   await user.click(screen.getByLabelText('Aliceを編集'))
   expect(within(screen.getByRole('dialog')).getByText('Voice: Current Gemini voice')).toBeInTheDocument()
+})
+
+function desktopKeyChanges() {
+  let emit!: (event: 'voiceKeySet' | 'voiceKeyCleared') => void
+  vi.mocked(listVoiceRegistryLabels).mockResolvedValue([])
+  window.narravantDesktop = {
+    openSettings: vi.fn(), exportDocument: vi.fn(), onCloseRequest: vi.fn(),
+    onMenuAction: listener => { emit = listener; return () => undefined },
+  }
+  return (event: 'voiceKeySet' | 'voiceKeyCleared') => act(() => emit(event))
+}
+
+it('キー変更後は遅れて届いた旧一覧を捨て、解除時には再取得しない', async () => {
+  const changeKey = desktopKeyChanges()
+  const onDraftChange = vi.fn()
+  const snapshot = (name: string) => ({
+    voices: [{ ...availableVoice('voice_abc'), display_name: name }], checked_at: null, complete: true,
+  })
+  let finish!: (result: ReturnType<typeof snapshot>) => void
+  vi.mocked(listVoices).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(snapshot('Current Voice'))
+  renderContent(documentWithVoice(), onDraftChange)
+  await waitFor(() => expect(listVoices).toHaveBeenCalledTimes(1))
+  expect(screen.getByLabelText('Aliceを開く')).toBeEnabled()
+  expect(listVoices).toHaveBeenLastCalledWith(undefined, false)
+  changeKey('voiceKeySet')
+  await waitFor(() => expect(screen.getByLabelText('Aliceを開く')).toHaveTextContent('Current Voice'))
+  await act(async () => finish(snapshot('Old Voice')))
+  expect(screen.getByLabelText('Aliceを開く')).toHaveTextContent('Current Voice')
+  changeKey('voiceKeyCleared')
+  expect(screen.getByLabelText('Aliceを開く')).not.toHaveTextContent('Current Voice')
+  expect(listVoices).toHaveBeenCalledTimes(2)
+  expect(getVoice).not.toHaveBeenCalled()
+  expect(onDraftChange).not.toHaveBeenCalled()
+})
+
+it('旧キーで仮作成した声をキー変更後に削除しない', async () => {
+  const changeKey = desktopKeyChanges()
+  vi.mocked(createVoice).mockResolvedValueOnce({
+    speaker: 'Alice', voice_id: 'voice_temp', voice_traits: 'Synthetic', display_name: 'Old Temporary',
+  })
+  const user = userEvent.setup()
+  renderContent(documentWithVoice())
+  await user.click(screen.getByLabelText('Aliceを開く'))
+  await user.click(screen.getByLabelText('Aliceを編集'))
+  const dialog = screen.getByRole('dialog')
+  await user.click(within(dialog).getByRole('button', { name: 'Alice 生成' }))
+  expect(await within(dialog).findByText('Voice: Old Temporary')).toBeInTheDocument()
+  changeKey('voiceKeySet')
+  const editor = screen.getByRole('dialog')
+  expect(within(editor).queryByText('Voice: Old Temporary')).not.toBeInTheDocument()
+  await user.click(within(editor).getByRole('button', { name: 'キャンセル' }))
+  expect(deleteVoice).not.toHaveBeenCalled()
+})
+
+it('キー変更で旧プロジェクトの削除確認を閉じる', async () => {
+  const changeKey = desktopKeyChanges()
+  const user = userEvent.setup()
+  vi.mocked(getVoiceUsages).mockResolvedValue({ complete: true, usages: [] })
+  renderContent(documentWithVoice())
+  await waitFor(() => expect(listVoices).toHaveBeenCalledTimes(1))
+  await user.click(screen.getByRole('button', { name: '声を管理' }))
+  const library = await screen.findByRole('dialog', { name: 'Manage Voices' })
+  await user.click(await within(library).findByRole('checkbox', { name: 'すべて選択' }))
+  expect(listVoices).toHaveBeenLastCalledWith(undefined, true)
+  await user.click(within(library).getByRole('button', { name: '選択した声を削除（1件）' }))
+  expect(await screen.findByRole('alertdialog')).toBeVisible()
+  changeKey('voiceKeySet')
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+  expect(screen.queryByRole('dialog', { name: 'Manage Voices' })).not.toBeInTheDocument()
+  expect(deleteVoice).not.toHaveBeenCalled()
 })

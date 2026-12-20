@@ -54,29 +54,13 @@ def dummy_settings():
     )
 
 
-def test_analyzer_uses_configured_model_and_api_key(dummy_settings) -> None:
-    analyzer = VertexDocumentAnalyzer(dummy_settings)
-    assert analyzer.model == "gemini-3.8-flash"
-    assert analyzer.api_key == "synthetic-test-api-key-12345"
-
-
-def test_analyzer_uses_resolved_timeouts_without_replacing_processing_deadline(dummy_settings) -> None:
-    dummy_settings.gemini_model = "gemini-4-argon"
-    dummy_settings.gemini_connection_timeout_seconds = 1301
-    dummy_settings.gemini_chunk_timeout_seconds = 1302
-    analyzer = VertexDocumentAnalyzer(dummy_settings)
-    assert analyzer.connection_timeout_seconds == 1301
-    assert analyzer.chunk_timeout_seconds == 1302
-    assert analyzer.processing_timeout_seconds == 60
-
-
 @pytest.mark.parametrize("threshold", ["BLOCK_NONE", "BLOCK_ONLY_HIGH"])
 def test_analyzer_passes_model_to_client_stream(dummy_settings, threshold) -> None:
     dummy_settings.gemini_safety_threshold = threshold
     analyzer = VertexDocumentAnalyzer(dummy_settings)
 
     class DummyChunk:
-        text = "# TYPE: SCREENPLAY\nINT. ROOM - DAY #1#\n\n=== NARRAVANT FOUNTAIN COMPLETE ==="
+        text = '{"fountain_body":"@MAYA\\nWe are leaving."}'
 
     class DummyClient:
         def __init__(self):
@@ -103,8 +87,6 @@ def test_analyzer_passes_model_to_client_stream(dummy_settings, threshold) -> No
     analyzer._finish_reasons = lambda _: ("STOP",)
     analyzer._token_counts = lambda _: (10, 5, 0, 15)
 
-    result = analyzer.convert_text_to_fountain("INT. ROOM - DAY", lambda x: None)
-    assert "INT. ROOM - DAY #1#" in result
     from narravant.services.narrative_adaptation import PlannedScene, SceneContext
 
     plan = PlannedScene(
@@ -113,7 +95,6 @@ def test_analyzer_passes_model_to_client_stream(dummy_settings, threshold) -> No
         characters=["MAYA"], causal_notes="Synthetic cause",
     )
     context = SceneContext(scene_number=1, source_unit_ids=("su_test",), retained_events=(), source_material=())
-    DummyChunk.text = '{"fountain_body":"@MAYA\\nWe are leaving."}'
     assert "INT. ROOM - DAY #1#" in analyzer.write_scene(plan, context)
     assert dummy_client.last_kwargs["model"] == "gemini-3.8-flash"
     assert dummy_client.last_kwargs["config"]["response_mime_type"] == "application/json"
@@ -153,7 +134,7 @@ def test_auth_rejection_fails_immediately_without_leaking_key(dummy_settings, ca
 
     caplog.set_level(logging.DEBUG)
     with pytest.raises(APIError) as caught:
-        analyzer.convert_text_to_fountain("INT. SECRET MANUSCRIPT - DAY", lambda x: None)
+        analyzer.normalize_screenplay_text("INT. SECRET MANUSCRIPT - DAY", lambda x: None)
 
     assert caught.value.code == 403
     # Check that the secret api key and manuscript content are not logged by our code

@@ -1,3 +1,4 @@
+import type { Character } from './contracts'
 import { ApiClientError, apiErrorFromPayload, apiRequest, apiRequestWithResponse } from './client'
 import {
   CreateDocumentVoiceApiV1DocumentsDocumentIdVoicesPostResponse,
@@ -20,6 +21,7 @@ export const VOICE_LIMIT_EXCEEDED = 'VOICE_LIMIT_EXCEEDED'
 export const VOICE_PROVIDER_UNAVAILABLE = 'VOICE_PROVIDER_UNAVAILABLE'
 
 export interface CreateVoiceInput {
+  voice_cast?: Character['voice_cast']
   speaker: string
   voice_traits: string
   language_code?: string
@@ -64,6 +66,7 @@ export async function createVoice(
         body: JSON.stringify({
           speaker: input.speaker,
           voice_traits: input.voice_traits,
+          voice_cast: input.voice_cast,
           language_code: input.language_code,
           display_name: input.display_name,
         }),
@@ -84,8 +87,8 @@ export async function createVoice(
   }
 }
 
-export function listVoices(fetcher?: typeof fetch): Promise<VoiceList> {
-  return apiRequest('/api/v1/voices', ListStoredVoicesApiV1VoicesGetResponse, { fetcher })
+export function listVoices(fetcher?: typeof fetch, includeUsage = true): Promise<VoiceList> {
+  return apiRequest(includeUsage ? '/api/v1/voices' : '/api/v1/voices?include_usage=false', ListStoredVoicesApiV1VoicesGetResponse, { fetcher })
 }
 
 export function listVoiceRegistryLabels(signal?: AbortSignal) {

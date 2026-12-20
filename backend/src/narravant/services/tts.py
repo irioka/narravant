@@ -108,7 +108,7 @@ def _normalize_tts_voice_id(voice_id: str) -> str:
 
 
 def build_tts_request(
-    segment: SpeechSegment, model: str, language_code: str, *, safety_threshold: str = DEFAULT_SAFETY_THRESHOLD
+    segment: SpeechSegment, model: str, language_code: str | None, *, safety_threshold: str = DEFAULT_SAFETY_THRESHOLD
 ) -> dict[str, Any]:
     """Build the REST body for one supported Gemini sentence segment."""
     if segment.listener is not None:
@@ -119,6 +119,9 @@ def build_tts_request(
         part["speechMetadata"] = {"style": segment.style}
     voice_configuration: dict[str, Any] = {"voiceConfig": {"voice": _normalize_tts_voice_id(segment.primary.voice_id)}}
 
+    if code := segment.language_code or language_code:
+        voice_configuration["languageCode"] = code
+
     # The selected model is carried by the REST endpoint path, not this JSON body.
     _ = model
     return {
@@ -126,7 +129,7 @@ def build_tts_request(
         "safetySettings": gemini_safety_settings(safety_threshold),
         "generationConfig": {
             "responseModalities": ["AUDIO"],
-            "speechConfig": {**voice_configuration, "languageCode": segment.language_code or language_code},
+            "speechConfig": voice_configuration,
         },
     }
 
@@ -138,7 +141,7 @@ class GeminiTtsClient:
         self,
         api_key: str,
         default_model: str = "gemini-3.8-flash-tts",
-        language_code: str = "ja",
+        language_code: str | None = None,
         timeout_seconds: float = 120.0,
         max_attempts: int = 3,
         retry_backoff_seconds: float = 1.0,

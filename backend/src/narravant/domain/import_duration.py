@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+from narravant.core.content_language import SourceLanguage
+
 MIN_DURATION_MINUTES = 1
 MAX_DURATION_MINUTES = 1440
 MAX_GENERATION_INSTRUCTIONS_CHARACTERS = 4000
@@ -56,6 +58,7 @@ class GenerationPolicy:
 class GenerationOptions:
     policy: GenerationPolicy
     source_title: str | None = field(default=None, repr=False)
+    source_language: SourceLanguage | None = None
 
 
 @dataclass(frozen=True)

@@ -3,16 +3,16 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { TaskProgressDialog, type TaskProgressState } from './TaskProgressDialog'
 
-const activeImport: TaskProgressState = {
+const activeReanalysis: TaskProgressState = {
   taskId: 'task-1',
-  operation: 'import',
+  operation: 'reanalyze',
   phase: 'analyzing',
   percentage: 42,
   startedAt: new Date('2026-09-16T00:00:00Z').getTime(),
   receivedCharacters: 12_345,
 }
 
-function renderDialog(task: TaskProgressState | undefined = activeImport) {
+function renderDialog(task: TaskProgressState | undefined = activeReanalysis) {
   const onCancel = vi.fn()
   const onDismiss = vi.fn()
   const view = render(
@@ -27,9 +27,9 @@ function renderDialog(task: TaskProgressState | undefined = activeImport) {
 }
 
 describe('TaskProgressDialog', () => {
-  it('renders Import and reanalysis with one English progress row and no remaining time', () => {
+  it('renders reanalysis with one English progress row and no remaining time', () => {
     renderDialog()
-    expect(screen.getByRole('heading', { name: 'Importing and analyzing' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Reanalyzing Emotional Arc' })).toBeInTheDocument()
     const phase = screen.getByText('Analyzing structure and emotional arc…')
     expect(within(phase.parentElement!).getByText('42%')).toBeInTheDocument()
     expect(screen.getByText('Start time')).toBeInTheDocument()
@@ -40,8 +40,7 @@ describe('TaskProgressDialog', () => {
     expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument()
 
     cleanup()
-    renderDialog({ ...activeImport, operation: 'reanalyze', phase: 'queued' })
-    expect(screen.getByRole('heading', { name: 'Reanalyzing Emotional Arc' })).toBeInTheDocument()
+    renderDialog({ ...activeReanalysis, phase: 'queued' })
     expect(screen.getByText('Queued')).toBeInTheDocument()
   })
 
@@ -52,18 +51,18 @@ describe('TaskProgressDialog', () => {
     expect(onCancel).toHaveBeenCalledTimes(1)
 
     cleanup()
-    renderDialog({ ...activeImport, cancelRequestPending: true })
+    renderDialog({ ...activeReanalysis, cancelRequestPending: true })
     expect(screen.getByRole('button', { name: 'Cancelling…' })).toBeDisabled()
 
     cleanup()
-    renderDialog({ ...activeImport, phase: 'cancelling', cancelRequestPending: false })
+    renderDialog({ ...activeReanalysis, phase: 'cancelling', cancelRequestPending: false })
     expect(screen.getByRole('button', { name: 'Cancelling…' })).toBeDisabled()
   })
 
   it('renders completed and cancelled as dismissible states and hides error progress', async () => {
     const user = userEvent.setup()
     const completed = renderDialog({
-      ...activeImport,
+      ...activeReanalysis,
       phase: 'completed',
       percentage: 100,
       terminal: 'completed',
@@ -74,7 +73,7 @@ describe('TaskProgressDialog', () => {
 
     cleanup()
     const cancelled = renderDialog({
-      ...activeImport,
+      ...activeReanalysis,
       phase: 'cancelled',
       terminal: 'cancelled',
     })
@@ -83,7 +82,7 @@ describe('TaskProgressDialog', () => {
     expect(cancelled.onDismiss).toHaveBeenCalledTimes(1)
 
     cleanup()
-    renderDialog({ ...activeImport, terminal: 'error' })
+    renderDialog({ ...activeReanalysis, terminal: 'error' })
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 })

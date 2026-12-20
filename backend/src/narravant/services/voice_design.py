@@ -18,6 +18,7 @@ from google.genai._gaos import errors as gaos_errors
 from google.genai._gaos.lib import compat_errors
 
 from narravant.core.settings import Settings
+from narravant.domain.voice_cast import VoiceGender
 from narravant.services.gemini_access import rejected_gemini_key
 from narravant.services.voice_design_errors import (
     VoiceDesignFailureReason,
@@ -82,6 +83,7 @@ class VoiceDesignClient(Protocol):
         voice_traits: str,
         language_code: str = "ja-JP",
         display_name: str | None = None,
+        gender: VoiceGender | None = None,
     ) -> ProviderVoice:
         """Create a prompted voice and return provider metadata."""
         ...
@@ -198,7 +200,7 @@ class _VoicesHttpClient(_ORIGINAL_HTTPX_ASYNC_CLIENT):
             payload = json.loads(request.content.decode("utf-8")) if request.content else None
             response = await target.post(url, headers=headers, json=payload)
         elif method == "GET":
-            params: dict[str, str] | None = dict(request.url.params) if request.url.params else None
+            params = request.url.params if request.url.params else None
             response = await target.get(url, headers=headers, params=params)
         elif method == "DELETE":
             response = await target.delete(url, headers=headers)
@@ -333,17 +335,18 @@ class GeminiVoiceDesignClient:
         voice_traits: str,
         language_code: str = "ja-JP",
         display_name: str | None = None,
+        gender: VoiceGender | None = None,
     ) -> ProviderVoice:
         if not self._api_key:
             raise VoiceDesignError("GEMINI_API_KEY is not configured", reason="configuration", attempt=0)
 
-        # Voice Design (prompted): store must be true. The display name labels
-        # the voice by document and speaker; voice_traits stays a separate prompt.
+        # Keep the optional gender hint separate from both the label and the acoustic prompt.
         payload: dict[str, Any] = _voice_design_payload(
             voice_traits,
             model=self._tts_model,
             language_code=language_code,
             display_name=display_name,
+            gender=gender,
         )
 
         attempt_count = 1
@@ -495,7 +498,8 @@ class GeminiVoiceDesignClient:
     async def list_voices(self, page_token: str | None = None) -> VoicePage:
         data = await self._call_read(
             lambda voices_client: voices_client.list(
-                page_size=100,
+                page_size=200,
+                type_=["prompted", "replicated"],
                 page_token=page_token,
                 api_version="v1beta",
             )
@@ -520,7 +524,9 @@ class GeminiVoiceDesignClient:
             voices.append(_provider_voice_from_payload(item, default_type="prompted"))
 
         raw_token = data.get("nextPageToken", data.get("next_page_token"))
-        next_page_token = raw_token if isinstance(raw_token, str) and raw_token else None
+        if raw_token is not None and not isinstance(raw_token, str):
+            raise VoiceDesignError("Invalid voice page token", provider_code="INVALID_RESPONSE")
+        next_page_token = raw_token or None
         return VoicePage(voices=tuple(voices), next_page_token=next_page_token)
 
     async def get_voice(self, voice_id: str) -> ProviderVoice:
@@ -573,6 +579,7 @@ def _voice_design_payload(
     model: str | None = None,
     language_code: str | None = None,
     display_name: str | None = None,
+    gender: VoiceGender | None = None,
 ) -> dict[str, Any]:
     """Build a prompted Voice Design request with optional fields when set."""
     voice: dict[str, Any] = {
@@ -585,6 +592,8 @@ def _voice_design_payload(
         voice["language_code"] = language_code
     if display_name is not None:
         voice["display_name"] = display_name
+    if gender is not None:
+        voice["gender"] = gender
     return {"store": True, "voice": voice}
 
 
@@ -601,6 +610,7 @@ class FakeVoiceDesignClient:
         self.last_traits: str | None = None
         self.last_speaker: str | None = None
         self.last_display_name: str | None = None
+        self.last_gender: VoiceGender | None = None
         self.should_fail = False
         self.voices: dict[str, ProviderVoice] = {}
 
@@ -610,11 +620,13 @@ class FakeVoiceDesignClient:
         voice_traits: str,
         language_code: str = "ja-JP",
         display_name: str | None = None,
+        gender: VoiceGender | None = None,
     ) -> ProviderVoice:
         self.call_count += 1
         self.last_speaker = speaker
         self.last_traits = voice_traits
         self.last_display_name = display_name
+        self.last_gender = gender
         if self.should_fail:
             raise VoiceDesignError("Simulated Voice Design failure")
 

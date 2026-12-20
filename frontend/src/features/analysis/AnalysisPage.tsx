@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
-import { FileInput, FileOutput, Save, Scissors, Sparkles, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FileInput, FileOutput, Save, Scissors, Search, Sparkles, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { Link, useNavigate, useParams } from 'react-router-dom'
@@ -10,6 +10,9 @@ import { toast } from 'sonner'
 import type { DocumentDetail, Scene } from '@/api/contracts'
 import { deleteDocument, discardImportDraft, getDocument, getValenceSimilarities, getVersion, getVersions, reanalyzeEmotionArc, reanalyzeImportDraftEmotionArc, saveImportDraft, updateDocument } from '@/api/documents'
 import { cancelTask, streamTaskProgress } from '@/api/tasks'
+import { ScriptContextMenu } from './ScriptContextMenu'
+import { ScriptSearch } from './ScriptSearch'
+import { useScriptHistory } from './use-script-history'
 import { NarravantHeader } from '@/components/NarravantHeader'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
@@ -368,7 +371,7 @@ export function AnalysisPage() {
         }
       })
     },
-    onSuccess: () => { setReanalyzeOpen(false); toast.success('Emotional Arc reanalysis started.') },
+    onSuccess: () => { setReanalyzeOpen(false); toast.success(t('analysis:runtime.reanalyzeStarted')) },
     onError: (error) => toast.error(apiErrorMessage(errorT, error, localizeUiError(errorT, { code: 'REANALYSIS_FAILED' }).message)),
   })
   const loadedDocument = selectedVersionId ? versionQuery.data : documentQuery.data
@@ -484,6 +487,7 @@ export function AnalysisPage() {
       sourceKey: draftTaskId ?? String(document.document_id) + ':' + document.version_id,
       title: normalized === '' ? defaultImportTitle : normalized ?? document.title,
       sourceFountain: document.source_fountain,
+      sourceLanguage: document.source_language,
     })
   }, [canShorten, document, draftTaskId, defaultImportTitle, importActions])
   const openExport = useCallback(() => { stopPlayback(); setExportOpen(true) }, [stopPlayback])
@@ -631,7 +635,7 @@ export function AnalysisPage() {
       sourceFountain={document.source_fountain}
     /><IconAction label={t('importExport:export.title')} onClick={openExport}><FileOutput /></IconAction><IconAction disabled={!document.capabilities.can_delete} destructive label={t('common:actions.delete')} onClick={openDelete}><Trash2 /></IconAction></>}
     tabs={<AnalysisTabsPanel importTaskId={activeDraftState?.importTaskId} activeSceneNumber={activeSceneNumber} document={document} onDraftChange={!isPlaybackActive ? updateDraft : undefined} onOpenSimilarities={() => setSimilarityOpen(true)} onReanalyze={canReanalyze ? () => setReanalyzeOpen(true) : undefined} onSceneSelect={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} onSelectVersion={selectHistoryVersion} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} versions={versionsQuery.data?.items ?? []} />}
-    editor={<EditorPane activeScene={selectedScene} editable={Boolean(document.capabilities.can_edit && !isPlaybackActive)} isSaving={saveMutation.isPending} onChange={(source_fountain) => updateDraft({ source_fountain })} onCursorPositionChange={(position) => setPlaybackStart(position ? { ...position, documentId: document.document_id } : undefined)} onSave={requestSave} isPlaybackActive={isPlaybackActive} player={(onPositionChange) => <AudiobookPlayer documentId={document.document_id} draft={activeDraftState?.importTaskId || isDirty || playbackStart?.sourceOffset !== undefined ? { source_fountain: document.source_fountain, voice_assignments: document.voice_assignments ?? [], pronunciation_dictionary: document.pronunciation_dictionary } : undefined} isPlaying={isPlaybackActive} onBeforePlay={() => { const missing = missingVoiceSpeakers(document); if (missing.length > 0) { setMissingVoices(missing); return false } return true }} onPlaybackPositionChange={onPositionChange} onPlayingChange={setIsPlaybackActive} onSceneJump={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} playbackStart={playbackStart?.documentId === document.document_id ? playbackStart : undefined} scenes={document.scenes} stopSignal={playbackStopVersion} />} saveEnabled={canSaveDraft} sceneJumpVersion={sceneJumpVersion} value={document.source_fountain} />}
+    editor={<EditorPane key={activeDraftState?.importTaskId ?? document.document_id + ':' + (selectedVersionId ?? 'current')} activeScene={selectedScene} editable={Boolean(document.capabilities.can_edit && !isPlaybackActive)} isSaving={saveMutation.isPending} onChange={(source_fountain) => updateDraft({ source_fountain })} onCursorPositionChange={(position) => setPlaybackStart(position ? { ...position, documentId: document.document_id } : undefined)} onSave={requestSave} isPlaybackActive={isPlaybackActive} player={(onPositionChange) => <AudiobookPlayer documentId={document.document_id} draft={activeDraftState?.importTaskId || isDirty || playbackStart?.sourceOffset !== undefined ? { source_fountain: document.source_fountain, source_language: document.source_language, voice_assignments: document.voice_assignments ?? [], pronunciation_dictionary: document.pronunciation_dictionary } : undefined} isPlaying={isPlaybackActive} onBeforePlay={() => { const missing = missingVoiceSpeakers(document); if (missing.length > 0) { setMissingVoices(missing); return false } return true }} onPlaybackPositionChange={onPositionChange} onPlayingChange={setIsPlaybackActive} onSceneJump={(sceneNumber) => { stopPlayback(); setActiveSceneNumber(sceneNumber); setSceneJumpVersion((version) => version + 1); setPlaybackStart({ documentId: document.document_id, sceneNumber, utteranceIndex: 0 }) }} playbackStart={playbackStart?.documentId === document.document_id ? playbackStart : undefined} scenes={document.scenes} stopSignal={playbackStopVersion} />} saveEnabled={canSaveDraft} sceneJumpVersion={sceneJumpVersion} value={document.source_fountain} />}
     content={<AnalysisContent onInteractionStateChange={setInteraction} document={document} isDraft={Boolean(activeDraftState?.importTaskId)} onDraftChange={!isPlaybackActive ? updateDraft : undefined} titleMode={document.capabilities.can_edit && !isPlaybackActive ? 'editable' : 'readonly'} />}
   >
     <ValenceSimilarityDialog items={similaritiesQuery.data?.items.map((item) => ({ label: item.name, value: item.percentage.toFixed(2) })) ?? []} onOpenChange={setSimilarityOpen} open={similarityOpen} />
@@ -732,10 +736,12 @@ function EditorPane({ activeScene, editable, isPlaybackActive, isSaving, onChang
       && current?.utteranceIndex === position?.utteranceIndex
       && current?.sourceOffset === position?.sourceOffset ? current : position)
   }, [])
+  const [searchOpen, setSearchOpen] = useState(false)
+  const searchLabel = useLocale().locale === 'ja' ? '検索・置換' : 'Find and Replace'
   const textAreaRef = useRef<HTMLTextAreaElement>(null)
   const lookupUtterance = useMemo(() => createUtteranceRangeLookup(value), [value])
   const sceneCount = useMemo(() => countSceneHeadings(value), [value])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = textAreaRef.current
     return () => { if (element) clearTextRangeMeasurement(element) }
   }, [value, editable])
@@ -774,8 +780,55 @@ function EditorPane({ activeScene, editable, isPlaybackActive, isSaving, onChang
     if (!editable) return
     onCursorPositionChange(playbackStartAtOffset(source, cursorOffset))
   }
-  return <section className="flex h-full flex-col">{player && <div className="border-b p-2">{player(updatePlaybackPosition)}</div>}<Textarea aria-label={t('analysis:editor.scriptBody')} className="min-h-0 flex-1 resize-none rounded-none border-0 bg-background p-7 font-mono text-sm leading-7 shadow-none focus-visible:ring-0" onChange={(event) => { onChange(event.target.value); updateCursorPosition(event.target.value, event.currentTarget.selectionStart) }} onClick={(event) => updateCursorPosition(value, event.currentTarget.selectionStart)} onKeyDown={(event) => { if (!editable) event.preventDefault() }} onKeyUp={(event) => updateCursorPosition(value, event.currentTarget.selectionStart)} onMouseDown={(event) => { if (!editable) event.preventDefault() }} onSelect={(event) => updateCursorPosition(value, event.currentTarget.selectionStart)} readOnly={!editable} ref={textAreaRef} value={value} /><div className="grid shrink-0 grid-cols-3 items-center border-t bg-card p-3"><span className="text-xs text-muted-foreground">{t('analysis:sceneCount', { count: sceneCount })}</span><Button className="justify-self-center" disabled={!saveEnabled || isSaving} onClick={onSave} size="sm" variant="outline"><Save />{isSaving ? t('analysis:editor.saving') : t('common:actions.save')}</Button></div></section>
+  const history = useScriptHistory(textAreaRef, value, editable && !isSaving, onChange, updateCursorPosition)
+  return <section className="flex h-full flex-col">{player && <div className="border-b p-2">{player(updatePlaybackPosition)}</div>}
+    {searchOpen && !isPlaybackActive && <ScriptSearch
+      editor={textAreaRef} value={value} editable={editable && !isSaving} onReplace={history.replace} onPosition={updateCursorPosition}
+      onClose={() => { setSearchOpen(false); textAreaRef.current?.focus() }} />}
+    <div className="relative flex min-h-0 flex-1">
+      <ScriptContextMenu editor={textAreaRef} history={history} editable={editable && !isSaving}>
+        <Textarea aria-label={t('analysis:editor.scriptBody')} className="min-h-0 flex-1 resize-none rounded-none border-0 bg-background p-7 font-mono text-sm leading-7 shadow-none focus-visible:ring-0"
+          ref={textAreaRef} value={value} readOnly={!editable || isSaving}
+          onChange={event => history.inputChanged(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
+          onCompositionStart={event => history.compositionStart(event.currentTarget)}
+          onCompositionEnd={event => history.compositionEnd(event.currentTarget)}
+          onFocus={history.syncMenu} onBlur={history.blur}
+          onClick={event => updateCursorPosition(value, event.currentTarget.selectionStart)}
+          onKeyDown={event => {
+            if (!isPlaybackActive && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+              event.preventDefault()
+              setSearchOpen(true)
+            } else if (searchOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+              setSearchOpen(false)
+            } else if (!editable) event.preventDefault()
+            else history.keyDown(event)
+          }}
+          onKeyUp={event => updateCursorPosition(value, event.currentTarget.selectionStart)}
+          onMouseDown={event => { if (!editable) event.preventDefault() }}
+          onSelect={event => updateCursorPosition(value, event.currentTarget.selectionStart)} />
+      </ScriptContextMenu>
+    </div>
+    <div className="grid shrink-0 grid-cols-3 items-center border-t bg-card p-3"><span className="text-xs text-muted-foreground">{t('analysis:sceneCount', { count: sceneCount })}</span><Button className="justify-self-center" disabled={!saveEnabled || isSaving} onClick={onSave} size="sm" variant="outline"><Save />{isSaving ? t('analysis:editor.saving') : t('common:actions.save')}</Button>
+    <Button size="sm" variant="ghost" className="justify-self-end" disabled={isPlaybackActive}
+      aria-label={searchLabel} title={searchLabel} aria-expanded={searchOpen && !isPlaybackActive}
+      onClick={() => setSearchOpen(open => !open)}><Search /><span className="hidden xl:inline">{searchLabel}</span></Button>
+    </div></section>
 }
 function ReanalyzeDialog({ isPending, onConfirm, onOpenChange, open }: { isPending: boolean; onConfirm: () => void; onOpenChange: (open: boolean) => void; open: boolean }) {
-  return <Dialog onOpenChange={onOpenChange} open={open}><DialogContent><DialogHeader><DialogTitle>Reanalyze Emotional Arc</DialogTitle></DialogHeader><DialogFooter><Button onClick={() => onOpenChange(false)} variant="outline">Cancel</Button><Button disabled={isPending} onClick={onConfirm}>{isPending ? 'Starting…' : 'Reanalyze'}</Button></DialogFooter></DialogContent></Dialog>
+  const { t } = useTranslation(['analysis', 'common'])
+  return (
+    <Dialog onOpenChange={onOpenChange} open={open}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t('analysis:dialogs.reanalyzeTitle')}</DialogTitle>
+        </DialogHeader>
+        <DialogFooter>
+          <Button onClick={() => onOpenChange(false)} variant="outline">{t('common:actions.cancel')}</Button>
+          <Button disabled={isPending} onClick={onConfirm}>
+            {isPending ? t('analysis:dialogs.reanalyzeStarting') : t('common:actions.reanalyze')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
 }

@@ -66,7 +66,7 @@ export function EmotionArcChart({ arc, scenes, activeSceneNumber, onSceneSelect,
       <div className="h-48 min-h-48">
         {chartReady &&
           <ResponsiveContainer height="100%" minHeight={192} minWidth={0} width="100%">
-            <LineChart data={data} margin={{ bottom: 2, left: -18, right: 8, top: 4 }} onClick={(state) => {
+            <LineChart data={data} margin={{ bottom: 2, left: 4, right: 8, top: 4 }} onClick={(state) => {
               const index = state.activeTooltipIndex
               if (typeof index === 'number') onSceneSelect?.(data[index]?.representativeSceneNumber)
             }}>

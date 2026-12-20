@@ -2,33 +2,19 @@ const SCENE_HEADING = /^(?:INT\.\/EXT|INT\/EXT|INT|EXT|EST|I\/E)(?:\.|\s)/im
 const SPOKEN_SCENE_HEADING_PREFIX = /^(?:INT\.\/EXT\.?|INT\/EXT\.?|I\/E\.?|INT\.?|EXT\.?|EST\.?)(?:\s+|$)/i
 const SCENE_NUMBER_SUFFIX = /\s*#\d+#\s*$/
 
-// Japanese hiragana, katakana, and CJK Unified Ideographs — same detection used
-// by the backend's _wrap_bare_narration to pick @ナレーター vs @Narrator.
-const JAPANESE_CHARS = /[\u3040-\u30ff\u3400-\u9fff]/
-
 export function isNarratorSpeaker(speaker: string): boolean {
   return speaker === 'ナレーター' || speaker === 'Narrator' || speaker === 'NARRATOR'
 }
 
-/**
- * Return the narrator cue name used in this Fountain source.
- *
- * The backend conversion prompt instructs the LLM to write "@ナレーター" for
- * Japanese sources and "@Narrator" for English sources; the post-processing
- * safety net (_wrap_bare_narration) uses the same Japanese-character test.
- * The frontend uses this helper wherever the narrator speaker key is needed so
- * that voice_assignments, missingVoiceSpeakers, and playback all agree on the
- * same cue name, regardless of UI language setting.
- */
-export function narratorSpeakerName(fountain: string): string {
-  // 明示 cue がある場合は、日本語タイトルや固有名詞による言語推定より優先する。
+/** Preserve explicit narrator cues and use the import language for uncued action. */
+export function narratorSpeakerName(fountain: string, language?: 'ja' | 'en' | 'und' | null): string {
   for (const line of fountain.split(/\r?\n/)) {
     const cue = /^@(.+)$/.exec(line.trim())
     if (!cue) continue
     const speaker = cueSpeakerName(cue[1])
     if (isNarratorSpeaker(speaker)) return speaker
   }
-  return JAPANESE_CHARS.test(fountain) ? 'ナレーター' : 'Narrator'
+  return language === 'ja' ? 'ナレーター' : 'Narrator'
 }
 
 /**

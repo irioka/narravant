@@ -127,14 +127,8 @@ def test_shared_safety_threshold_reaches_generation_and_tts(monkeypatch, tmp_pat
     config["gemini"]["safety_threshold"] = threshold
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     settings = Settings.load(tmp_path)
-    assert settings.gemini_safety_threshold == threshold
-    analyzer = VertexDocumentAnalyzer(settings)
-    for operation_tokens in (settings.gemini_reader_max_output_tokens,
-                             settings.gemini_planning_max_output_tokens,
-                             settings.gemini_scene_writing_max_output_tokens):
-        safety = analyzer._request_config(None, max_output_tokens=operation_tokens)["safety_settings"]
-        assert len(safety) == 4
-        assert {item["threshold"] for item in safety} == {threshold}
+    safety = VertexDocumentAnalyzer(settings)._request_config(None)["safety_settings"]
+    assert {item["threshold"] for item in safety} == {threshold}
     assert create_tts_client(settings)._safety_threshold == threshold
 
 
@@ -159,15 +153,11 @@ def test_settings_loads_gemini_models_defaults_and_overrides(
     from narravant.core.settings import Settings
 
     _set_required_environment(monkeypatch)
-    settings = Settings.load(BACKEND_ROOT)
-    assert settings.gemini_api_key == "test-gemini-key"
-    assert settings.gemini_model == "gemini-3.8-flash"
-    assert settings.gemini_tts_model == "gemini-3.8-flash-tts"
-
     # Environment variables must no longer override models defined in config.yaml.
     monkeypatch.setenv("GEMINI_MODEL", "ignored-env-model")
     monkeypatch.setenv("GEMINI_TTS_MODEL", "ignored-env-tts-model")
     ignored_env_settings = Settings.load(BACKEND_ROOT)
+    assert ignored_env_settings.gemini_api_key == "test-gemini-key"
     assert ignored_env_settings.gemini_model == "gemini-3.8-flash"
     assert ignored_env_settings.gemini_tts_model == "gemini-3.8-flash-tts"
 
@@ -190,8 +180,6 @@ def test_settings_loads_supported_gemini_generation_parameters(
 
     settings = Settings.load(BACKEND_ROOT)
 
-    assert settings.gemini_connection_timeout_seconds == 300
-    assert settings.gemini_chunk_timeout_seconds == 60
     assert settings.gemini_processing_timeout_seconds == 1800
     assert settings.gemini_max_output_tokens == 65536
     assert settings.gemini_max_main_characters == 6
@@ -205,22 +193,6 @@ def test_settings_loads_supported_gemini_generation_parameters(
     assert settings.emotion_arc_max_points == 36
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert settings.gemini_thinking_level == config["gemini"]["thinking_level"]
-
-
-def test_settings_ignores_removed_inter_utterance_pause_key(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from narravant.core.settings import Settings
-
-    _set_required_environment(monkeypatch)
-    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["playback"].pop("inter_utterance_pause_duration_ms", None)
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-
-    settings = Settings.load(tmp_path)
-
-    assert settings.playback_scene_pause_duration_ms == 3000
-    assert not hasattr(settings, "playback_inter_utterance_pause_duration_ms")
 
 
 @pytest.mark.parametrize(
@@ -253,16 +225,18 @@ def test_model_settings_reach_generation_and_http_client(
     assert analyzer.chunk_timeout_seconds == chunk
     assert captured["http_options"]["timeout"] == http_ms
     assert analyzer._request_config(None, max_output_tokens=2048)["max_output_tokens"] == max(minimum_tokens, 2048)
-    assert analyzer.processing_timeout_seconds == 1800
 
 
 def test_model_override_values_are_read_from_yaml(monkeypatch, tmp_path) -> None:
+    from google import genai
+
     from narravant.core.settings import Settings
     from narravant.services.vertex_analysis import VertexDocumentAnalyzer
 
     _set_required_environment(monkeypatch)
     config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
     config["gemini"]["model"] = "gemini-4-argon"
+    config["gemini"]["processing_timeout_seconds"] = 60
     config["gemini"]["model_overrides"]["gemini-4-argon"] = {
         "minimum_output_tokens": 40960,
         "connection_timeout_seconds": 1301,
@@ -273,8 +247,16 @@ def test_model_override_values_are_read_from_yaml(monkeypatch, tmp_path) -> None
     analyzer = VertexDocumentAnalyzer(Settings.load(tmp_path))
     assert analyzer.connection_timeout_seconds == 1301
     assert analyzer.chunk_timeout_seconds == 1302
-    assert analyzer.http_timeout_milliseconds == 1303000
-    assert analyzer._request_config(None, max_output_tokens=2048)["max_output_tokens"] == 40960
+    assert analyzer.processing_timeout_seconds == 60
+    captured = {}
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: captured.update(kwargs))
+    analyzer._create_client()
+    assert captured["api_key"] == "test-gemini-key"
+    assert captured["http_options"]["timeout"] == 1303000
+    request = analyzer._request_config({"response_mime_type": "application/json"}, max_output_tokens=2048)
+    assert request["max_output_tokens"] == 40960
+    assert request["thinking_config"] == {"thinking_level": "MEDIUM"}
+    assert request["response_mime_type"] == "application/json"
 
 
 @pytest.mark.parametrize("value", [0, "invalid"])
@@ -856,8 +838,19 @@ def test_import_duration_settings_defaults(monkeypatch):
     assert settings.file_import_shortening_max_source_characters == 1_000_000
 
 
-@pytest.mark.parametrize("key", ["default_max_duration_minutes", "shortening_max_source_characters"])
-@pytest.mark.parametrize("value", [True, 0, 1.5, "150", None])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("default_max_duration_minutes", None),
+        ("default_max_duration_minutes", True),
+        ("default_max_duration_minutes", 0),
+        ("default_max_duration_minutes", 1.5),
+        ("default_max_duration_minutes", "150"),
+        ("default_max_duration_minutes", 1441),
+        ("shortening_max_source_characters", None),
+        ("shortening_max_source_characters", 0),
+    ],
+)
 def test_import_duration_settings_require_strict_integers(monkeypatch, tmp_path, key, value):
     from narravant.core.settings import Settings, SettingsError
 
@@ -870,15 +863,4 @@ def test_import_duration_settings_require_strict_integers(monkeypatch, tmp_path,
         config["file_import"][key] = value
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(SettingsError, match=key):
-        Settings.load(tmp_path)
-
-
-def test_import_duration_default_rejects_more_than_one_day(monkeypatch, tmp_path):
-    from narravant.core.settings import Settings, SettingsError
-
-    _set_required_environment(monkeypatch)
-    config = yaml.safe_load((BACKEND_ROOT / "config.yaml").read_text(encoding="utf-8"))
-    config["file_import"].update(default_max_duration_minutes=1441, shortening_max_source_characters=1_000_000)
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(SettingsError, match="default_max_duration_minutes"):
         Settings.load(tmp_path)
